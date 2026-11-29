@@ -3082,6 +3082,47 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// The input that, typed into the cell, gives the cell back as it is.
+    ///
+    /// It is what [Model::get_localized_cell_content] shows, with a leading
+    /// quote when the cell holds text that typing would read as something
+    /// else: a formula (`=x`, `+1 555`), a number (`0042`, `12%`), a date, a
+    /// boolean or an error, or text that itself starts with a quote. A server
+    /// that copies cells by their input, to fill or sort, uses this so text
+    /// stays text.
+    pub fn get_cell_input(&self, sheet: u32, row: i32, column: i32) -> Result<String, String> {
+        let content = self.get_localized_cell_content(sheet, row, column)?;
+        let worksheet = self.workbook.worksheet(sheet)?;
+        let Some(cell) = worksheet.cell(row, column) else {
+            return Ok(content);
+        };
+        let unquoted_text = matches!(cell.as_ref(), Cell::SharedString { .. })
+            && !self.workbook.styles.style_is_quote_prefix(cell.get_style());
+        if unquoted_text && (content.starts_with('\'') || !self.types_as_text(&content)) {
+            return Ok(format!("'{content}"));
+        }
+        Ok(content)
+    }
+
+    /// Whether typing `text` into a cell stores it as the same text.
+    fn types_as_text(&self, text: &str) -> bool {
+        if self.formula_without_prefix(text).is_some() {
+            return false;
+        }
+        let mut currencies = vec!["$", "€"];
+        let currency = &self.locale.currency.symbol;
+        if !currencies.iter().any(|e| e == currency) {
+            currencies.push(currency);
+        }
+        if parse_formatted_number(text, &currencies, self.locale).is_ok() {
+            return false;
+        }
+        if text.to_lowercase().parse::<bool>().is_ok() {
+            return false;
+        }
+        get_error_by_name(&text.to_uppercase(), self.language).is_none()
+    }
+
     /// Returns a string with the cell content in the given language and locale.
     /// If there is a formula returns the formula
     /// If the cell is empty returns the empty string
