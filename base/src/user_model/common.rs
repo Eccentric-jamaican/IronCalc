@@ -438,6 +438,18 @@ impl<'a> UserModel<'a> {
         self.model.evaluate_changed(changed)
     }
 
+    /// The formula `value` in `source` as it reads when copied to `target`,
+    /// with its relative references moved, as [Model::extend_copied_value]
+    /// gives it. Nothing in the workbook changes.
+    pub fn extend_copied_value(
+        &mut self,
+        value: &str,
+        source: &CellReferenceIndex,
+        target: &CellReferenceIndex,
+    ) -> Result<String, String> {
+        self.model.extend_copied_value(value, source, target)
+    }
+
     /// Forgets every change that could be undone or redone. A server that
     /// keeps its own history calls this after each change, so the model's
     /// history does not grow for as long as the workbook stays open.
