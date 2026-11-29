@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use crate::expressions::types::CellReferenceIndex;
 use crate::{
-    calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
+    calc_result::CalcResult,
+    expressions::parser::{ArrayNode, Node},
+    expressions::token::Error,
+    model::Model,
 };
 
 use crate::functions::{
@@ -18,7 +21,7 @@ use crate::functions::{
     util::{compare_values, from_wildcard_to_regex, result_matches_regex},
 };
 
-#[derive(PartialEq)]
+#[derive(PartialEq, Clone, Copy)]
 enum SearchMode {
     FirstToLast = 1,
     LastToFirst = -1,
@@ -266,75 +269,100 @@ impl<'a> Model<'a> {
             }
         };
 
-        match search_mode {
-            SearchMode::FirstToLast | SearchMode::LastToFirst => {
-                if match_mode == MatchMode::Regex {
-                    if let CalcResult::String(ref pat) = lookup_value {
-                        if Regex::new(pat).is_err() {
-                            return CalcResult::new_error(
-                                Error::VALUE,
-                                cell,
-                                "Invalid regular expression".to_string(),
-                            );
-                        }
-                    }
-                }
-                let indexed = match match_mode {
-                    MatchMode::Exact => array.exact_position(
-                        Equality::compared(&lookup_value),
-                        &lookup_value,
-                        search_mode == SearchMode::LastToFirst,
-                    ),
-                    _ => None,
-                };
-                let found = match indexed {
-                    Some(found) => found,
-                    None => {
-                        linear_search(&lookup_value, array.as_slice(), &search_mode, match_mode)
-                    }
-                };
-                match found {
-                    Some(idx) => CalcResult::Number(idx as f64 + 1.0),
-                    None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
-                }
-            }
-            SearchMode::BinaryAscending | SearchMode::BinaryDescending => {
-                if match_mode == MatchMode::Wildcard || match_mode == MatchMode::Regex {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Wildcard/regex match cannot be used with binary search".to_string(),
-                    );
-                }
-                let idx_opt = if match_mode == MatchMode::ExactMatchLarger {
-                    if search_mode == SearchMode::BinaryAscending {
-                        binary_search_or_greater(&lookup_value, array.as_slice())
-                    } else {
-                        binary_search_descending_or_greater(&lookup_value, array.as_slice())
-                    }
-                } else if search_mode == SearchMode::BinaryAscending {
-                    binary_search_or_smaller(&lookup_value, array.as_slice())
-                } else {
-                    binary_search_descending_or_smaller(&lookup_value, array.as_slice())
-                };
-
-                match idx_opt {
-                    None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
-                    Some(l) => {
-                        if match_mode == MatchMode::Exact {
-                            let v = &array.as_slice()[l as usize];
-                            if compare_values(v, &lookup_value) != 0 {
+        let find = |value: &CalcResult| -> CalcResult {
+            let lookup_value = value.clone();
+            match search_mode {
+                SearchMode::FirstToLast | SearchMode::LastToFirst => {
+                    if match_mode == MatchMode::Regex {
+                        if let CalcResult::String(ref pat) = lookup_value {
+                            if Regex::new(pat).is_err() {
                                 return CalcResult::new_error(
-                                    Error::NA,
+                                    Error::VALUE,
                                     cell,
-                                    "Not found".to_string(),
+                                    "Invalid regular expression".to_string(),
                                 );
                             }
                         }
-                        CalcResult::Number(l as f64 + 1.0)
+                    }
+                    let indexed = match match_mode {
+                        MatchMode::Exact => array.exact_position(
+                            Equality::compared(&lookup_value),
+                            &lookup_value,
+                            search_mode == SearchMode::LastToFirst,
+                        ),
+                        _ => None,
+                    };
+                    let found = match indexed {
+                        Some(found) => found,
+                        None => {
+                            linear_search(&lookup_value, array.as_slice(), &search_mode, match_mode)
+                        }
+                    };
+                    match found {
+                        Some(idx) => CalcResult::Number(idx as f64 + 1.0),
+                        None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
+                    }
+                }
+                SearchMode::BinaryAscending | SearchMode::BinaryDescending => {
+                    if match_mode == MatchMode::Wildcard || match_mode == MatchMode::Regex {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Wildcard/regex match cannot be used with binary search".to_string(),
+                        );
+                    }
+                    let idx_opt = if match_mode == MatchMode::ExactMatchLarger {
+                        if search_mode == SearchMode::BinaryAscending {
+                            binary_search_or_greater(&lookup_value, array.as_slice())
+                        } else {
+                            binary_search_descending_or_greater(&lookup_value, array.as_slice())
+                        }
+                    } else if search_mode == SearchMode::BinaryAscending {
+                        binary_search_or_smaller(&lookup_value, array.as_slice())
+                    } else {
+                        binary_search_descending_or_smaller(&lookup_value, array.as_slice())
+                    };
+
+                    match idx_opt {
+                        None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
+                        Some(l) => {
+                            if match_mode == MatchMode::Exact {
+                                let v = &array.as_slice()[l as usize];
+                                if compare_values(v, &lookup_value) != 0 {
+                                    return CalcResult::new_error(
+                                        Error::NA,
+                                        cell,
+                                        "Not found".to_string(),
+                                    );
+                                }
+                            }
+                            CalcResult::Number(l as f64 + 1.0)
+                        }
                     }
                 }
             }
-        }
+        };
+        let lookup_values = match lookup_value {
+            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+            CalcResult::Array(values) => values,
+            lookup_value => return find(&lookup_value),
+        };
+        CalcResult::Array(
+            lookup_values
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|node| match node {
+                            ArrayNode::Error(error) => ArrayNode::Error(error.clone()),
+                            node => match find(&super::array_node_to_calc_result(node, cell)) {
+                                CalcResult::Number(position) => ArrayNode::Number(position),
+                                CalcResult::Error { error, .. } => ArrayNode::Error(error),
+                                _ => ArrayNode::Error(Error::VALUE),
+                            },
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
     }
 }

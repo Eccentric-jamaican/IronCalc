@@ -553,66 +553,29 @@ impl<'a> Model<'a> {
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
-            // Incorrect number of arguments
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
-        let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
-            Err(s) => return s,
-        };
-        round_result(value, number_of_digits, Rounding::Nearest, cell)
+        self.apply_number_binary(&args[0], &args[1], cell, |value, digits| {
+            round_number(value, digits, Rounding::Nearest)
+        })
     }
 
     pub(crate) fn fn_roundup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
-        let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
-            Err(s) => return s,
-        };
-        round_result(value, number_of_digits, Rounding::AwayFromZero, cell)
+        self.apply_number_binary(&args[0], &args[1], cell, |value, digits| {
+            round_number(value, digits, Rounding::AwayFromZero)
+        })
     }
 
     pub(crate) fn fn_rounddown(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => to_precision(f, 15),
-            Err(s) => return s,
-        };
-        let number_of_digits = match self.get_number(&args[1], cell) {
-            Ok(f) => {
-                if f > 0.0 {
-                    f.floor()
-                } else {
-                    f.ceil()
-                }
-            }
-            Err(s) => return s,
-        };
-        round_result(value, number_of_digits, Rounding::TowardZero, cell)
+        self.apply_number_binary(&args[0], &args[1], cell, |value, digits| {
+            round_number(value, digits, Rounding::TowardZero)
+        })
     }
 
     // (number, divisor)
@@ -620,23 +583,12 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        let divisor = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        if divisor == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "Divide by 0".to_string(),
-            };
-        }
-        let result = value - divisor * (value / divisor).floor();
-        CalcResult::Number(result)
+        self.apply_number_binary(&args[0], &args[1], cell, |value, divisor| {
+            if divisor == 0.0 {
+                return Err(Error::DIV);
+            }
+            Ok(value - divisor * (value / divisor).floor())
+        })
     }
 
     pub(crate) fn fn_quotient(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -1313,6 +1265,17 @@ fn round_to_digits(value: f64, digits: f64, mode: Rounding) -> Option<f64> {
     };
     let result = rounded / scale;
     result.is_finite().then_some(result)
+}
+
+/// ROUND, ROUNDUP and ROUNDDOWN of one number: the value is taken to 15
+/// significant digits first, and the digits are truncated toward zero.
+fn round_number(value: f64, digits: f64, mode: Rounding) -> Result<f64, Error> {
+    let digits = if digits > 0.0 {
+        digits.floor()
+    } else {
+        digits.ceil()
+    };
+    round_to_digits(to_precision(value, 15), digits, mode).ok_or(Error::NUM)
 }
 
 fn round_result(value: f64, digits: f64, mode: Rounding, cell: CellReferenceIndex) -> CalcResult {

@@ -1,3 +1,4 @@
+use crate::arithmetic::bcast_idx;
 use crate::cast::{calc_result_to_array_node, NumberOrArray};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::parser::ArrayNode;
@@ -323,28 +324,102 @@ impl<'a> Model<'a> {
             }
         }
         // A missing or empty argument evaluates to 0, which means "the whole
-        // row/column". A negative index is an error.
-        let row_num = match self.get_number(&args[1], cell) {
-            Ok(f) => f,
-            Err(s) => return s,
-        };
-        if row_num < 0.0 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "Argument must be >= 0".to_string(),
-            };
-        }
+        // row/column". A negative index is an error. An array of positions
+        // gives one value per position.
         let two_arg = args.len() == 2;
-        let col_num = if two_arg {
-            0.0
+        let row_nums = self.evaluate_node_in_context(&args[1], cell);
+        let col_nums = if two_arg {
+            CalcResult::Number(0.0)
         } else {
-            match self.get_number(&args[2], cell) {
+            self.evaluate_node_in_context(&args[2], cell)
+        };
+        let is_array =
+            |value: &CalcResult| matches!(value, CalcResult::Range { .. } | CalcResult::Array(_));
+        if !is_array(&row_nums) && !is_array(&col_nums) {
+            let row_num = match self.cast_to_number(row_nums, cell) {
                 Ok(f) => f,
                 Err(s) => return s,
-            }
+            };
+            let col_num = match self.cast_to_number(col_nums, cell) {
+                Ok(f) => f,
+                Err(s) => return s,
+            };
+            let source = self.evaluate_node_in_context(&args[0], cell);
+            return self.index_at(&source, row_num, col_num, two_arg, cell);
+        }
+        let grid = |model: &mut Self, value: CalcResult| -> Vec<Vec<CalcResult>> {
+            let nodes = match value {
+                CalcResult::Range { left, right } => model.evaluate_range(left, right),
+                CalcResult::Array(nodes) => nodes,
+                other => return vec![vec![other]],
+            };
+            nodes
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|node| array_node_to_calc_result(node, cell))
+                        .collect()
+                })
+                .collect()
         };
-        if col_num < 0.0 {
+        let row_nums = grid(self, row_nums);
+        let col_nums = grid(self, col_nums);
+        let source = self.evaluate_node_in_context(&args[0], cell);
+        let width = |grid: &Vec<Vec<CalcResult>>| grid.first().map_or(0, Vec::len);
+        let at = |grid: &Vec<Vec<CalcResult>>, row: usize, column: usize| {
+            bcast_idx(grid.len(), row)
+                .and_then(|r| grid.get(r))
+                .and_then(|values| bcast_idx(width(grid), column).and_then(|c| values.get(c)))
+                .cloned()
+        };
+        let rows = row_nums.len().max(col_nums.len());
+        let columns = width(&row_nums).max(width(&col_nums));
+        let mut output = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut output_row = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let (Some(row_num), Some(col_num)) =
+                    (at(&row_nums, row, column), at(&col_nums, row, column))
+                else {
+                    output_row.push(ArrayNode::Error(Error::NA));
+                    continue;
+                };
+                let picked = match (
+                    self.cast_to_number(row_num, cell),
+                    self.cast_to_number(col_num, cell),
+                ) {
+                    (Ok(row_num), Ok(col_num)) => {
+                        self.index_at(&source, row_num, col_num, two_arg, cell)
+                    }
+                    (Err(error), _) | (_, Err(error)) => error,
+                };
+                output_row.push(match picked {
+                    CalcResult::Range { left, right } if left == right => {
+                        calc_result_to_array_node(self.evaluate_cell(left))
+                    }
+                    CalcResult::Range { .. } | CalcResult::Array(_) => {
+                        ArrayNode::Error(Error::VALUE)
+                    }
+                    CalcResult::EmptyCell => ArrayNode::Number(0.0),
+                    other => calc_result_to_array_node(other),
+                });
+            }
+            output.push(output_row);
+        }
+        CalcResult::Array(output)
+    }
+
+    /// The item of INDEX at one row and one column of `source`, a range or an
+    /// array.
+    fn index_at(
+        &mut self,
+        source: &CalcResult,
+        row_num: f64,
+        col_num: f64,
+        two_arg: bool,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        if row_num < 0.0 || col_num < 0.0 {
             return CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
@@ -354,8 +429,9 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        match self.evaluate_node_in_context(&args[0], cell) {
+        match source {
             CalcResult::Range { left, right } => {
+                let (left, right) = (*left, *right);
                 let num_rows = (right.row - left.row + 1) as usize;
                 let (row_eff, col_eff) =
                     index_effective_indices(num_rows, row_num, col_num, two_arg);
@@ -410,9 +486,9 @@ impl<'a> Model<'a> {
                 }
                 let (row_eff, col_eff) =
                     index_effective_indices(arr.len(), row_num, col_num, two_arg);
-                index_from_array(&arr, row_eff, col_eff, cell)
+                index_from_array(arr, row_eff, col_eff, cell)
             }
-            error @ CalcResult::Error { .. } => error,
+            error @ CalcResult::Error { .. } => error.clone(),
             _ => CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
@@ -464,75 +540,102 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
 
-        match match_type {
-            -1 => {
-                // We apply binary search leftmost for value in the vector
-                let mut l = 0;
-                let mut r = values.filled_len();
-                while l < r {
-                    let m = (l + r) / 2;
-                    if compare_values(values.get(m), &target) >= 0 {
-                        l = m + 1;
-                    } else {
-                        r = m;
+        let find = |value: &CalcResult| -> CalcResult {
+            let target = value.clone();
+            match match_type {
+                -1 => {
+                    // We apply binary search leftmost for value in the vector
+                    let mut l = 0;
+                    let mut r = values.filled_len();
+                    while l < r {
+                        let m = (l + r) / 2;
+                        if compare_values(values.get(m), &target) >= 0 {
+                            l = m + 1;
+                        } else {
+                            r = m;
+                        }
                     }
+                    // r is the number of elements less than target in the vector
+                    // If target is less than the minimum return #N/A
+                    if l == 0 {
+                        return CalcResult::Error {
+                            error: Error::NA,
+                            origin: cell,
+                            message: "Not found".to_string(),
+                        };
+                    }
+                    // Now l points to the leftmost element
+                    CalcResult::Number(l as f64)
                 }
-                // r is the number of elements less than target in the vector
-                // If target is less than the minimum return #N/A
-                if l == 0 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
+                0 => {
+                    let equality = match &target {
+                        CalcResult::String(_) => Equality::LowercaseText,
+                        _ => Equality::Number,
                     };
-                }
-                // Now l points to the leftmost element
-                CalcResult::Number(l as f64)
-            }
-            0 => {
-                let equality = match &target {
-                    CalcResult::String(_) => Equality::LowercaseText,
-                    _ => Equality::Number,
-                };
-                let found = match values.exact_position(equality, &target) {
-                    Some(found) => found,
-                    None => {
-                        let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
-                            if let CalcResult::String(s) = &target {
-                                if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true) {
-                                    Box::new(move |x| result_matches_regex(x, &reg))
+                    let found = match values.exact_position(equality, &target) {
+                        Some(found) => found,
+                        None => {
+                            let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
+                                if let CalcResult::String(s) = &target {
+                                    if let Ok(reg) = from_wildcard_to_regex(&s.to_lowercase(), true)
+                                    {
+                                        Box::new(move |x| result_matches_regex(x, &reg))
+                                    } else {
+                                        Box::new(move |_| false)
+                                    }
                                 } else {
-                                    Box::new(move |_| false)
-                                }
-                            } else {
-                                Box::new(move |x| values_are_equal(x, &target))
-                            };
-                        values.position(result_matches)
+                                    Box::new(move |x| values_are_equal(x, &target))
+                                };
+                            values.position(result_matches)
+                        }
+                    };
+                    if let Some(l) = found {
+                        return CalcResult::Number(l as f64 + 1.0);
                     }
-                };
-                if let Some(l) = found {
-                    return CalcResult::Number(l as f64 + 1.0);
-                }
-                CalcResult::Error {
-                    error: Error::NA,
-                    origin: cell,
-                    message: "Not found".to_string(),
-                }
-            }
-            _ => {
-                // l is the number of elements less than target in the vector
-                let l = binary_search_on_array(&target, &values);
-                if l == -2 {
-                    return CalcResult::Error {
+                    CalcResult::Error {
                         error: Error::NA,
                         origin: cell,
                         message: "Not found".to_string(),
-                    };
+                    }
                 }
+                _ => {
+                    // l is the number of elements less than target in the vector
+                    let l = binary_search_on_array(&target, &values);
+                    if l == -2 {
+                        return CalcResult::Error {
+                            error: Error::NA,
+                            origin: cell,
+                            message: "Not found".to_string(),
+                        };
+                    }
 
-                CalcResult::Number(l as f64 + 1.0)
+                    CalcResult::Number(l as f64 + 1.0)
+                }
             }
-        }
+        };
+        let targets = match target {
+            CalcResult::Range { left, right } => self.evaluate_range(left, right),
+            CalcResult::Array(targets) => targets,
+            target => return find(&target),
+        };
+        CalcResult::Array(
+            targets
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|node| match node {
+                            ArrayNode::Error(error) => ArrayNode::Error(error.clone()),
+                            ArrayNode::Empty => ArrayNode::Error(Error::NA),
+                            node => match find(&array_node_to_calc_result(node, cell)) {
+                                CalcResult::Number(position) => ArrayNode::Number(position),
+                                CalcResult::Error { error, .. } => ArrayNode::Error(error),
+                                _ => ArrayNode::Error(Error::VALUE),
+                            },
+                        })
+                        .collect()
+                })
+                .collect(),
+        )
     }
 
     /// HLOOKUP(lookup_value, table_array, row_index, [is_sorted])

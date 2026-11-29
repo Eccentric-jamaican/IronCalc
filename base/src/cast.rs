@@ -1,3 +1,4 @@
+use crate::arithmetic::bcast_idx;
 use crate::functions::date_and_time::parse_time_of_day;
 use crate::number_format::parse_finite_number;
 use crate::{
@@ -246,6 +247,83 @@ impl<'a> Model<'a> {
                 }
                 CalcResult::Array(array)
             }
+        }
+    }
+
+    /// Applies a numeric function of two arguments. When either is a range or
+    /// an array it is applied element by element, pairing the elements the way
+    /// the arithmetic operators do: a single row or column repeats to cover
+    /// the other, and a position one of them lacks gives `#N/A`. Elements are
+    /// read as [`Self::apply_number_unary`] reads them.
+    pub(crate) fn apply_number_binary(
+        &mut self,
+        first: &Node,
+        second: &Node,
+        cell: CellReferenceIndex,
+        op: impl Fn(f64, f64) -> Result<f64, Error>,
+    ) -> CalcResult {
+        let first = match self.get_number_or_array(first, cell) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let second = match self.get_number_or_array(second, cell) {
+            Ok(value) => value,
+            Err(error) => return error,
+        };
+        let (first, second) = match (first, second) {
+            (NumberOrArray::Number(a), NumberOrArray::Number(b)) => {
+                return match op(a, b) {
+                    Ok(x) => CalcResult::Number(x),
+                    Err(e) => CalcResult::new_error(e, cell, String::new()),
+                };
+            }
+            (a, b) => (self.number_grid(a), self.number_grid(b)),
+        };
+        let width = |grid: &Vec<Vec<Result<f64, Error>>>| grid.first().map_or(0, Vec::len);
+        let rows = first.len().max(second.len());
+        let columns = width(&first).max(width(&second));
+        let at = |grid: &Vec<Vec<Result<f64, Error>>>, row: usize, column: usize| {
+            bcast_idx(grid.len(), row)
+                .and_then(|r| grid.get(r))
+                .and_then(|values| bcast_idx(width(grid), column).and_then(|c| values.get(c)))
+                .cloned()
+                .unwrap_or(Err(Error::NA))
+        };
+        let mut array = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut data_row = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let result = at(&first, row, column)
+                    .and_then(|a| at(&second, row, column).and_then(|b| op(a, b)));
+                data_row.push(match result {
+                    Ok(x) => ArrayNode::Number(x),
+                    Err(e) => ArrayNode::Error(e),
+                });
+            }
+            array.push(data_row);
+        }
+        CalcResult::Array(array)
+    }
+
+    /// A number or an array as a grid of numbers, each element read as
+    /// [`Self::apply_number_unary`] reads it.
+    fn number_grid(&self, value: NumberOrArray) -> Vec<Vec<Result<f64, Error>>> {
+        match value {
+            NumberOrArray::Number(f) => vec![vec![Ok(f)]],
+            NumberOrArray::Array(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|node| match node {
+                            ArrayNode::Number(n) => Ok(n),
+                            ArrayNode::Boolean(b) => Ok(if b { 1.0 } else { 0.0 }),
+                            ArrayNode::Empty => Ok(0.0),
+                            ArrayNode::String(s) => self.cast_number(&s).ok_or(Error::VALUE),
+                            ArrayNode::Error(e) => Err(e),
+                        })
+                        .collect()
+                })
+                .collect(),
         }
     }
 
