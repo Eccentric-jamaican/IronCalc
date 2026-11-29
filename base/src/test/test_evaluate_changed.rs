@@ -60,6 +60,32 @@ fn a_cell_typed_into_an_empty_part_of_a_range_reaches_its_readers() {
 }
 
 #[test]
+fn ranges_of_every_shape_reach_the_formulas_that_read_them() {
+    let mut model = new_empty_model();
+    model._set("B1", "=SUM(3:3)");
+    model._set("C1", "=SUM(A4:CZ4)");
+    model._set("D1", "=SUM(E5:F6)");
+    model._set("E1", "=SUM(A1000:A3000)");
+    model._set("F1", "=SUM(G100:G200)");
+    model._set("G1", "=SUM(H:H)");
+    model.evaluate();
+    for (cell, reader) in [
+        ("XFD3", "B1"),
+        ("CY4", "C1"),
+        ("F6", "D1"),
+        ("A2999", "E1"),
+        ("G129", "F1"),
+        ("H70000", "G1"),
+    ] {
+        model._set(cell, "5");
+        assert_eq!(ran(&mut model, &[cell]), Some(vec![reader.to_owned()]));
+        assert_eq!(model._get_text(reader), "5");
+        model._set(cell, "");
+        assert_eq!(ran(&mut model, &[cell]), Some(vec![reader.to_owned()]));
+    }
+}
+
+#[test]
 fn a_reference_built_from_data_is_followed() {
     let mut model = new_empty_model();
     model._set("A1", "1");

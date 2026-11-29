@@ -233,6 +233,88 @@ impl Area {
 /// What one formula read the last time it ran: the single cells, and the
 /// ranges. A cell read inside a range already recorded is not recorded again,
 /// so walking a range costs one entry.
+/// Rows of one block of `AreaIndex`.
+const BLOCK_ROWS: i32 = 64;
+/// An area taller than this is kept by column, not by block.
+const TALL_ROWS: i32 = 1024;
+/// An area wider than this is kept by sheet.
+const WIDE_COLUMNS: i32 = 64;
+
+/// Where the areas formulas read lie, so that the areas meeting a cell are
+/// found without walking all of them. A small area is kept in every block of
+/// `BLOCK_ROWS` rows of every column it covers; a tall one in every column
+/// it covers; a wide one with its sheet. Finding the areas that meet a cell
+/// looks in one block, one column and one sheet.
+#[derive(Default, Debug)]
+struct AreaIndex {
+    blocks: HashMap<(u32, i32, i32), Vec<Area>, KeyBuild>,
+    columns: HashMap<(u32, i32), Vec<Area>, KeyBuild>,
+    sheets: HashMap<u32, Vec<Area>, KeyBuild>,
+}
+
+enum Slot {
+    Blocks,
+    Columns,
+    Sheet,
+}
+
+impl AreaIndex {
+    fn slot(area: &Area) -> Slot {
+        if area.column2 - area.column1 >= WIDE_COLUMNS {
+            Slot::Sheet
+        } else if area.row2 - area.row1 >= TALL_ROWS {
+            Slot::Columns
+        } else {
+            Slot::Blocks
+        }
+    }
+
+    fn lists(&mut self, area: &Area, mut each: impl FnMut(&mut Vec<Area>)) {
+        match Self::slot(area) {
+            Slot::Sheet => each(self.sheets.entry(area.sheet).or_default()),
+            Slot::Columns => {
+                for column in area.column1..=area.column2 {
+                    each(self.columns.entry((area.sheet, column)).or_default());
+                }
+            }
+            Slot::Blocks => {
+                for column in area.column1..=area.column2 {
+                    for block in area.row1 / BLOCK_ROWS..=area.row2 / BLOCK_ROWS {
+                        each(self.blocks.entry((area.sheet, column, block)).or_default());
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert(&mut self, area: Area) {
+        self.lists(&area, |list| list.push(area));
+    }
+
+    fn remove(&mut self, area: Area) {
+        self.lists(&area, |list| {
+            if let Some(position) = list.iter().position(|kept| *kept == area) {
+                list.swap_remove(position);
+            }
+        });
+    }
+
+    /// Calls `found` with every area kept that meets the cell, once each.
+    fn meeting_cell(&self, (sheet, row, column): CellKey, found: &mut impl FnMut(&Area)) {
+        let cell = Area::cell((sheet, row, column));
+        let lists = [
+            self.blocks.get(&(sheet, column, row / BLOCK_ROWS)),
+            self.columns.get(&(sheet, column)),
+            self.sheets.get(&sheet),
+        ];
+        for area in lists.into_iter().flatten().flatten() {
+            if area.meets(&cell) {
+                found(area);
+            }
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 struct Reads {
     cells: Vec<CellKey>,
@@ -253,6 +335,8 @@ pub(crate) struct Dependencies {
     reads: HashMap<CellKey, Reads, KeyBuild>,
     cell_readers: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
     area_readers: HashMap<Area, HashSet<CellKey, KeyBuild>, KeyBuild>,
+    /// Where the keys of `area_readers` lie.
+    index: AreaIndex,
     /// The area each array anchor occupied when it last ran, its own cell
     /// included: the spill of a dynamic array, `(1, 1)` when it holds one
     /// value or is blocked, the fixed area of a CSE array. A change to the
@@ -284,6 +368,7 @@ impl Dependencies {
                 readers.remove(&formula);
                 if readers.is_empty() {
                     self.area_readers.remove(&area);
+                    self.index.remove(area);
                 }
             }
         }
@@ -304,7 +389,11 @@ impl Dependencies {
             return;
         }
         reads.areas.push(area);
-        self.area_readers.entry(area).or_default().insert(formula);
+        let readers = self.area_readers.entry(area).or_insert_with(|| {
+            self.index.insert(area);
+            HashSet::default()
+        });
+        readers.insert(formula);
     }
 
     /// Records the area `anchor` occupies after it ran (`outputs`).
@@ -324,11 +413,15 @@ impl Dependencies {
         let mut todo: Vec<Area> = areas.into_iter().collect();
         while let Some(area) = todo.pop() {
             let mut readers: Vec<CellKey> = Vec::new();
-            if area.size() <= self.cell_readers.len() as i64 {
+            let mut met: HashSet<Area, KeyBuild> = HashSet::default();
+            if area.size() <= self.cell_readers.len().max(self.area_readers.len()) as i64 {
                 for cell in area.cells() {
                     if let Some(by_cell) = self.cell_readers.get(&cell) {
                         readers.extend(by_cell);
                     }
+                    self.index.meeting_cell(cell, &mut |read| {
+                        met.insert(*read);
+                    });
                 }
             } else {
                 for (cell, by_cell) in &self.cell_readers {
@@ -336,9 +429,10 @@ impl Dependencies {
                         readers.extend(by_cell);
                     }
                 }
+                met.extend(self.area_readers.keys().filter(|read| read.meets(&area)));
             }
-            for (read, by_area) in &self.area_readers {
-                if read.meets(&area) {
+            for read in &met {
+                if let Some(by_area) = self.area_readers.get(read) {
                     readers.extend(by_area);
                 }
             }
