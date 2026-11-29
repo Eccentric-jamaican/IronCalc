@@ -65,6 +65,29 @@ pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
 // For the new formulas like XLOOKUP or SORT an empty cell is always larger than anything else.
 
 // ..., -2, -1, 0, 1, 2, ..., A-Z, FALSE, TRUE;
+/// Characters Excel skips when it sorts text.
+fn ignored_when_sorting(c: char) -> bool {
+    c == '-' || c == '\''
+}
+
+/// Orders two texts the way Excel sorts them: case does not matter, and
+/// hyphens and apostrophes are skipped ("40-512" comes before "4-4021").
+/// When two texts differ only by those, the one with fewer comes first
+/// ("coop" before "co-op").
+pub(crate) fn compare_sorted_text(left: &str, right: &str) -> std::cmp::Ordering {
+    let kept = |text: &str| -> String {
+        text.chars()
+            .filter(|c| !ignored_when_sorting(*c))
+            .collect::<String>()
+            .to_uppercase()
+    };
+    let skipped = |text: &str| text.chars().filter(|c| ignored_when_sorting(*c)).count();
+    kept(left)
+        .cmp(&kept(right))
+        .then_with(|| skipped(left).cmp(&skipped(right)))
+        .then_with(|| left.to_uppercase().cmp(&right.to_uppercase()))
+}
+
 pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {

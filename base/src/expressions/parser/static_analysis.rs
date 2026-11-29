@@ -517,6 +517,24 @@ fn static_analysis_offset(args: &[Node]) -> StaticResult {
 //     StaticResult::Unknown
 // }
 
+/// XLOOKUP gives one value when it looks up one value and returns from a
+/// single row or column. It gives an array for an array of lookup values, and
+/// a whole row (or column) when it returns from a wider range.
+fn static_analysis_xlookup(args: &[Node]) -> StaticResult {
+    let (Some(lookup_value), Some(returned)) = (args.first(), args.get(2)) else {
+        return StaticResult::Scalar;
+    };
+    match (
+        run_static_analysis_on_node(lookup_value),
+        run_static_analysis_on_node(returned),
+    ) {
+        (StaticResult::Scalar, StaticResult::Range(rows, columns)) if rows == 0 || columns == 0 => {
+            StaticResult::Scalar
+        }
+        _ => StaticResult::Unknown,
+    }
+}
+
 fn static_analysis_indirect(_args: &[Node]) -> StaticResult {
     // We will always insert the @, but we don't need to do that in every scenario`
     StaticResult::Unknown
@@ -1742,19 +1760,19 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Tan => scalar_arguments(args),
         Function::Tanh => scalar_arguments(args),
         Function::ErrorType => not_implemented(args),
-        Function::Isblank => not_implemented(args),
-        Function::Iserr => not_implemented(args),
-        Function::Iserror => not_implemented(args),
+        Function::Isblank => scalar_arguments(args),
+        Function::Iserr => scalar_arguments(args),
+        Function::Iserror => scalar_arguments(args),
         Function::Iseven => not_implemented(args),
         Function::Isformula => not_implemented(args),
-        Function::Islogical => not_implemented(args),
-        Function::Isna => not_implemented(args),
-        Function::Isnontext => not_implemented(args),
-        Function::Isnumber => not_implemented(args),
+        Function::Islogical => scalar_arguments(args),
+        Function::Isna => scalar_arguments(args),
+        Function::Isnontext => scalar_arguments(args),
+        Function::Isnumber => scalar_arguments(args),
         Function::Isodd => not_implemented(args),
         Function::Isomitted => not_implemented(args),
         Function::Isref => not_implemented(args),
-        Function::Istext => not_implemented(args),
+        Function::Istext => scalar_arguments(args),
         Function::Na => StaticResult::Scalar,
         Function::Sheet => StaticResult::Scalar,
         Function::Type => not_implemented(args),
@@ -1777,7 +1795,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Vstack => StaticResult::Unknown,
         Function::Wrapcols => StaticResult::Unknown,
         Function::Wraprows => StaticResult::Unknown,
-        Function::Xlookup => not_implemented(args),
+        Function::Xlookup => static_analysis_xlookup(args),
         Function::Xmatch => not_implemented(args),
         Function::Trimrange => StaticResult::Unknown,
         Function::Sort => StaticResult::Unknown,

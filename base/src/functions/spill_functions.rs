@@ -11,10 +11,11 @@ use crate::{
     model::Model,
 };
 
-use super::util::compare_values;
+use super::util::{compare_sorted_text, compare_values};
 
 /// Compare two sort keys following Excel's rules:
 ///   Numbers < Strings < Booleans < Errors < Empty cells
+/// Texts are ordered by [`compare_sorted_text`].
 /// Empty cells always sort last regardless of ascending/descending.
 fn sort_key_cmp(
     a: &ArrayNode,
@@ -29,13 +30,18 @@ fn sort_key_cmp(
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
         (false, false) => {
-            let key_a = array_node_to_calc_result(a, cell);
-            let key_b = array_node_to_calc_result(b, cell);
-            let cmp = compare_values(&key_a, &key_b);
+            let order = match (a, b) {
+                (ArrayNode::String(a), ArrayNode::String(b)) => compare_sorted_text(a, b),
+                _ => {
+                    let key_a = array_node_to_calc_result(a, cell);
+                    let key_b = array_node_to_calc_result(b, cell);
+                    compare_values(&key_a, &key_b).cmp(&0)
+                }
+            };
             if ascending {
-                cmp.cmp(&0)
+                order
             } else {
-                0.cmp(&cmp)
+                order.reverse()
             }
         }
     }
