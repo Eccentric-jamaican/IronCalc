@@ -1,7 +1,8 @@
 use crate::arithmetic::bcast_idx;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
-use crate::functions::util::build_criteria;
+use crate::functions::util::{build_criteria, ValueIndex};
+use crate::locale::Locale;
 use crate::{
     calc_result::{CalcResult, Range},
     expressions::parser::{ArrayNode, Node},
@@ -28,7 +29,217 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
     }
 }
 
+/// The cells of the criteria ranges of one *IFS call whose criteria include a
+/// range or an array, read once, in the order the call walks them: row by
+/// row over `origin`, the first criteria range or the sum range, with every
+/// criteria range read at the same offset. One criterion after another is
+/// then answered from them, instead of walking the ranges again for each.
+struct Walked {
+    origin: Range,
+    width: usize,
+    values: Vec<Vec<CalcResult>>,
+    /// For each criterion that is a range or an array, an index of the
+    /// values of its range.
+    indexes: Vec<Option<ValueIndex>>,
+    /// Whether each position meets the criteria that are single values,
+    /// which are the same for every element.
+    mask: Vec<bool>,
+}
+
+fn is_grid(criterion: &CalcResult) -> bool {
+    matches!(criterion, CalcResult::Range { .. } | CalcResult::Array(_))
+}
+
+impl Walked {
+    /// The positions that meet every criterion in `scalars`, one element of
+    /// each array criterion and the single values, in increasing order.
+    fn matching(&self, scalars: &[CalcResult], locale: &Locale) -> Vec<usize> {
+        let criteria: Vec<Option<Criterion<'_>>> = scalars
+            .iter()
+            .zip(&self.indexes)
+            .map(|(criterion, index)| index.as_ref().map(|_| build_criteria(criterion, locale)))
+            .collect();
+        let mut driver: Option<Vec<usize>> = None;
+        for (criterion, index) in scalars.iter().zip(&self.indexes) {
+            let Some(found) = index
+                .as_ref()
+                .and_then(|index| index.candidates(criterion, locale))
+            else {
+                continue;
+            };
+            if driver.as_ref().is_none_or(|best| found.len() < best.len()) {
+                driver = Some(found);
+            }
+        }
+        let accepts = |position: usize| {
+            self.mask[position]
+                && criteria
+                    .iter()
+                    .zip(&self.values)
+                    .all(|(criterion, values)| {
+                        criterion
+                            .as_ref()
+                            .is_none_or(|criterion| criterion(&values[position]))
+                    })
+        };
+        match driver {
+            Some(found) => found.into_iter().filter(|p| accepts(*p)).collect(),
+            None => (0..self.mask.len()).filter(|p| accepts(*p)).collect(),
+        }
+    }
+
+    /// The cell of `origin` at `position`.
+    fn cell_at(&self, position: usize) -> CellReferenceIndex {
+        CellReferenceIndex {
+            sheet: self.origin.left.sheet,
+            row: self.origin.left.row + (position / self.width) as i32,
+            column: self.origin.left.column + (position % self.width) as i32,
+        }
+    }
+}
+
 impl<'a> Model<'a> {
+    /// Reads the criteria ranges once for a call with range or array
+    /// criteria (`Walked`), over `origin` down to `last_row`.
+    fn walk(
+        &mut self,
+        origin: Range,
+        last_row: i32,
+        ranges: &[Range],
+        criteria: &[CalcResult],
+    ) -> Walked {
+        let width = (origin.right.column - origin.left.column + 1).max(0) as usize;
+        let mut values: Vec<Vec<CalcResult>> = vec![Vec::new(); ranges.len()];
+        for row in origin.left.row..=last_row {
+            for column in origin.left.column..=origin.right.column {
+                for (range, walked) in ranges.iter().zip(values.iter_mut()) {
+                    walked.push(self.evaluate_cell(CellReferenceIndex {
+                        sheet: range.left.sheet,
+                        row: range.left.row + row - origin.left.row,
+                        column: range.left.column + column - origin.left.column,
+                    }));
+                }
+            }
+        }
+        let count = values.first().map_or(0, Vec::len);
+        let mut mask = vec![true; count];
+        let mut indexes = Vec::with_capacity(criteria.len());
+        for (criterion, walked) in criteria.iter().zip(&values) {
+            if is_grid(criterion) {
+                indexes.push(Some(ValueIndex::new(walked)));
+                continue;
+            }
+            indexes.push(None);
+            let fn_criterion = build_criteria(criterion, self.locale);
+            for (meets, value) in mask.iter_mut().zip(walked) {
+                *meets = *meets && fn_criterion(value);
+            }
+        }
+        Walked {
+            origin,
+            width,
+            values,
+            indexes,
+            mask,
+        }
+    }
+
+    /// COUNTIFS whose criteria include a range or an array: the criteria
+    /// ranges are read once (`Walked`), and each element is answered from
+    /// them. Gives what `count_ifs` gives for each element. `None` for a
+    /// first range of whole rows, which `count_ifs` walks itself.
+    fn count_ifs_walked(
+        &mut self,
+        ranges: &[Range],
+        criteria: Vec<CalcResult>,
+        cell: CellReferenceIndex,
+    ) -> Option<CalcResult> {
+        let first = ranges[0].clone();
+        if first.left.column == 1 && first.right.column == LAST_COLUMN {
+            return None;
+        }
+        let (max_row, _) = match self.used_area(first.left.sheet) {
+            Ok(area) => area,
+            Err(message) => return Some(CalcResult::new_error(Error::ERROR, cell, message)),
+        };
+        let open_row = first.left.row == 1 && first.right.row == LAST_ROW;
+        let mut last_row = first.right.row;
+        let mut beyond = 0.0;
+        if open_row && max_row < first.right.row {
+            last_row = max_row;
+            let width = first.right.column - first.left.column + 1;
+            beyond = ((LAST_ROW - max_row) * width) as f64;
+            for range in ranges {
+                let first_skipped = range.left.row + (max_row + 1 - first.left.row);
+                self.record_seen_empty_range(
+                    range.left.sheet,
+                    first_skipped,
+                    range.left.column,
+                    range.right.row,
+                    range.right.column,
+                );
+            }
+        }
+        let walked = self.walk(first, last_row, ranges, &criteria);
+        Some(self.for_each_criteria(criteria, cell, |model, scalars| {
+            let locale = model.locale;
+            let mut total = walked.matching(scalars, locale).len() as f64;
+            if beyond > 0.0
+                && scalars
+                    .iter()
+                    .all(|criterion| build_criteria(criterion, locale)(&CalcResult::EmptyCell))
+            {
+                total += beyond;
+            }
+            CalcResult::Number(total)
+        }))
+    }
+
+    /// `aggregate_ifs` and SUMIF when a criterion is a range or an array:
+    /// the criteria ranges are read once (`Walked`), and each element is
+    /// answered from them. Gives what `run_ifs` gives for each element: the
+    /// numbers of the sum range where every criterion holds, in the order of
+    /// the range, or the first error among them.
+    fn aggregate_ifs_walked(
+        &mut self,
+        sum_range: Range,
+        ranges: &[Range],
+        criteria: Vec<CalcResult>,
+        cell: CellReferenceIndex,
+        aggregate: fn(&[f64], CellReferenceIndex) -> CalcResult,
+    ) -> CalcResult {
+        let (last_row, last_column) = match self.clip_to_used_area(
+            sum_range.left.sheet,
+            sum_range.left.row,
+            sum_range.left.column,
+            sum_range.right.row,
+            sum_range.right.column,
+        ) {
+            Ok(corner) => corner,
+            Err(message) => return CalcResult::new_error(Error::ERROR, cell, message),
+        };
+        let origin = Range {
+            left: sum_range.left,
+            right: CellReferenceIndex {
+                sheet: sum_range.left.sheet,
+                row: last_row,
+                column: last_column,
+            },
+        };
+        let walked = self.walk(origin, last_row, ranges, &criteria);
+        self.for_each_criteria(criteria, cell, |model, scalars| {
+            let mut values = Vec::new();
+            for position in walked.matching(scalars, model.locale) {
+                match model.evaluate_cell(walked.cell_at(position)) {
+                    CalcResult::Number(number) => values.push(number),
+                    error @ CalcResult::Error { .. } => return error,
+                    _ => {}
+                }
+            }
+            aggregate(&values, cell)
+        })
+    }
+
     pub(crate) fn fn_countif(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() == 2 {
             let arguments = vec![args[0].clone(), args[1].clone()];
@@ -81,6 +292,11 @@ impl<'a> Model<'a> {
                 ranges.push(Range { left, right });
             } else {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected a range".to_string());
+            }
+        }
+        if criteria.iter().any(is_grid) {
+            if let Some(counted) = self.count_ifs_walked(&ranges, criteria.clone(), cell) {
+                return counted;
             }
         }
         self.for_each_criteria(criteria, cell, |model, criteria| {
@@ -269,6 +485,9 @@ impl<'a> Model<'a> {
             Ok(arguments) => arguments,
             Err(error) => return error,
         };
+        if criteria.iter().any(is_grid) {
+            return self.aggregate_ifs_walked(sum_range, &ranges, criteria, cell, aggregate);
+        }
         self.for_each_criteria(criteria, cell, |model, criteria| {
             let locale = model.locale;
             let fn_criteria: Vec<Criterion<'_>> = criteria
@@ -453,47 +672,22 @@ impl<'a> Model<'a> {
         sum_range: &Node,
         cell: CellReferenceIndex,
     ) -> CalcResult {
-        // Collect the criteria into a 2-D grid of scalar values. A scalar
-        // criterion takes the ordinary (non-spilling) SUMIFS path.
-        let criteria_grid: Vec<Vec<CalcResult>> = match self
-            .evaluate_node_in_context(criteria, cell)
-        {
-            CalcResult::Range { left, right } => {
-                if left.sheet != right.sheet {
-                    return CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        "Ranges are in different sheets".to_string(),
-                    );
-                }
-                let mut grid = Vec::new();
-                for r in left.row..=right.row {
-                    let mut row = Vec::new();
-                    for c in left.column..=right.column {
-                        row.push(self.evaluate_cell(CellReferenceIndex {
-                            sheet: left.sheet,
-                            row: r,
-                            column: c,
-                        }));
-                    }
-                    grid.push(row);
-                }
-                grid
+        // A scalar criterion takes the ordinary (non-spilling) SUMIFS path.
+        let value = self.evaluate_node_in_context(criteria, cell);
+        match &value {
+            CalcResult::Range { left, right } if left.sheet != right.sheet => {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Ranges are in different sheets".to_string(),
+                );
             }
-            CalcResult::Array(array) => array
-                .iter()
-                .map(|row| {
-                    row.iter()
-                        .map(|node| array_node_to_calc_result(node, cell))
-                        .collect()
-                })
-                .collect(),
+            CalcResult::Range { .. } | CalcResult::Array(_) => {}
             _ => {
-                // Single criterion: delegate to SUMIFS, which returns a scalar.
                 let arguments = vec![sum_range.clone(), criteria_range.clone(), criteria.clone()];
                 return self.fn_sumifs(&arguments, cell);
             }
-        };
+        }
 
         // Range/array criteria: resolve the ranges once, then compute one sum
         // per criterion and spill the results.
@@ -505,29 +699,13 @@ impl<'a> Model<'a> {
             Ok(r) => r,
             Err(e) => return e,
         };
-
-        let mut output: Vec<Vec<ArrayNode>> = Vec::with_capacity(criteria_grid.len());
-        for criteria_row in &criteria_grid {
-            let mut out_row: Vec<ArrayNode> = Vec::with_capacity(criteria_row.len());
-            for criterion in criteria_row {
-                let fn_criteria = [build_criteria(criterion, self.locale)];
-                let mut total = 0.0;
-                let node = match self.run_ifs(
-                    &sum_range,
-                    std::slice::from_ref(&criteria_range),
-                    &fn_criteria,
-                    cell,
-                    |v| total += v,
-                ) {
-                    Ok(()) => ArrayNode::Number(total),
-                    Err(CalcResult::Error { error, .. }) => ArrayNode::Error(error),
-                    Err(_) => ArrayNode::Error(Error::ERROR),
-                };
-                out_row.push(node);
-            }
-            output.push(out_row);
-        }
-        CalcResult::Array(output)
+        self.aggregate_ifs_walked(
+            sum_range,
+            &[criteria_range],
+            vec![value],
+            cell,
+            |values, _| CalcResult::Number(values.iter().fold(0.0, |total, value| total + value)),
+        )
     }
 
     pub(crate) fn fn_averageifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

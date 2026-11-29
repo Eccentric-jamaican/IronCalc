@@ -1,6 +1,8 @@
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use regex_lite as regex;
 
+use std::collections::HashMap;
+
 use crate::number_format::parse_finite_number;
 use crate::{
     calc_result::CalcResult,
@@ -496,5 +498,111 @@ pub(crate) fn build_criteria<'a>(
         CalcResult::Range { left: _, right: _ } => Box::new(move |_x| false),
         CalcResult::Array(_) | CalcResult::Lambda(_) => Box::new(move |_x| false),
         CalcResult::EmptyCell | CalcResult::EmptyArg => Box::new(result_is_equal_to_empty),
+    }
+}
+
+/// Where the values of one criteria range lie, by the key an equality
+/// criterion matches them on. For a criterion, `candidates` gives every
+/// position whose value it can match, perhaps with a few it does not: the
+/// caller still checks each one with the criterion `build_criteria` makes, so
+/// the index only narrows the search. A criterion it cannot narrow (one with
+/// a comparison or a wildcard) gives `None`.
+#[derive(Default)]
+pub(crate) struct ValueIndex {
+    numbers: Vec<(f64, usize)>,
+    texts: HashMap<String, Vec<usize>>,
+    booleans: [Vec<usize>; 2],
+    errors: HashMap<String, Vec<usize>>,
+    empty: Vec<usize>,
+}
+
+impl ValueIndex {
+    pub(crate) fn new(values: &[CalcResult]) -> ValueIndex {
+        let mut index = ValueIndex::default();
+        for (position, value) in values.iter().enumerate() {
+            match value {
+                CalcResult::Number(number) => index.numbers.push((*number, position)),
+                CalcResult::String(text) => {
+                    if let Some(number) = parse_finite_number(text) {
+                        index.numbers.push((number, position));
+                    }
+                    index
+                        .texts
+                        .entry(text.to_lowercase())
+                        .or_default()
+                        .push(position);
+                }
+                CalcResult::Boolean(b) => index.booleans[usize::from(*b)].push(position),
+                CalcResult::Error { error, .. } => index
+                    .errors
+                    .entry(error.to_string())
+                    .or_default()
+                    .push(position),
+                CalcResult::EmptyCell => index.empty.push(position),
+                _ => {}
+            }
+        }
+        index.numbers.sort_by(|a, b| a.0.total_cmp(&b.0));
+        index
+    }
+
+    /// The positions of the numbers, and of the texts that read as numbers,
+    /// that an equality with `target` can match: those within twice
+    /// `f64::EPSILON`, a margin wider than the one the criterion allows.
+    fn near(&self, target: f64) -> Vec<usize> {
+        let low = target - 2.0 * f64::EPSILON;
+        let high = target + 2.0 * f64::EPSILON;
+        let start = self.numbers.partition_point(|(number, _)| *number < low);
+        self.numbers[start..]
+            .iter()
+            .take_while(|(number, _)| *number <= high)
+            .map(|(_, position)| *position)
+            .collect()
+    }
+
+    fn listed(list: Option<&Vec<usize>>) -> Vec<usize> {
+        list.cloned().unwrap_or_default()
+    }
+
+    /// The positions `criterion` can match, in increasing order, following
+    /// the branches of `build_criteria`; `None` when it compares or holds a
+    /// wildcard.
+    pub(crate) fn candidates(&self, criterion: &CalcResult, locale: &Locale) -> Option<Vec<usize>> {
+        let mut found = match criterion {
+            CalcResult::String(s) => {
+                if ["<=", ">=", "<>", "<", ">"]
+                    .iter()
+                    .any(|operator| s.starts_with(operator))
+                {
+                    return None;
+                }
+                let v = s.strip_prefix('=').unwrap_or(s);
+                if let Some(f) = parse_finite_number(v) {
+                    self.near(f)
+                } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
+                    self.booleans[usize::from(b)].clone()
+                } else if is_english_error_string(v) {
+                    Self::listed(self.errors.get(v))
+                } else if v.contains('*') || v.contains('?') {
+                    return None;
+                } else if let Some(f) = parse_date_criterion(v, locale) {
+                    self.near(f)
+                } else {
+                    let mut texts = Self::listed(self.texts.get(&v.to_lowercase()));
+                    if v.is_empty() {
+                        texts.extend(&self.empty);
+                    }
+                    texts
+                }
+            }
+            CalcResult::Number(target) => self.near(*target),
+            CalcResult::Boolean(b) => self.booleans[usize::from(*b)].clone(),
+            CalcResult::Error { error, .. } => Self::listed(self.errors.get(&error.to_string())),
+            CalcResult::EmptyCell | CalcResult::EmptyArg => self.near(0.0),
+            CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => Vec::new(),
+        };
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
     }
 }

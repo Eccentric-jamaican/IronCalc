@@ -58,6 +58,7 @@ mod test_forecast;
 mod test_frozen_rows_columns;
 mod test_gcd_lcm;
 mod test_general;
+mod test_ifs_array_criteria;
 mod test_inverted_ranges;
 mod test_is_functions_arrays;
 mod test_issue_623;
