@@ -88,3 +88,19 @@ fn xlookup_gives_one_result_per_lookup_value() {
     assert_eq!(model._get_text("H2"), "1");
     assert_eq!(model._get_text("H3"), "3");
 }
+
+#[test]
+fn xlookup_returns_the_whole_row_of_a_wide_return_range() {
+    let mut model = new_empty_model();
+    model._set("A1", "x");
+    model._set("A2", "y");
+    model._set("B1", "1");
+    model._set("C1", "2");
+    model._set("B2", "3");
+    model._set("C2", "4");
+    model._set("D1", "=XLOOKUP(\"y\",A1:A2,B1:C2)");
+    model.evaluate();
+
+    assert_eq!(model._get_text("D1"), "3");
+    assert_eq!(model._get_text("E1"), "4");
+}

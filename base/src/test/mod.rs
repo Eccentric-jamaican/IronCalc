@@ -107,6 +107,7 @@ mod test_arrays;
 mod test_arrays_and_errors;
 mod test_cell_info_n_sheets;
 mod test_combin_combina;
+mod test_criteria_arrays;
 mod test_cycle_reference;
 mod test_datetime_format;
 mod test_datevalue_rollover;
