@@ -124,3 +124,23 @@ fn a_font_outside_the_theme_stays_outside_it() {
     assert!(first_font.contains("Times New Roman"), "{first_font}");
     assert!(!first_font.contains("<scheme"), "{first_font}");
 }
+
+fn frozen_rows_after(pane_edit: impl Fn(&str) -> String) -> i32 {
+    let mut model = Model::new_empty("panes", "en", "UTC", "en").unwrap();
+    model.set_frozen_rows(0, 3).unwrap();
+    let bytes = edited(&written(&model), "xl/worksheets/sheet1.xml", pane_edit);
+    let workbook = load_from_xlsx_bytes(&bytes, "panes", "en", "UTC").unwrap();
+    workbook.worksheets[0].frozen_rows
+}
+
+#[test]
+fn a_split_written_as_a_decimal_still_freezes_its_rows() {
+    let rows = frozen_rows_after(|text| text.replace("ySplit=\"3\"", "ySplit=\"3.0\""));
+    assert_eq!(rows, 3);
+}
+
+#[test]
+fn panes_frozen_after_a_split_are_frozen() {
+    let rows = frozen_rows_after(|text| text.replace("state=\"frozen\"", "state=\"frozenSplit\""));
+    assert_eq!(rows, 3);
+}
