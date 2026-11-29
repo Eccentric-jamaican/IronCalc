@@ -66,3 +66,13 @@ fn forgetting_the_history_leaves_nothing_to_undo_or_redo() {
     assert!(!model.can_undo() && !model.can_redo());
     assert_eq!(model.get_cell_content(0, 1, 1).unwrap(), "1");
 }
+
+// Filling copies a formula and moves its relative references, as Excel does.
+#[test]
+fn a_copied_formula_moves_its_references() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let copied = model
+        .extend_copied_value("=A1+$B$1", &cell(1, 3), &cell(4, 5))
+        .unwrap();
+    assert_eq!(copied, "=C4+$B$1");
+}
