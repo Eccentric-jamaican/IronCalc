@@ -41,10 +41,10 @@ fn model_with_notes_and_colours() -> Model<'static> {
         .unwrap();
     model.set_sheet_color(1, &Color::Theme(5, -0.25)).unwrap();
     model.workbook.worksheets[0].comments = vec![
-        note("B2", "Ada", "Check the total & the <rate>"),
-        note("C10", "Grace", "Two\nlines"),
+        note("B2", "Reviewer A", "Check the total & the <rate>"),
+        note("C10", "Reviewer B", "Two\nlines"),
     ];
-    model.workbook.worksheets[2].comments = vec![note("A1", "Ada", "On the third sheet")];
+    model.workbook.worksheets[2].comments = vec![note("A1", "Reviewer A", "On the third sheet")];
     model.evaluate();
     model
 }
