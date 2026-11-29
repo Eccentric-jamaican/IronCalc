@@ -94,3 +94,21 @@ fn match_xmatch_and_index_over_arrays() {
     assert_eq!(column_of(&model, "G", 3), ["30", "20", "30"]);
     assert_eq!(column_of(&model, "H", 3), ["2", "1", "2"]);
 }
+
+// A lookup over an array of keys that lands on an empty cell keeps it empty,
+// so &"" gives "", while a spill of it shows 0, as in Excel.
+#[test]
+fn lifted_lookups_keep_empty_cells_empty() {
+    let mut model = new_empty_model();
+    model._set("A1", "x");
+    model._set("A2", "y");
+    model._set("B1", "10");
+    model._set("D1", "=XLOOKUP(A1:A2,A1:A2,B1:B2,\"\")&\"\"");
+    model._set("E1", "=INDEX(B1:B2,{1;2})&\"\"");
+    model._set("F1", "=XLOOKUP(A1:A2,A1:A2,B1:B2,\"\")");
+    model.evaluate();
+
+    assert_eq!(column_of(&model, "D", 2), ["10", ""]);
+    assert_eq!(column_of(&model, "E", 2), ["10", ""]);
+    assert_eq!(column_of(&model, "F", 2), ["10", "0"]);
+}
