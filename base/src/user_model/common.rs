@@ -10,7 +10,7 @@ use crate::{
     constants::{LAST_COLUMN, LAST_ROW},
     expressions::{
         parser::CompletionContext,
-        types::Area,
+        types::{Area, CellReferenceIndex},
         utils::{is_valid_column_number, is_valid_row},
     },
     model::{FmtSettings, Model},
@@ -406,6 +406,43 @@ impl<'a> UserModel<'a> {
         let q = bitcode::encode(&self.send_queue);
         self.send_queue = vec![];
         q
+    }
+
+    /// The inverse of a send queue: applying it with
+    /// [apply_external_diffs](UserModel::apply_external_diffs) undoes what the
+    /// queue did, and inverting it again gives back a queue that redoes it.
+    /// Its lists come in the opposite order, each with the opposite type.
+    ///
+    /// A server that keeps one history for each person uses this to undo a
+    /// change that is not the last one made to the workbook.
+    pub fn invert_diffs(diff_list_str: &[u8]) -> Result<Vec<u8>, String> {
+        let mut queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
+            .map_err(|_| "Error parsing diff list".to_string())?;
+        queue.reverse();
+        for queue_diff in &mut queue {
+            queue_diff.r#type = match queue_diff.r#type {
+                DiffType::Undo => DiffType::Redo,
+                DiffType::Redo => DiffType::Undo,
+            };
+        }
+        Ok(bitcode::encode(&queue))
+    }
+
+    /// Evaluates only the formulas that depend on `changed`, as
+    /// [Model::evaluate_changed] does. Used with evaluation paused, when the
+    /// caller knows which cells its edits touched.
+    pub fn evaluate_changed(
+        &mut self,
+        changed: &[CellReferenceIndex],
+    ) -> Option<Vec<CellReferenceIndex>> {
+        self.model.evaluate_changed(changed)
+    }
+
+    /// Forgets every change that could be undone or redone. A server that
+    /// keeps its own history calls this after each change, so the model's
+    /// history does not grow for as long as the workbook stays open.
+    pub fn forget_history(&mut self) {
+        self.history = History::default();
     }
 
     /// This are external diffs that need to be applied to the model
