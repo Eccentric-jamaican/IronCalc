@@ -122,8 +122,8 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("fonts"))
         .collect::<Vec<&XmlNode>>()[0];
     for font in font_nodes.children() {
-        let mut sz = 11;
-        let mut name = "Inter".to_string();
+        let mut sz = 11.0;
+        let mut name = String::new();
         // NOTE: In Excel you can have simple underline or double underline
         // In IronCalc convert double underline to simple
         // This in excel is u with a value of "double"
@@ -137,15 +137,15 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         // explicit <color rgb="FF000000"/>.
         let mut color: Color = Color::None;
         let mut family = 2;
-        let mut scheme = FontScheme::default();
+        let mut scheme = FontScheme::None;
         for feature in font.children() {
             match feature.tag_name() {
                 "sz" => {
                     sz = feature
                         .attribute("val")
-                        .unwrap_or("11")
-                        .parse::<i32>()
-                        .unwrap_or(11);
+                        .and_then(|value| value.parse::<f64>().ok())
+                        .filter(|value| value.is_finite() && *value > 0.0)
+                        .unwrap_or(11.0);
                 }
                 "color" => {
                     color = get_color_indexed(feature, theme, indexed)?;
@@ -164,7 +164,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 }
                 // ECMA-376 §18.8.29 (`name`): the `val` attribute is the font's typeface.
                 "name" => {
-                    name = feature.attribute("val").unwrap_or("Inter").to_string();
+                    name = feature.attribute("val").unwrap_or("").to_string();
                 }
                 "family" => {
                     family = feature

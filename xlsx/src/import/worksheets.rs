@@ -860,12 +860,15 @@ fn get_sheet_view(ws: &XmlNode) -> SheetView {
         .filter(|n| n.has_tag_name("sheetView"))
         .collect::<Vec<&XmlNode>>();
 
-    // We are only expecting one `sheetView` element. Otherwise return a default
-    if sheet_view.len() != 1 {
+    // A sheet saved with more than one window has one `sheetView` for each.
+    // IronCalc keeps one: the first window's, which Excel opens with.
+    let first_window = sheet_view
+        .iter()
+        .find(|view| view.attribute("workbookViewId").unwrap_or("0") == "0")
+        .or(sheet_view.first());
+    let Some(sheet_view) = first_window.copied() else {
         return SheetView::default();
-    }
-
-    let sheet_view = sheet_view[0];
+    };
     let show_grid_lines = sheet_view.attribute("showGridLines").unwrap_or("1") == "1";
 
     let pane = sheet_view

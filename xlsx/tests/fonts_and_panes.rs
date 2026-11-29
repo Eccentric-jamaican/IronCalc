@@ -23,7 +23,7 @@ fn parts(bytes: &[u8]) -> Vec<(String, String)> {
         }
         let mut text = String::new();
         file.read_to_string(&mut text).unwrap();
-        found.push((file.name().to_string(), text));
+        found.push((file.name().unwrap().to_string(), text));
     }
     found
 }
@@ -51,9 +51,7 @@ fn edited(bytes: &[u8], part: &str, edit: impl Fn(&str) -> String) -> Vec<u8> {
 
 fn plain_workbook() -> Vec<u8> {
     let mut model = Model::new_empty("fonts", "en", "UTC", "en").unwrap();
-    model
-        .set_user_input(0, 1, 1, "text".to_string())
-        .unwrap();
+    model.set_user_input(0, 1, 1, "text".to_string()).unwrap();
     model.evaluate();
     written(&model)
 }
