@@ -352,7 +352,7 @@ impl<'a> Model<'a> {
                     CalcResult::String(text) => ArrayNode::String(text),
                     CalcResult::Boolean(logical) => ArrayNode::Boolean(logical),
                     CalcResult::Error { error, .. } => ArrayNode::Error(error),
-                    CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Number(0.0),
+                    CalcResult::EmptyCell | CalcResult::EmptyArg => ArrayNode::Empty,
                     CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
                         ArrayNode::Error(Error::VALUE)
                     }

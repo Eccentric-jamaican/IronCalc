@@ -400,7 +400,6 @@ impl<'a> Model<'a> {
                     CalcResult::Range { .. } | CalcResult::Array(_) => {
                         ArrayNode::Error(Error::VALUE)
                     }
-                    CalcResult::EmptyCell => ArrayNode::Number(0.0),
                     other => calc_result_to_array_node(other),
                 });
             }
