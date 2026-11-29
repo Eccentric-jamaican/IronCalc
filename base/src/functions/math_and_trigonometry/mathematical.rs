@@ -546,12 +546,9 @@ impl<'a> Model<'a> {
 
     /// SUMIFS(sum_range, criteria_range1, criteria1, [criteria_range2, criteria2], ...)
     pub(crate) fn fn_sumifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let sum = |value| total += value;
-        if let Err(e) = self.apply_ifs(args, cell, sum) {
-            return e;
-        }
-        CalcResult::Number(total)
+        self.aggregate_ifs(args, cell, |values, _| {
+            CalcResult::Number(values.iter().fold(0.0, |total, value| total + value))
+        })
     }
 
     pub(crate) fn fn_round(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

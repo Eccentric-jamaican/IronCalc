@@ -1,3 +1,4 @@
+use crate::arithmetic::bcast_idx;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::util::build_criteria;
@@ -59,17 +60,11 @@ impl<'a> Model<'a> {
         }
 
         let case_count = args_count / 2;
-        // NB: this is a beautiful example of the borrow checker
-        // The order of these two definitions cannot be swapped.
         let mut criteria = Vec::new();
-        let mut fn_criteria = Vec::new();
-        let ranges = &mut Vec::new();
+        let mut ranges = Vec::new();
         for case_index in 0..case_count {
             let criterion = self.evaluate_node_in_context(&args[case_index * 2 + 1], cell);
             criteria.push(criterion);
-            // NB: We cannot do:
-            // fn_criteria.push(build_criteria(&criterion));
-            // because criterion doesn't live long enough
             let result = self.evaluate_node_in_context(&args[case_index * 2], cell);
             if result.is_error() {
                 return result;
@@ -88,9 +83,23 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected a range".to_string());
             }
         }
-        for criterion in criteria.iter() {
-            fn_criteria.push(build_criteria(criterion, self.locale));
-        }
+        self.for_each_criteria(criteria, cell, |model, criteria| {
+            model.count_ifs(&ranges, criteria, cell)
+        })
+    }
+
+    /// COUNTIFS for one value of each criterion.
+    fn count_ifs(
+        &mut self,
+        ranges: &[Range],
+        criteria: &[CalcResult],
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let case_count = ranges.len();
+        let fn_criteria: Vec<Criterion<'_>> = criteria
+            .iter()
+            .map(|criterion| build_criteria(criterion, self.locale))
+            .collect();
 
         let mut total = 0.0;
         let first_range = &ranges[0];
@@ -183,15 +192,13 @@ impl<'a> Model<'a> {
         CalcResult::Number(total)
     }
 
-    pub(crate) fn apply_ifs<F>(
+    /// The sum range, the criteria ranges and the criteria of SUMIFS,
+    /// AVERAGEIFS, MAXIFS and MINIFS.
+    fn ifs_arguments(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
-        apply: F,
-    ) -> Result<(), CalcResult>
-    where
-        F: FnMut(f64),
-    {
+    ) -> Result<(Range, Vec<Range>, Vec<CalcResult>), CalcResult> {
         let args_count = args.len();
         if args_count < 3 || args_count.is_multiple_of(2) {
             return Err(CalcResult::new_args_number_error(cell));
@@ -218,18 +225,12 @@ impl<'a> Model<'a> {
         };
 
         let case_count = (args_count - 1) / 2;
-        // NB: this is a beautiful example of the borrow checker
-        // The order of these two definitions cannot be swapped.
         let mut criteria = Vec::new();
-        let mut fn_criteria = Vec::new();
-        let ranges = &mut Vec::new();
+        let mut ranges = Vec::new();
         for case_index in 1..=case_count {
             let criterion = self.evaluate_node_in_context(&args[case_index * 2], cell);
             // NB: criterion might be an error. That's ok
             criteria.push(criterion);
-            // NB: We cannot do:
-            // fn_criteria.push(build_criteria(&criterion));
-            // because criterion doesn't live long enough
             let result = self.evaluate_node_in_context(&args[case_index * 2 - 1], cell);
             if result.is_error() {
                 return Err(result);
@@ -252,18 +253,106 @@ impl<'a> Model<'a> {
                 ));
             }
         }
-        for criterion in criteria.iter() {
-            fn_criteria.push(build_criteria(criterion, self.locale));
-        }
+        Ok((sum_range, ranges, criteria))
+    }
 
-        self.run_ifs(&sum_range, ranges.as_slice(), &fn_criteria, cell, apply)
+    /// SUMIFS, AVERAGEIFS, MAXIFS and MINIFS: `aggregate` turns the numbers
+    /// that meet every criterion into the result, once per criterion when a
+    /// criteria argument is a range or an array.
+    pub(crate) fn aggregate_ifs(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        aggregate: fn(&[f64], CellReferenceIndex) -> CalcResult,
+    ) -> CalcResult {
+        let (sum_range, ranges, criteria) = match self.ifs_arguments(args, cell) {
+            Ok(arguments) => arguments,
+            Err(error) => return error,
+        };
+        self.for_each_criteria(criteria, cell, |model, criteria| {
+            let locale = model.locale;
+            let fn_criteria: Vec<Criterion<'_>> = criteria
+                .iter()
+                .map(|criterion| build_criteria(criterion, locale))
+                .collect();
+            let mut values = Vec::new();
+            match model.run_ifs(&sum_range, &ranges, &fn_criteria, cell, |value| {
+                values.push(value)
+            }) {
+                Ok(()) => aggregate(&values, cell),
+                Err(error) => error,
+            }
+        })
+    }
+
+    /// Computes `one` for the criteria as they are, or, when any of them is a
+    /// range or an array, once per element, giving an array of the results.
+    /// Several array criteria are paired element by element. One with a single
+    /// row or column repeats to cover the others; a position that one of them
+    /// lacks gives #N/A.
+    fn for_each_criteria(
+        &mut self,
+        criteria: Vec<CalcResult>,
+        cell: CellReferenceIndex,
+        mut one: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
+    ) -> CalcResult {
+        let mut grids: Vec<Option<Vec<Vec<ArrayNode>>>> = Vec::with_capacity(criteria.len());
+        for criterion in &criteria {
+            grids.push(match criterion {
+                CalcResult::Range { left, right } => Some(self.evaluate_range(*left, *right)),
+                CalcResult::Array(array) => Some(array.clone()),
+                _ => None,
+            });
+        }
+        if grids.iter().all(Option::is_none) {
+            return one(self, &criteria);
+        }
+        let rows = grids.iter().flatten().map(Vec::len).max().unwrap_or(0);
+        let columns = grids
+            .iter()
+            .flatten()
+            .map(|grid| grid.first().map_or(0, Vec::len))
+            .max()
+            .unwrap_or(0);
+        let mut output = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut output_row = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let mut scalars = Vec::with_capacity(criteria.len());
+                for (criterion, grid) in criteria.iter().zip(&grids) {
+                    let Some(grid) = grid else {
+                        scalars.push(criterion.clone());
+                        continue;
+                    };
+                    let width = grid.first().map_or(0, Vec::len);
+                    let found = bcast_idx(grid.len(), row)
+                        .and_then(|r| grid.get(r))
+                        .and_then(|values| bcast_idx(width, column).and_then(|c| values.get(c)));
+                    match found {
+                        Some(node) => scalars.push(array_node_to_calc_result(node, cell)),
+                        None => break,
+                    }
+                }
+                output_row.push(if scalars.len() < criteria.len() {
+                    ArrayNode::Error(Error::NA)
+                } else {
+                    match one(self, &scalars) {
+                        CalcResult::Number(number) => ArrayNode::Number(number),
+                        CalcResult::Error { error, .. } => ArrayNode::Error(error),
+                        _ => ArrayNode::Error(Error::VALUE),
+                    }
+                });
+            }
+            output.push(output_row);
+        }
+        CalcResult::Array(output)
     }
 
     /// Walks `sum_range` and applies `apply` to every numeric cell whose parallel
     /// cell in each criteria range satisfies the matching criterion. `ranges` and
     /// `fn_criteria` are parallel (one criteria range and one predicate per case).
     ///
-    /// Shared by [`Model::apply_ifs`] and the array-criteria path of SUMIF.
+    /// Shared by [`Model::aggregate_ifs`] and the array-criteria path of SUMIF.
     pub(crate) fn run_ifs<F>(
         &mut self,
         sum_range: &Range,
@@ -442,49 +531,29 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_averageifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut total = 0.0;
-        let mut count = 0.0;
-
-        let average = |value: f64| {
-            total += value;
-            count += 1.0;
-        };
-        if let Err(e) = self.apply_ifs(args, cell, average) {
-            return e;
-        }
-
-        if count == 0.0 {
-            return CalcResult::Error {
-                error: Error::DIV,
-                origin: cell,
-                message: "division by 0".to_string(),
-            };
-        }
-        CalcResult::Number(total / count)
+        self.aggregate_ifs(args, cell, |values, cell| {
+            if values.is_empty() {
+                return CalcResult::Error {
+                    error: Error::DIV,
+                    origin: cell,
+                    message: "division by 0".to_string(),
+                };
+            }
+            CalcResult::Number(
+                values.iter().fold(0.0, |total, value| total + value) / values.len() as f64,
+            )
+        })
     }
 
     pub(crate) fn fn_minifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut min = f64::INFINITY;
-        let apply_min = |value: f64| min = value.min(min);
-        if let Err(e) = self.apply_ifs(args, cell, apply_min) {
-            return e;
-        }
-
-        if min.is_infinite() {
-            min = 0.0;
-        }
-        CalcResult::Number(min)
+        self.aggregate_ifs(args, cell, |values, _| {
+            CalcResult::Number(values.iter().copied().reduce(f64::min).unwrap_or(0.0))
+        })
     }
 
     pub(crate) fn fn_maxifs(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        let mut max = -f64::INFINITY;
-        let apply_max = |value: f64| max = value.max(max);
-        if let Err(e) = self.apply_ifs(args, cell, apply_max) {
-            return e;
-        }
-        if max.is_infinite() {
-            max = 0.0;
-        }
-        CalcResult::Number(max)
+        self.aggregate_ifs(args, cell, |values, _| {
+            CalcResult::Number(values.iter().copied().reduce(f64::max).unwrap_or(0.0))
+        })
     }
 }

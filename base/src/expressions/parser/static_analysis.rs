@@ -475,6 +475,14 @@ fn sumif_static_result(args: &[Node]) -> StaticResult {
     }
 }
 
+/// COUNTIFS, SUMIFS, AVERAGEIFS, MAXIFS and MINIFS give one result per
+/// criterion when a criteria argument is a range or an array. Their criteria
+/// are the arguments after the first `skip`, every second one.
+fn criteria_static_result(args: &[Node], skip: usize) -> StaticResult {
+    let criteria: Vec<Node> = args.iter().skip(skip + 1).step_by(2).cloned().collect();
+    scalar_arguments(&criteria)
+}
+
 fn static_analysis_offset(args: &[Node]) -> StaticResult {
     // If first argument is a single cell reference and there are no4th and 5th argument,
     // or they are 1, then it is a scalar
@@ -617,6 +625,21 @@ fn args_signature_one_vector(arg_count: usize) -> Vec<Signature> {
     } else {
         vec![Signature::Error; arg_count]
     }
+}
+
+/// COUNTIFS, SUMIFS, AVERAGEIFS, MAXIFS and MINIFS: the ranges are vectors and
+/// the criteria, every second argument after the first `skip`, are scalars,
+/// so a formula from before dynamic arrays intersects a range criterion.
+fn args_signature_ifs(arg_count: usize, skip: usize) -> Vec<Signature> {
+    (0..arg_count)
+        .map(|index| {
+            if index > skip && (index - skip) % 2 == 1 {
+                Signature::Scalar
+            } else {
+                Signature::Vector
+            }
+        })
+        .collect()
 }
 
 fn args_signature_sumif(arg_count: usize) -> Vec<Signature> {
@@ -1097,7 +1120,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Sqrtpi => args_signature_scalars(arg_count, 1, 0),
         Function::Sum => vec![Signature::Vector; arg_count],
         Function::Sumif => args_signature_sumif_spill(arg_count),
-        Function::Sumifs => vec![Signature::Vector; arg_count],
+        Function::Sumifs => args_signature_ifs(arg_count, 1),
         Function::Tan => args_signature_scalars(arg_count, 1, 0),
         Function::Tanh => args_signature_scalars(arg_count, 1, 0),
         Function::ErrorType => args_signature_scalars(arg_count, 1, 0),
@@ -1192,14 +1215,14 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Avedev => vec![Signature::Vector; arg_count],
         Function::Averagea => vec![Signature::Vector; arg_count],
         Function::Averageif => args_signature_sumif(arg_count),
-        Function::Averageifs => vec![Signature::Vector; arg_count],
+        Function::Averageifs => args_signature_ifs(arg_count, 1),
         Function::Count => vec![Signature::Vector; arg_count],
         Function::Counta => vec![Signature::Vector; arg_count],
         Function::Countblank => vec![Signature::Vector; arg_count],
         Function::Countif => args_signature_sumif(arg_count),
-        Function::Countifs => vec![Signature::Vector; arg_count],
-        Function::Maxifs => vec![Signature::Vector; arg_count],
-        Function::Minifs => vec![Signature::Vector; arg_count],
+        Function::Countifs => args_signature_ifs(arg_count, 0),
+        Function::Maxifs => args_signature_ifs(arg_count, 1),
+        Function::Minifs => args_signature_ifs(arg_count, 1),
         Function::Date => args_signature_scalars(arg_count, 3, 0),
         Function::Datedif => args_signature_scalars(arg_count, 3, 0),
         Function::Datevalue => args_signature_scalars(arg_count, 1, 0),
@@ -1756,7 +1779,7 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Sqrtpi => StaticResult::Scalar,
         Function::Sum => StaticResult::Scalar,
         Function::Sumif => sumif_static_result(args),
-        Function::Sumifs => not_implemented(args),
+        Function::Sumifs => criteria_static_result(args, 1),
         Function::Tan => scalar_arguments(args),
         Function::Tanh => scalar_arguments(args),
         Function::ErrorType => not_implemented(args),
@@ -1873,15 +1896,15 @@ fn static_analysis_on_function(kind: &Function, args: &[Node]) -> StaticResult {
         Function::Average => not_implemented(args),
         Function::Averagea => not_implemented(args),
         Function::Avedev => not_implemented(args),
-        Function::Averageif => not_implemented(args),
-        Function::Averageifs => not_implemented(args),
+        Function::Averageif => sumif_static_result(args),
+        Function::Averageifs => criteria_static_result(args, 1),
         Function::Count => not_implemented(args),
         Function::Counta => not_implemented(args),
         Function::Countblank => not_implemented(args),
-        Function::Countif => not_implemented(args),
-        Function::Countifs => not_implemented(args),
-        Function::Maxifs => not_implemented(args),
-        Function::Minifs => not_implemented(args),
+        Function::Countif => sumif_static_result(args),
+        Function::Countifs => criteria_static_result(args, 0),
+        Function::Maxifs => criteria_static_result(args, 1),
+        Function::Minifs => criteria_static_result(args, 1),
         // DATE broadcasts element-wise: an array/range argument yields an array.
         Function::Date => scalar_arguments(args),
         Function::Datedif => not_implemented(args),
