@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod _rels;
+mod comments;
 mod conditional_formatting;
 mod doc_props;
 mod dxfs_styles;
@@ -37,6 +38,7 @@ fn get_content_types_xml(workbook: &Workbook) -> String {
         r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#.to_string(),
         r#"<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>"#.to_string(),
         r#"<Default Extension="xml" ContentType="application/xml"/>"#.to_string(),
+        r#"<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>"#.to_string(),
         r#"<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>"#.to_string(),
     ];
     for worksheet in 0..workbook.worksheets.len() {
@@ -45,6 +47,12 @@ fn get_content_types_xml(workbook: &Workbook) -> String {
             worksheet + 1
         );
         content.push(sheet);
+        if !workbook.worksheets[worksheet].comments.is_empty() {
+            content.push(format!(
+                r#"<Override PartName="/xl/comments{}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>"#,
+                worksheet + 1
+            ));
+        }
     }
     content.push(
         r#"<Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>"#.to_string(),
@@ -125,7 +133,7 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
     // sheet rels parts (one per sheet with external hyperlinks)
     let mut has_worksheet_rels = false;
     for (sheet_index, worksheet) in workbook.worksheets.iter().enumerate() {
-        if let Some(rels_xml) = worksheets::get_worksheet_xml_rels(worksheet) {
+        if let Some(rels_xml) = worksheets::get_worksheet_xml_rels(worksheet, sheet_index + 1) {
             if !has_worksheet_rels {
                 zip.add_directory("xl/worksheets/_rels", options)?;
                 has_worksheet_rels = true;
@@ -136,6 +144,21 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
             )?;
             zip.write_all(rels_xml.as_bytes())?;
         }
+    }
+    let mut has_drawings = false;
+    for (sheet_index, worksheet) in workbook.worksheets.iter().enumerate() {
+        if worksheet.comments.is_empty() {
+            continue;
+        }
+        let number = sheet_index + 1;
+        zip.start_file(format!("xl/comments{number}.xml"), options)?;
+        zip.write_all(comments::get_comments_xml(&worksheet.comments).as_bytes())?;
+        if !has_drawings {
+            zip.add_directory("xl/drawings", options)?;
+            has_drawings = true;
+        }
+        zip.start_file(format!("xl/drawings/vmlDrawing{number}.vml"), options)?;
+        zip.write_all(comments::get_vml_drawing_xml(&worksheet.comments, number).as_bytes())?;
     }
     for (sheet_index, worksheet) in workbook.worksheets.iter().enumerate() {
         let id = sheet_index + 1;

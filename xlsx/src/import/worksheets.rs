@@ -343,6 +343,13 @@ fn load_comments<R: Read + std::io::Seek>(
     let file = archive.by_name(path)?;
     let doc = XmlNode::parse(BufReader::new(file))?;
     let ws = &doc;
+    let authors: Vec<String> = ws
+        .children()
+        .filter(|n| n.has_tag_name("authors"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name("author"))
+        .map(|n| n.text().unwrap_or("").to_string())
+        .collect();
     let comment_list = ws
         .children()
         .filter(|n| n.has_tag_name("commentList"))
@@ -356,8 +363,12 @@ fn load_comments<R: Read + std::io::Seek>(
                 .collect::<Vec<String>>()
                 .join("");
             let cell_ref = get_attribute(comment, "ref")?.to_string();
-            // TODO: Read author_name from the list of authors
-            let author_name = "".to_string();
+            let author_name = comment
+                .attribute("authorId")
+                .and_then(|id| id.parse::<usize>().ok())
+                .and_then(|id| authors.get(id))
+                .cloned()
+                .unwrap_or_default();
             comments.push(Comment {
                 text,
                 author_name,

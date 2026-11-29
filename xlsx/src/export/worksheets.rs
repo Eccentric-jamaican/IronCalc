@@ -38,6 +38,7 @@ use ironcalc_base::{
 };
 
 use crate::export::conditional_formatting::get_conditional_formatting_xml;
+use crate::export::styles_util::get_color_xml;
 
 use super::{escape::escape_xml, xml_constants::XML_DECLARATION};
 
@@ -127,7 +128,7 @@ fn get_tooltip_attribute(tooltip: &Option<String>) -> String {
 
 /// The rels part of the worksheet (`xl/worksheets/_rels/sheetN.xml.rels`) holding one
 /// relationship per external link, or `None` if the worksheet has no external links.
-pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet) -> Option<String> {
+pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet, sheet_number: usize) -> Option<String> {
     let mut relationships_str: Vec<String> = vec![];
     let mut rel_id = 0;
     for (_, link) in get_sorted_links(worksheet) {
@@ -138,6 +139,14 @@ pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet) -> Option<String> {
                 "<Relationship Id=\"rId{rel_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"{target}\" TargetMode=\"External\"/>"
             ));
         }
+    }
+    if !worksheet.comments.is_empty() {
+        let comments_id = rel_id + 1;
+        let drawing_id = notes_drawing_rel_id(worksheet);
+        relationships_str.push(format!(
+            "<Relationship Id=\"rId{comments_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments{sheet_number}.xml\"/>\
+<Relationship Id=\"rId{drawing_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/vmlDrawing{sheet_number}.vml\"/>"
+        ));
     }
     if relationships_str.is_empty() {
         return None;
@@ -178,6 +187,39 @@ fn get_array_formula_attribute(
     };
     let formula = &to_excel_array_formula_string(parsed_formula, &cell_ref);
     escape_xml(formula).to_string()
+}
+
+/// The id of the relationship from a sheet to the VML drawing of its notes.
+/// It comes after the sheet's external links and its comments part.
+fn notes_drawing_rel_id(worksheet: &Worksheet) -> usize {
+    let external = get_sorted_links(worksheet)
+        .iter()
+        .filter(|(_, link)| matches!(link, Link::External { .. }))
+        .count();
+    external + 2
+}
+
+/// The `<sheetPr>` element, which holds the colour of the sheet's tab.
+fn get_sheet_properties(worksheet: &Worksheet) -> String {
+    let tab_color = get_color_xml(&worksheet.color, "tabColor");
+    if tab_color.is_empty() {
+        String::new()
+    } else {
+        format!("<sheetPr>{tab_color}</sheetPr>")
+    }
+}
+
+/// The `<legacyDrawing>` element that points at the VML drawing of the
+/// sheet's notes, or nothing when the sheet has none.
+fn get_legacy_drawing(worksheet: &Worksheet) -> String {
+    if worksheet.comments.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<legacyDrawing r:id=\"rId{}\"/>",
+            notes_drawing_rel_id(worksheet)
+        )
+    }
 }
 
 pub(crate) fn get_worksheet_xml(
@@ -670,10 +712,13 @@ pub(crate) fn get_worksheet_xml(
         get_conditional_formatting_xml(&worksheet.conditional_formatting);
 
     let hyperlinks_section = get_hyperlinks_section(worksheet);
+    let sheet_properties = get_sheet_properties(worksheet);
+    let legacy_drawing = get_legacy_drawing(worksheet);
 
     format!(
         "{XML_DECLARATION}\
 <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+  {sheet_properties}\
   <dimension ref=\"{dimension}\"/>\
   <sheetViews>\
     <sheetView workbookViewId=\"0\"{show_grid_lines}{tab_selected}>\
@@ -687,6 +732,7 @@ pub(crate) fn get_worksheet_xml(
   {merge_cells_section}\
   {cf_sections}\
   {hyperlinks_section}\
+  {legacy_drawing}\
   {cf_ext_lst}\
 </worksheet>"
     )

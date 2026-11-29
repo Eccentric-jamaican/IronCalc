@@ -35,7 +35,7 @@ fn model_with_notes_and_colours() -> Model<'static> {
     let mut model = Model::new_empty("notes", "en", "UTC", "en").unwrap();
     model.add_sheet("Second").unwrap();
     model.add_sheet("Third").unwrap();
-    model._set("A1", "first");
+    model.set_user_input(0, 1, 1, "first".to_string()).unwrap();
     model
         .set_sheet_color(0, &Color::Rgb("#FF8800".to_string()))
         .unwrap();
