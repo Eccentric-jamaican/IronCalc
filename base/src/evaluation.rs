@@ -343,6 +343,11 @@ pub(crate) struct Dependencies {
     /// anchor's result changes every cell of it, so whoever reads one of them
     /// depends on the anchor.
     outputs: HashMap<CellKey, Area, KeyBuild>,
+    /// The area each dynamic anchor's array needed when it last ran. Whether
+    /// the array spills depends on what those cells hold, so a change to one
+    /// of them runs the anchor again. Kept apart from what its formula reads:
+    /// an anchor always needs its own spill, and that alone is not a loop.
+    needs: HashMap<CellKey, Area, KeyBuild>,
 }
 
 impl Dependencies {
@@ -352,6 +357,7 @@ impl Dependencies {
 
     /// Drops what `formula` read, before it runs again or once it is gone.
     fn forget(&mut self, formula: CellKey) {
+        self.needs.remove(&formula);
         let Some(reads) = self.reads.remove(&formula) else {
             return;
         };
@@ -407,8 +413,14 @@ impl Dependencies {
 
     /// Every formula that read a cell of one of `areas`, or read a formula
     /// that did, and so on. A formula that is an array anchor changes the
-    /// whole area it occupies, so the readers of that area are followed too.
-    fn dependents(&self, areas: impl IntoIterator<Item = Area>) -> HashSet<CellKey, KeyBuild> {
+    /// whole area it occupies, so the readers of that area are followed too,
+    /// and an anchor whose array needs a cell of an area depends on it. The
+    /// need of `apart` is left out.
+    fn dependents(
+        &self,
+        areas: impl IntoIterator<Item = Area>,
+        apart: Option<CellKey>,
+    ) -> HashSet<CellKey, KeyBuild> {
         let mut found: HashSet<CellKey, KeyBuild> = HashSet::default();
         let mut todo: Vec<Area> = areas.into_iter().collect();
         while let Some(area) = todo.pop() {
@@ -434,6 +446,11 @@ impl Dependencies {
             for read in &met {
                 if let Some(by_area) = self.area_readers.get(read) {
                     readers.extend(by_area);
+                }
+            }
+            for (anchor, need) in &self.needs {
+                if need.meets(&area) && apart != Some(*anchor) {
+                    readers.push(*anchor);
                 }
             }
             for reader in readers {
@@ -932,7 +949,7 @@ impl<'a> Model<'a> {
         }
         let volatile = self.volatile_formulas();
         seeds.extend(volatile.iter().map(|cell| Area::cell(*cell)));
-        let mut again = self.evaluation.dependencies.dependents(seeds);
+        let mut again = self.evaluation.dependencies.dependents(seeds, None);
         again.extend(changed.iter().map(|cell| key(*cell)));
         again.extend(volatile);
         let order: HashMap<CellReferenceIndex, usize> = self
@@ -1028,7 +1045,7 @@ impl<'a> Model<'a> {
     pub(crate) fn note_spill_area(&mut self, anchor: CellReferenceIndex, width: i32, height: i32) {
         if self.evaluation.in_pass {
             let area = Area::spilled_from(anchor, width, height);
-            self.evaluation.dependencies.add_area(key(anchor), area);
+            self.evaluation.dependencies.needs.insert(key(anchor), area);
         }
     }
 
@@ -1036,7 +1053,8 @@ impl<'a> Model<'a> {
     /// about to write `cells` and clear `clears`: whoever reads a cell that
     /// changes and was not set to run joins the pass. Returns `false`, with
     /// the pass abandoned, when a formula that may have read such a cell
-    /// already ran.
+    /// already ran, the anchor among them: its own formula then reads its
+    /// spill through others, a loop.
     pub(crate) fn follow_spill(
         &mut self,
         anchor: CellReferenceIndex,
@@ -1056,12 +1074,12 @@ impl<'a> Model<'a> {
         if changed.is_empty() {
             return true;
         }
-        let readers = self.evaluation.dependencies.dependents(changed);
+        let readers = self
+            .evaluation
+            .dependencies
+            .dependents(changed, Some(key(anchor)));
         let mut joining: Vec<CellReferenceIndex> = Vec::new();
         for reader in readers {
-            if reader == key(anchor) {
-                continue;
-            }
             if self.evaluation.cells.contains_key(&reader) {
                 self.evaluation.restart = Some(Restart::PartialPass(anchor));
                 return false;
