@@ -48,7 +48,7 @@ use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::binary_search::SearchValues;
 use crate::model::Model;
-use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
+use crate::types::{ArrayKind, Cell, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -189,6 +189,45 @@ impl Area {
             && (self.row1..=self.row2).contains(&row)
             && (self.column1..=self.column2).contains(&column)
     }
+
+    /// The area of one cell.
+    fn cell((sheet, row, column): CellKey) -> Area {
+        Area {
+            sheet,
+            row1: row,
+            column1: column,
+            row2: row,
+            column2: column,
+        }
+    }
+
+    /// The area an array of `width` by `height` takes from `anchor`.
+    fn spilled_from(anchor: CellReferenceIndex, width: i32, height: i32) -> Area {
+        Area {
+            sheet: anchor.sheet,
+            row1: anchor.row,
+            column1: anchor.column,
+            row2: anchor.row + height - 1,
+            column2: anchor.column + width - 1,
+        }
+    }
+
+    fn meets(&self, other: &Area) -> bool {
+        self.sheet == other.sheet
+            && self.row1 <= other.row2
+            && other.row1 <= self.row2
+            && self.column1 <= other.column2
+            && other.column1 <= self.column2
+    }
+
+    fn size(&self) -> i64 {
+        (self.row2 - self.row1 + 1) as i64 * (self.column2 - self.column1 + 1) as i64
+    }
+
+    fn cells(&self) -> impl Iterator<Item = CellKey> + '_ {
+        (self.row1..=self.row2)
+            .flat_map(move |row| (self.column1..=self.column2).map(move |c| (self.sheet, row, c)))
+    }
 }
 
 /// What one formula read the last time it ran: the single cells, and the
@@ -214,6 +253,12 @@ pub(crate) struct Dependencies {
     reads: HashMap<CellKey, Reads, KeyBuild>,
     cell_readers: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
     area_readers: HashMap<Area, HashSet<CellKey, KeyBuild>, KeyBuild>,
+    /// The area each array anchor occupied when it last ran, its own cell
+    /// included: the spill of a dynamic array, `(1, 1)` when it holds one
+    /// value or is blocked, the fixed area of a CSE array. A change to the
+    /// anchor's result changes every cell of it, so whoever reads one of them
+    /// depends on the anchor.
+    outputs: HashMap<CellKey, Area, KeyBuild>,
 }
 
 impl Dependencies {
@@ -262,50 +307,51 @@ impl Dependencies {
         self.area_readers.entry(area).or_default().insert(formula);
     }
 
-    /// Every formula that read one of `cells`, or read a formula that did,
-    /// and so on.
-    fn dependents(&self, cells: impl IntoIterator<Item = CellKey>) -> HashSet<CellKey, KeyBuild> {
+    /// Records the area `anchor` occupies after it ran (`outputs`).
+    fn record_output(&mut self, anchor: CellKey, area: Area) {
+        self.outputs.insert(anchor, area);
+    }
+
+    fn output(&self, anchor: CellKey) -> Option<Area> {
+        self.outputs.get(&anchor).copied()
+    }
+
+    /// Every formula that read a cell of one of `areas`, or read a formula
+    /// that did, and so on. A formula that is an array anchor changes the
+    /// whole area it occupies, so the readers of that area are followed too.
+    fn dependents(&self, areas: impl IntoIterator<Item = Area>) -> HashSet<CellKey, KeyBuild> {
         let mut found: HashSet<CellKey, KeyBuild> = HashSet::default();
-        let mut todo: Vec<CellKey> = cells.into_iter().collect();
-        while let Some(cell) = todo.pop() {
-            let by_cell = self.cell_readers.get(&cell).into_iter().flatten();
-            let by_area = self
-                .area_readers
-                .iter()
-                .filter(|(area, _)| area.contains(cell))
-                .flat_map(|(_, readers)| readers);
-            for reader in by_cell.chain(by_area) {
-                if found.insert(*reader) {
-                    todo.push(*reader);
+        let mut todo: Vec<Area> = areas.into_iter().collect();
+        while let Some(area) = todo.pop() {
+            let mut readers: Vec<CellKey> = Vec::new();
+            if area.size() <= self.cell_readers.len() as i64 {
+                for cell in area.cells() {
+                    if let Some(by_cell) = self.cell_readers.get(&cell) {
+                        readers.extend(by_cell);
+                    }
+                }
+            } else {
+                for (cell, by_cell) in &self.cell_readers {
+                    if area.contains(*cell) {
+                        readers.extend(by_cell);
+                    }
+                }
+            }
+            for (read, by_area) in &self.area_readers {
+                if read.meets(&area) {
+                    readers.extend(by_area);
+                }
+            }
+            for reader in readers {
+                if found.insert(reader) {
+                    todo.push(Area::cell(reader));
+                    if let Some(output) = self.outputs.get(&reader) {
+                        todo.push(*output);
+                    }
                 }
             }
         }
         found
-    }
-}
-
-/// Whether a cell takes part in an array in a way an evaluation of changed
-/// cells does not follow: a spill cell, a CSE area, or a dynamic array that
-/// spills or is blocked. A dynamic array of one cell that holds a value, such
-/// as a formula whose result is a reference (`INDIRECT`, `INDEX`), writes
-/// nothing beyond its own cell, like any formula.
-fn spills(cell: &Cell) -> bool {
-    match cell {
-        Cell::SpillCell { .. } => true,
-        Cell::ArrayFormula {
-            kind: ArrayKind::Dynamic,
-            r: (1, 1),
-            v,
-            ..
-        } => matches!(
-            v,
-            FormulaValue::Error {
-                ei: Error::SPILL,
-                ..
-            }
-        ),
-        Cell::ArrayFormula { .. } => true,
-        _ => false,
     }
 }
 
@@ -365,10 +411,11 @@ pub(crate) enum Restart {
     /// The evaluation of B2 will want to delete C2 and C3 which are the stale cells.
     StaleCells(CellReferenceIndex, Vec<CellKey>),
     /// In an evaluation of changed cells, this formula met something only a
-    /// full evaluation decides the same way: its result is an array, which
-    /// would spill into cells nobody marked as changed, or it is on a loop,
-    /// whose verdict can depend on the order cells are evaluated in. The
-    /// whole workbook is evaluated instead.
+    /// full evaluation decides the same way: it is on a loop, whose verdict
+    /// can depend on the order cells are evaluated in, or it is an array whose
+    /// spill changed cells that a formula evaluated earlier in the pass may
+    /// have read through a formula that did not run. The whole workbook is
+    /// evaluated instead.
     PartialPass(CellReferenceIndex),
 }
 
@@ -574,6 +621,16 @@ pub(crate) struct Evaluation {
     /// In an evaluation of changed cells, the formulas that run again. Any
     /// other formula keeps the value it has.
     pub(crate) only: Option<HashSet<CellKey, KeyBuild>>,
+    /// In an evaluation of changed cells, formulas found to depend on cells
+    /// an array spilled into or gave up during the pass, which were not known
+    /// to run when it started. They run once the roots have.
+    pub(crate) pending: Vec<CellReferenceIndex>,
+    /// In an evaluation of changed cells, every cell an array wrote or
+    /// cleared, with what it held before, first change first. If the pass is
+    /// abandoned they are put back, so that the full evaluation that follows
+    /// starts from the sheet as the edit left it: which array keeps contested
+    /// cells depends on what the sheet held.
+    pub(crate) array_writes: Vec<(CellKey, Option<Cell>)>,
     /// True while `evaluate()` is running a pass. Outside a pass (conditional
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
@@ -664,6 +721,8 @@ impl Default for Evaluation {
             restart: None,
             dependencies: Dependencies::default(),
             only: None,
+            pending: Vec::new(),
+            array_writes: Vec::new(),
             in_pass: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
@@ -741,18 +800,26 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&spills_before);
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
-        self.evaluation.dependencies.complete =
-            log.restarts == 0 && self.evaluation.circular.is_empty() && !self.has_arrays();
+        self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
     }
 
     /// Evaluates the formulas that depend on `changed`, cells whose content
     /// was set or cleared since the last evaluation, and leaves every other
-    /// formula as it is. The result is the one `evaluate` gives. Returns the
-    /// formula cells that ran again, or `None` when the whole workbook was
-    /// evaluated instead: when no full evaluation has recorded what each
-    /// formula reads since cells last moved, when the workbook has dynamic
-    /// arrays, or when an array would be involved.
+    /// formula as it is. The result is the one `evaluate` gives.
+    ///
+    /// Returns the cells whose content the evaluation may have changed: the
+    /// formulas that ran again and the cells their arrays wrote or cleared.
+    /// Returns `None` when the whole workbook was evaluated instead: when no
+    /// full evaluation has recorded what each formula reads since cells last
+    /// moved, or when the pass met something only a full evaluation decides
+    /// (`Restart`).
+    ///
+    /// Arrays run in the order the full evaluation keeps for them
+    /// (`anchor_order`), before every other formula, as they do there. An
+    /// array whose spill grows or shrinks changes cells nobody marked: the
+    /// formulas that read them join the pass, or, when one that already ran
+    /// may have read them, the whole workbook is evaluated.
     pub fn evaluate_changed(
         &mut self,
         changed: &[CellReferenceIndex],
@@ -761,60 +828,167 @@ impl<'a> Model<'a> {
             self.evaluate();
             return None;
         }
+        let mut seeds: Vec<Area> = Vec::new();
         for cell in changed {
+            seeds.push(Area::cell(key(*cell)));
+            if let Some(output) = self.evaluation.dependencies.outputs.remove(&key(*cell)) {
+                seeds.push(output);
+            }
             self.evaluation.dependencies.forget(key(*cell));
         }
         let volatile = self.volatile_formulas();
-        let seeds: Vec<CellKey> = changed
-            .iter()
-            .map(|cell| key(*cell))
-            .chain(volatile.iter().copied())
-            .collect();
-        let mut again = self
+        seeds.extend(volatile.iter().map(|cell| Area::cell(*cell)));
+        let mut again = self.evaluation.dependencies.dependents(seeds);
+        again.extend(changed.iter().map(|cell| key(*cell)));
+        again.extend(volatile);
+        let order: HashMap<CellReferenceIndex, usize> = self
             .evaluation
-            .dependencies
-            .dependents(seeds.iter().copied());
-        again.extend(seeds);
-        let mut roots: Vec<CellReferenceIndex> = Vec::new();
+            .anchor_order
+            .iter()
+            .enumerate()
+            .map(|(position, anchor)| (*anchor, position))
+            .collect();
+        let mut anchors: Vec<CellReferenceIndex> = Vec::new();
+        let mut formulas: Vec<CellReferenceIndex> = Vec::new();
         for (sheet, row, column) in &again {
             let cell = CellReferenceIndex {
                 sheet: *sheet,
                 row: *row,
                 column: *column,
             };
-            match self.fetch_cell(cell).as_deref() {
-                Some(found) if spills(found) => {
-                    self.evaluate();
-                    return None;
-                }
-                Some(found) if FormulaCell::of(found).is_some() => roots.push(cell),
-                _ => {}
+            match self.fetch_cell(cell).as_deref().and_then(FormulaCell::of) {
+                Some(FormulaCell {
+                    array: Some((true, _)),
+                    ..
+                }) => anchors.push(cell),
+                Some(_) => formulas.push(cell),
+                None => {}
             }
         }
-        roots.sort_by_key(|cell| key(*cell));
-        let ran: HashSet<CellKey, KeyBuild> = roots.iter().map(|cell| key(*cell)).collect();
-        if self.run_pass_over(roots.clone(), Some(ran)).is_some() {
+        anchors.sort_by_key(|cell| (order.get(cell).copied().unwrap_or(usize::MAX), key(*cell)));
+        formulas.sort_by_key(|cell| key(*cell));
+        let roots: Vec<CellReferenceIndex> = anchors.into_iter().chain(formulas).collect();
+        self.evaluation.array_writes.clear();
+        if self.run_pass_over(roots, Some(again)).is_some() {
+            self.undo_array_writes();
             self.evaluate();
             return None;
         }
+        let mut touched: Vec<CellKey> = self.evaluation.cells.keys().copied().collect();
+        touched.extend(
+            std::mem::take(&mut self.evaluation.array_writes)
+                .into_iter()
+                .map(|(cell, _)| cell),
+        );
+        touched.sort_unstable();
+        touched.dedup();
         // Every formula is current now: those that depended on the changes
         // ran again, the others kept their values. Conditional formatting
         // reads them as they are instead of evaluating them on demand.
         self.evaluation.only = Some(HashSet::default());
         self.evaluate_conditional_formatting();
         self.evaluation.only = None;
-        Some(roots)
+        Some(
+            touched
+                .into_iter()
+                .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
+                .collect(),
+        )
     }
 
-    /// Whether any cell belongs to an array, as its anchor or as a cell it
-    /// spilled into, a leftover one included.
-    fn has_arrays(&self) -> bool {
-        self.sheets_with_formulas().any(|(_, worksheet)| {
-            worksheet
-                .sheet_data
-                .cells()
-                .any(|(_, _, cell)| spills(&cell))
-        })
+    /// Puts back what arrays wrote in an abandoned evaluation of changed
+    /// cells, last change first (`array_writes`).
+    fn undo_array_writes(&mut self) {
+        let writes = std::mem::take(&mut self.evaluation.array_writes);
+        for ((sheet, row, column), before) in writes.into_iter().rev() {
+            let Ok(worksheet) = self.workbook.worksheet_mut(sheet) else {
+                continue;
+            };
+            let _ = match before {
+                Some(cell) => worksheet.update_cell(row, column, cell),
+                None => worksheet.cell_clear_contents(row, column),
+            };
+        }
+    }
+
+    /// In an evaluation of changed cells, notes what a cell held before an
+    /// array writes or clears it (`array_writes`).
+    pub(crate) fn note_array_write(&mut self, sheet: u32, row: i32, column: i32) {
+        if self.evaluation.only.is_none() || !self.evaluation.in_pass {
+            return;
+        }
+        let before = self
+            .workbook
+            .worksheet(sheet)
+            .ok()
+            .and_then(|worksheet| worksheet.cell(row, column))
+            .map(|cell| cell.into_owned());
+        self.evaluation
+            .array_writes
+            .push(((sheet, row, column), before));
+    }
+
+    /// Records, on behalf of the dynamic anchor at `anchor`, that its outcome
+    /// depends on what the cells of the area its array needs hold: a value
+    /// typed there blocks it, and clearing a blocking cell lets it spill.
+    pub(crate) fn note_spill_area(&mut self, anchor: CellReferenceIndex, width: i32, height: i32) {
+        if self.evaluation.in_pass {
+            let area = Area::spilled_from(anchor, width, height);
+            self.evaluation.dependencies.add_area(key(anchor), area);
+        }
+    }
+
+    /// In an evaluation of changed cells, follows an array at `anchor` that is
+    /// about to write `cells` and clear `clears`: whoever reads a cell that
+    /// changes and was not set to run joins the pass. Returns `false`, with
+    /// the pass abandoned, when a formula that may have read such a cell
+    /// already ran.
+    pub(crate) fn follow_spill(
+        &mut self,
+        anchor: CellReferenceIndex,
+        cells: &[CellKey],
+        clears: &[CellKey],
+    ) -> bool {
+        if self.evaluation.only.is_none() || !self.evaluation.in_pass {
+            return true;
+        }
+        let before = self.evaluation.dependencies.output(key(anchor));
+        let changed: Vec<Area> = cells
+            .iter()
+            .filter(|cell| before.is_none_or(|area| !area.contains(**cell)))
+            .chain(clears)
+            .map(|cell| Area::cell(*cell))
+            .collect();
+        if changed.is_empty() {
+            return true;
+        }
+        let readers = self.evaluation.dependencies.dependents(changed);
+        let mut joining: Vec<CellReferenceIndex> = Vec::new();
+        for reader in readers {
+            if reader == key(anchor) {
+                continue;
+            }
+            if self.evaluation.cells.contains_key(&reader) {
+                self.evaluation.restart = Some(Restart::PartialPass(anchor));
+                return false;
+            }
+            if self
+                .evaluation
+                .only
+                .as_ref()
+                .is_some_and(|only| only.contains(&reader))
+            {
+                continue;
+            }
+            let (sheet, row, column) = reader;
+            joining.push(CellReferenceIndex { sheet, row, column });
+        }
+        joining.sort_by_key(|cell| key(*cell));
+        if let Some(only) = self.evaluation.only.as_mut() {
+            only.extend(joining.iter().map(|cell| key(*cell)));
+        }
+        self.evaluation.pending.extend(joining);
+        true
     }
 
     /// The formula cells whose formula calls a function in `VOLATILE`.
@@ -1030,19 +1204,28 @@ impl<'a> Model<'a> {
         state.depth = 0;
         state.unwinding = false;
         state.only = only;
+        state.pending.clear();
         state.in_pass = true;
         self.clear_variable_stack();
         self.clear_lambdas();
 
         let mut restart = None;
-        for cell in roots {
-            self.evaluation.root = Some(cell);
-            self.evaluate_cell(cell);
-            if self.evaluation.restart.is_some() {
-                restart = self.evaluation.restart.take();
+        let mut next = roots;
+        while !next.is_empty() {
+            for cell in next {
+                self.evaluation.root = Some(cell);
+                self.evaluate_cell(cell);
+                if self.evaluation.restart.is_some() {
+                    restart = self.evaluation.restart.take();
+                    break;
+                }
+            }
+            if restart.is_some() {
                 break;
             }
+            next = std::mem::take(&mut self.evaluation.pending);
         }
+        self.evaluation.pending.clear();
         debug_assert!(
             self.evaluation
                 .used_areas
@@ -1150,7 +1333,21 @@ impl<'a> Model<'a> {
             // Outside a pass there is no driver, so the anchor is simply
             // evaluated now.
             (ArrayKind::Dynamic, None) => {
-                if self.evaluation.in_pass {
+                if self.evaluation.in_pass && self.evaluation.only.is_some() {
+                    // An evaluation of changed cells runs the arrays first, so
+                    // this one either keeps the cells it has or is set to run
+                    // and has not yet: it runs now, and the read starts over.
+                    let runs = self
+                        .evaluation
+                        .only
+                        .as_ref()
+                        .is_some_and(|only| only.contains(&key(anchor_reference)));
+                    if !runs {
+                        return self.stored_value(cell_reference);
+                    }
+                    self.evaluate_cell(anchor_reference);
+                    self.evaluate_cell(cell_reference)
+                } else if self.evaluation.in_pass {
                     // Inside a pass the driver has always set the root.
                     let reader = self.evaluation.root.unwrap_or(anchor_reference);
                     self.evaluation.restart = Some(Restart::StaleRead {
@@ -1289,15 +1486,6 @@ impl<'a> Model<'a> {
         } else {
             result
         };
-        let spills_over = match &result {
-            CalcResult::Array(rows) => {
-                rows.len() != 1 || rows.first().is_some_and(|row| row.len() != 1)
-            }
-            _ => false,
-        };
-        if self.evaluation.only.is_some() && spills_over {
-            self.evaluation.restart = Some(Restart::PartialPass(cell_reference));
-        }
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
@@ -1312,6 +1500,15 @@ impl<'a> Model<'a> {
         }
         if self.evaluation.restart.is_some() {
             return CalcResult::EmptyCell;
+        }
+        if cell.array.is_some() && self.evaluation.in_pass {
+            let (width, height) = match self.fetch_cell(cell_reference).as_deref() {
+                Some(Cell::ArrayFormula { r, .. }) => *r,
+                _ => (1, 1),
+            };
+            self.evaluation
+                .dependencies
+                .record_output(key, Area::spilled_from(cell_reference, width, height));
         }
         self.evaluation.cells.insert(key, CellState::Evaluated);
         // Return what was stored, so that a dependent evaluated in this pass

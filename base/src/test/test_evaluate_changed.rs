@@ -114,7 +114,7 @@ fn a_volatile_formula_runs_on_every_change() {
 }
 
 #[test]
-fn moving_cells_or_arrays_evaluate_everything() {
+fn moving_cells_evaluates_everything_and_arrays_do_not() {
     let mut model = new_empty_model();
     model._set("A1", "1");
     model._set("B1", "=A1+1");
@@ -126,10 +126,10 @@ fn moving_cells_or_arrays_evaluate_everything() {
     model._set("A2", "6");
     assert_eq!(ran(&mut model, &["A2"]), Some(vec!["B2".to_owned()]));
     model._set("C1", "=SEQUENCE(3)");
-    assert_eq!(ran(&mut model, &["C1"]), None);
+    assert!(ran(&mut model, &["C1"]).is_some());
     assert_eq!(model._get_text("C3"), "3");
     model._set("C1", "4");
-    assert_eq!(ran(&mut model, &["C1"]), None);
+    assert!(ran(&mut model, &["C1"]).is_some());
     assert_eq!(model._get_text("C3"), "");
 }
 

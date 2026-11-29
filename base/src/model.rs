@@ -994,6 +994,9 @@ impl<'a> Model<'a> {
         let original_range = cell.array;
         let s = cell.s;
         let formula = cell.f;
+        if original_range.is_some() {
+            self.note_array_write(sheet, row, column);
+        }
         // Handle array results separately: they always return early, writing all cells
         // themselves. By dispatching here we avoid needing an unreachable arm in the
         // `new_cell` match below.
@@ -1028,6 +1031,11 @@ impl<'a> Model<'a> {
                 Some((false, (original_width, original_height))) => {
                     // CSE array formula: fill the declared range with the array values.
                     // Use relative indices for get_value_from_array (1-based).
+                    for r in row..row + original_height {
+                        for c in column..column + original_width {
+                            self.note_array_write(sheet, r, c);
+                        }
+                    }
                     for r in row..row + original_height {
                         for c in column..column + original_width {
                             let rel_row = r - row + 1;
@@ -1180,6 +1188,11 @@ impl<'a> Model<'a> {
 
         // If the cell is the anchor of a CSE array formula, fill all spill cells
         if let Some((false, (width, height))) = original_range {
+            for r in row..row + height {
+                for c in column..column + width {
+                    self.note_array_write(sheet, r, c);
+                }
+            }
             let spill_value = formula_value_to_spill_value(&formula_value);
             let ws = &mut self.workbook.worksheets[sheet as usize];
             for r in row..row + height {
@@ -1293,6 +1306,7 @@ impl<'a> Model<'a> {
         if row + height - 1 > LAST_ROW || column + width - 1 > LAST_COLUMN {
             return Ok(spill_error("Spill would exceed worksheet bounds"));
         }
+        self.note_spill_area(anchor, width, height);
 
         // Is the area free? Another array's spill cell blocks, whichever anchor
         // came first in the sheet: the spill that exists keeps its cells, as in
@@ -1343,6 +1357,12 @@ impl<'a> Model<'a> {
         if self.spill_contradicts_a_read(anchor, &writes, &clears) {
             return Ok(None);
         }
+        if !self.follow_spill(anchor, &writes, &clears) {
+            return Ok(None);
+        }
+        for &(_, r, c) in writes.iter().chain(&clears) {
+            self.note_array_write(sheet, r, c);
+        }
 
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         for r in row..row + height {
@@ -1387,6 +1407,12 @@ impl<'a> Model<'a> {
         let clears = self.own_spill_cells_outside(anchor, old_area, keep_area)?;
         if self.spill_contradicts_a_read(anchor, &[], &clears) {
             return Ok(false);
+        }
+        if !self.follow_spill(anchor, &[], &clears) {
+            return Ok(false);
+        }
+        for &(sheet, r, c) in &clears {
+            self.note_array_write(sheet, r, c);
         }
         let worksheet = self.workbook.worksheet_mut(anchor.sheet)?;
         for (_, r, c) in clears {
