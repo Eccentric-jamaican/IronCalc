@@ -156,6 +156,126 @@ fn a_loop_is_left_to_a_full_evaluation() {
     assert_eq!(model._get_text("C1"), "10");
 }
 
+#[test]
+fn an_edit_feeding_a_spill_reruns_the_spill_and_its_readers_only() {
+    let mut model = new_empty_model();
+    model._set("A1", "3");
+    model._set("A2", "1");
+    model._set("A3", "2");
+    model._set("B1", "=SORT(A1:A3)");
+    model._set("C1", "=SUM(B1:B3)");
+    model._set("D1", "=B2*10");
+    model._set("E1", "=SUM(B1#)");
+    model._set("F1", "=5*2");
+    model._set("G1", "=F1+1");
+    model.evaluate();
+    model._set("A2", "7");
+    assert_eq!(
+        ran(&mut model, &["A2"]),
+        Some(vec![
+            "B1".to_owned(),
+            "C1".to_owned(),
+            "D1".to_owned(),
+            "E1".to_owned(),
+            "B2".to_owned(),
+            "B3".to_owned()
+        ])
+    );
+    assert_eq!(model._get_text("B1"), "2");
+    assert_eq!(model._get_text("B2"), "3");
+    assert_eq!(model._get_text("B3"), "7");
+    assert_eq!(model._get_text("C1"), "12");
+    assert_eq!(model._get_text("D1"), "30");
+    assert_eq!(model._get_text("E1"), "12");
+    assert_eq!(model._get_text("G1"), "11");
+}
+
+#[test]
+fn a_spill_that_grows_or_shrinks_reaches_the_readers_of_the_cells_it_covers() {
+    let mut model = new_empty_model();
+    model._set("A1", "2");
+    model._set("B1", "=SEQUENCE(A1)");
+    model._set("C1", "=B3");
+    model._set("D1", "=COUNT(B:B)");
+    model._set("E1", "=SUM(B1#)");
+    model._set("F1", "=C1*2");
+    model.evaluate();
+    assert_eq!(model._get_text("C1"), "0");
+    model._set("A1", "3");
+    assert!(ran(&mut model, &["A1"]).is_some());
+    assert_eq!(model._get_text("B3"), "3");
+    assert_eq!(model._get_text("C1"), "3");
+    assert_eq!(model._get_text("D1"), "3");
+    assert_eq!(model._get_text("E1"), "6");
+    assert_eq!(model._get_text("F1"), "6");
+    model._set("A1", "1");
+    assert!(ran(&mut model, &["A1"]).is_some());
+    assert_eq!(model._get_text("B2"), "");
+    assert_eq!(model._get_text("B3"), "");
+    assert_eq!(model._get_text("C1"), "0");
+    assert_eq!(model._get_text("D1"), "1");
+    assert_eq!(model._get_text("E1"), "1");
+    assert_eq!(model._get_text("F1"), "0");
+}
+
+#[test]
+fn typing_into_a_spill_blocks_it_and_clearing_the_cell_lets_it_spill_again() {
+    let mut model = new_empty_model();
+    model._set("B1", "=SEQUENCE(3)");
+    model._set("C1", "=SUM(B1:B3)");
+    model._set("D1", "=ISERROR(B1)");
+    model._set("E1", "=B3");
+    model.evaluate();
+    model._set("B2", "9");
+    assert!(ran(&mut model, &["B2"]).is_some());
+    assert_eq!(model._get_text("B1"), "#SPILL!");
+    assert_eq!(model._get_text("B2"), "9");
+    assert_eq!(model._get_text("B3"), "");
+    assert_eq!(model._get_text("C1"), "#SPILL!");
+    assert_eq!(model._get_text("D1"), "TRUE");
+    assert_eq!(model._get_text("E1"), "0");
+    model._set("B2", "");
+    assert!(ran(&mut model, &["B2"]).is_some());
+    assert_eq!(model._get_text("B1"), "1");
+    assert_eq!(model._get_text("B2"), "2");
+    assert_eq!(model._get_text("B3"), "3");
+    assert_eq!(model._get_text("C1"), "6");
+    assert_eq!(model._get_text("D1"), "FALSE");
+    assert_eq!(model._get_text("E1"), "3");
+}
+
+#[test]
+fn a_new_array_spills_into_cells_that_formulas_read_as_empty() {
+    let mut model = new_empty_model();
+    model._set("A1", "1");
+    model._set("D1", "=C2");
+    model._set("E1", "=A1+1");
+    model.evaluate();
+    model._set("C1", "=SEQUENCE(2)");
+    assert!(ran(&mut model, &["C1"]).is_some());
+    assert_eq!(model._get_text("C2"), "2");
+    assert_eq!(model._get_text("D1"), "2");
+    model._set("C1", "");
+    assert!(ran(&mut model, &["C1"]).is_some());
+    assert_eq!(model._get_text("C2"), "");
+    assert_eq!(model._get_text("D1"), "0");
+}
+
+#[test]
+fn clearing_a_cell_that_blocks_an_array_lets_it_spill() {
+    let mut model = new_empty_model();
+    model._set("B1", "=SEQUENCE(3)");
+    model._set("B3", "x");
+    model._set("C1", "=COUNT(B1:B3)");
+    model.evaluate();
+    assert_eq!(model._get_text("B1"), "#SPILL!");
+    model._set("B3", "");
+    assert!(ran(&mut model, &["B3"]).is_some());
+    assert_eq!(model._get_text("B1"), "1");
+    assert_eq!(model._get_text("B3"), "3");
+    assert_eq!(model._get_text("C1"), "3");
+}
+
 struct Random(u64);
 
 impl Random {
@@ -238,7 +358,16 @@ fn input(random: &mut Random, arrays: bool) -> String {
         19 => format!("=SUMPRODUCT({b},{b})"),
         20 => format!("=MAX({a})-MIN({a})"),
         21 => format!("=VLOOKUP({r},{a},1)"),
-        22 if arrays => format!("=SEQUENCE({n})"),
+        22 | 23 if arrays => match random.below(8) {
+            0 => format!("=SEQUENCE({n})"),
+            1 => format!("=SEQUENCE(MAX(1,MIN(3,{r})))"),
+            2 => format!("=SORT({b})"),
+            3 => format!("=FILTER({b},{b}>3)"),
+            4 => format!("=UNIQUE({b})"),
+            5 => format!("={b}"),
+            6 => format!("=TRANSPOSE({b})"),
+            _ => format!("=SUM({}#)", cell_name(random)),
+        },
         _ => format!("={r}"),
     }
 }
@@ -247,7 +376,7 @@ fn everything(model: &Model) -> Vec<String> {
     let mut texts = Vec::new();
     for sheet in 0..SHEETS.len() as u32 {
         for row in 1..=ROWS + 6 {
-            for column in 1..=COLUMNS + 1 {
+            for column in 1..=COLUMNS + ROWS + 1 {
                 texts.push(model._get_text_at(sheet, row, column));
             }
         }
@@ -258,6 +387,7 @@ fn everything(model: &Model) -> Vec<String> {
 #[test]
 fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     let mut incremental_runs = 0;
+    let mut incremental_array_runs = 0;
     let seeds: u64 = std::env::var("IRONCALC_FUZZ_SEEDS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -312,6 +442,9 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
             let partial = changed_only.evaluate_changed(&positions);
             if partial.is_some() {
                 incremental_runs += 1;
+                if arrays {
+                    incremental_array_runs += 1;
+                }
             }
             history.push(format!("step {step}: {changed:?} ran {partial:?}"));
             everything_model.evaluate();
@@ -327,7 +460,8 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
                 }
                 fresh.evaluate();
                 let from_scratch = everything(&fresh);
-                let per_sheet = ((ROWS + 6) * (COLUMNS + 1)) as usize;
+                let width = (COLUMNS + ROWS + 1) as usize;
+                let per_sheet = (ROWS + 6) as usize * width;
                 let differences: Vec<String> = found
                     .iter()
                     .zip(&expected)
@@ -336,8 +470,8 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
                     .map(|(at, (a, b))| {
                         let c = &from_scratch[at];
                         let sheet = (at / per_sheet) as u32;
-                        let row = ((at % per_sheet) / (COLUMNS + 1) as usize + 1) as i32;
-                        let column = ((at % per_sheet) % (COLUMNS + 1) as usize + 1) as i32;
+                        let row = ((at % per_sheet) / width + 1) as i32;
+                        let column = ((at % per_sheet) % width + 1) as i32;
                         let formula = changed_only
                             .get_cell_formula(sheet, row, column)
                             .unwrap_or_default()
@@ -356,5 +490,9 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
+    );
+    assert!(
+        incremental_array_runs > seeds as usize / 4,
+        "only {incremental_array_runs} edits of workbooks with arrays were evaluated incrementally"
     );
 }
