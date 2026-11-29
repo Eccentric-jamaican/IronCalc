@@ -58,3 +58,33 @@ impl<'a> Decoder<'a, Row> for RowDecoder<'a> {
 impl<'a> Decode<'a> for Row {
     type Decoder = RowDecoder<'a>;
 }
+
+/// In JSON a sheet's cells are its rows in order, each as its number and its
+/// cells with their column: `[[row, [[column, cell], ...]], ...]`. A row that
+/// exists with no cells is written with an empty list, so it stays.
+impl serde::Serialize for super::SheetData {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut rows = serializer.serialize_seq(None)?;
+        for (number, row) in self.rows_in_order() {
+            rows.serialize_element(&(number, row.to_cells()))?;
+        }
+        rows.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for super::SheetData {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let rows = Vec::<(i32, SavedRow)>::deserialize(deserializer)?;
+        let mut data = super::SheetData::new();
+        for (number, cells) in rows {
+            data.set_row(number, cells);
+        }
+        Ok(data)
+    }
+}

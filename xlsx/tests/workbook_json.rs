@@ -12,7 +12,10 @@ fn workbooks(folder: &Path, found: &mut Vec<PathBuf>) {
         let path = entry.unwrap().path();
         if path.is_dir() {
             workbooks(&path, found);
-        } else if path.extension().is_some_and(|extension| extension == "xlsx") {
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "xlsx")
+        {
             found.push(path);
         }
     }
@@ -37,7 +40,22 @@ fn every_test_workbook_round_trips_through_json() {
             continue;
         };
         let back = round_trip(&workbook);
-        assert!(back == workbook, "{} changed through JSON", path.display());
+        if back != workbook {
+            let first = serde_json::to_string(&workbook).unwrap();
+            let second = serde_json::to_string(&back).unwrap();
+            let at = first
+                .bytes()
+                .zip(second.bytes())
+                .position(|(a, b)| a != b)
+                .unwrap_or(0);
+            let from = at.saturating_sub(200);
+            panic!(
+                "{} changed through JSON at {at}: {} | {}",
+                path.display(),
+                &first[from..(at + 200).min(first.len())],
+                &second[from..(at + 200).min(second.len())]
+            );
+        }
         checked += 1;
     }
     assert!(checked > 100, "only {checked} workbooks were read");
@@ -48,7 +66,9 @@ fn every_test_workbook_round_trips_through_json() {
 #[test]
 fn an_edited_workbook_round_trips_through_json() {
     let mut model = UserModel::new_empty("json", "en", "UTC", "en").unwrap();
-    model.set_user_input(0, 1, 1, "https://example.com").unwrap();
+    model
+        .set_user_input(0, 1, 1, "https://example.com")
+        .unwrap();
     model.set_user_input(0, 2, 1, "=SEQUENCE(3)").unwrap();
     model.set_user_input(0, 3, 3, "'0042").unwrap();
     for column in 1..=40 {

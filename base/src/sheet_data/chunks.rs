@@ -90,7 +90,7 @@ impl SheetData {
     }
 
     /// Every row that exists with its number, in ascending order.
-    fn rows_in_order(&self) -> impl Iterator<Item = (i32, &Row)> {
+    pub(super) fn rows_in_order(&self) -> impl Iterator<Item = (i32, &Row)> {
         self.chunks
             .iter()
             .enumerate()
