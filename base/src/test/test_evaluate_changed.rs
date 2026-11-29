@@ -288,6 +288,25 @@ fn a_new_array_spills_into_cells_that_formulas_read_as_empty() {
 }
 
 #[test]
+fn an_array_whose_spill_feeds_its_own_formula_is_a_loop() {
+    let mut model = new_empty_model();
+    model._set("C1", "=B1");
+    model._set("D1", "=C1+1");
+    model.evaluate();
+    model._set("A1", "=SEQUENCE(1,2,C1)");
+    ran(&mut model, &["A1"]);
+    let mut fresh = new_empty_model();
+    fresh._set("C1", "=B1");
+    fresh._set("D1", "=C1+1");
+    fresh._set("A1", "=SEQUENCE(1,2,C1)");
+    fresh.evaluate();
+    for cell in ["A1", "B1", "C1", "D1"] {
+        assert_eq!(model._get_text(cell), fresh._get_text(cell), "{cell}");
+    }
+    assert_eq!(model._get_text("A1"), "#CIRC!");
+}
+
+#[test]
 fn clearing_a_cell_that_blocks_an_array_lets_it_spill() {
     let mut model = new_empty_model();
     model._set("B1", "=SEQUENCE(3)");
