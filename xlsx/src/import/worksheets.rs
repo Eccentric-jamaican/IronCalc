@@ -31,7 +31,7 @@ use super::{
     shared_strings::{decode_xlsx_escapes, SharedStringTable},
     sheet_data::{read_sheet_data, SheetDataXml},
     tables::load_table,
-    util::{get_attribute, get_bool_false, get_color, get_number, resolve_target},
+    util::{get_attribute, get_bool_false, get_color, resolve_target},
 };
 
 pub(crate) struct Sheet {
@@ -879,12 +879,18 @@ fn get_sheet_view(ws: &XmlNode) -> SheetView {
     // 18.18.53 ST_PaneState (Pane State)
     // frozen, frozenSplit, split
     if pane.len() == 1 {
-        if let Some("frozen") = pane[0].attribute("state") {
-            // TODO: Should we assert that topLeft is consistent?
-            // let top_left_cell = pane[0].attribute("topLeftCell").unwrap_or("A1").to_string();
-
-            frozen_columns = get_number(pane[0], "xSplit");
-            frozen_rows = get_number(pane[0], "ySplit");
+        // A pane frozen after the window was split is `frozenSplit`, and some
+        // tools write the split as a decimal such as "1.0".
+        if let Some("frozen" | "frozenSplit") = pane[0].attribute("state") {
+            let split = |name: &str| {
+                pane[0]
+                    .attribute(name)
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .map_or(0, |value| value.round() as i32)
+            };
+            frozen_columns = split("xSplit");
+            frozen_rows = split("ySplit");
         }
     }
     SheetView {
