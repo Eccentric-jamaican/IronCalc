@@ -1,0 +1,70 @@
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic)]
+
+use std::path::{Path, PathBuf};
+
+use ironcalc::import::load_from_xlsx_bytes;
+use ironcalc_base::types::Workbook;
+use ironcalc_base::UserModel;
+
+fn workbooks(folder: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            workbooks(&path, found);
+        } else if path.extension().is_some_and(|extension| extension == "xlsx") {
+            found.push(path);
+        }
+    }
+}
+
+fn round_trip(workbook: &Workbook) -> Workbook {
+    let text = serde_json::to_string(workbook).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+// Every workbook the importer can read comes back from JSON exactly as it was:
+// cells, styles, merges, comments, links, conditional formats, names and all.
+#[test]
+fn every_test_workbook_round_trips_through_json() {
+    let mut found = Vec::new();
+    workbooks(Path::new("tests"), &mut found);
+    found.sort();
+    let mut checked = 0;
+    for path in found {
+        let bytes = std::fs::read(&path).unwrap();
+        let Ok(workbook) = load_from_xlsx_bytes(&bytes, "json", "en", "UTC") else {
+            continue;
+        };
+        let back = round_trip(&workbook);
+        assert!(back == workbook, "{} changed through JSON", path.display());
+        checked += 1;
+    }
+    assert!(checked > 100, "only {checked} workbooks were read");
+}
+
+// A workbook made by editing keeps what the edits added, including the parts
+// keyed by more than a number, such as the link on a cell.
+#[test]
+fn an_edited_workbook_round_trips_through_json() {
+    let mut model = UserModel::new_empty("json", "en", "UTC", "en").unwrap();
+    model.set_user_input(0, 1, 1, "https://example.com").unwrap();
+    model.set_user_input(0, 2, 1, "=SEQUENCE(3)").unwrap();
+    model.set_user_input(0, 3, 3, "'0042").unwrap();
+    for column in 1..=40 {
+        model
+            .set_user_input(0, 9, column, &format!("{}", column * 3))
+            .unwrap();
+    }
+    model.new_sheet().unwrap();
+    model.hide_sheet(1).unwrap();
+    model.set_frozen_rows_count(0, 2).unwrap();
+    model.new_defined_name("rate", None, "Sheet1!$C$3").unwrap();
+    let workbook = &model.get_model().workbook;
+    assert!(!workbook.worksheets[0].links.is_empty());
+    let back = round_trip(workbook);
+    assert!(&back == workbook);
+    let reopened = UserModel::from_model(ironcalc_base::Model::from_workbook(back, "en").unwrap());
+    assert_eq!(reopened.get_formatted_cell_value(0, 4, 1).unwrap(), "3");
+    assert_eq!(reopened.get_cell_content(0, 3, 3).unwrap(), "'0042");
+}
