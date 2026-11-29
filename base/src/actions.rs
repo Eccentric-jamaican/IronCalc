@@ -510,9 +510,19 @@ impl<'a> Model<'a> {
             | Cell::BooleanCell { .. }
             | Cell::NumberCell { .. }
             | Cell::ErrorCell { .. }
-            | Cell::SharedString { .. }
-            | Cell::CellFormula { .. } => {
-                // This is a regular cell, we can just move it.
+            | Cell::SharedString { .. } => {
+                // A value moves as it is. Typing its text in again would read
+                // "0042" as a number, "+1 555" as a formula and "TRUE" as a
+                // boolean, and would drop a quote prefix.
+                self.prepare_cell_for_user_input(sheet, target_row, target_column)?;
+                let worksheet = self.workbook.worksheet_mut(sheet)?;
+                worksheet.remove_cell(source_row, source_column)?;
+                worksheet.update_cell(target_row, target_column, source_cell)?;
+                return Ok(());
+            }
+            Cell::CellFormula { .. } => {
+                // A formula is written again at its new place, which moves
+                // its references.
             }
             Cell::SpillCell { a, .. } => {
                 // A cell of a CSE array is moved together with its anchor, whether
