@@ -37,6 +37,7 @@ mod test_recursive;
 mod test_rename_sheet;
 mod test_row_column;
 mod test_sheet_state;
+mod test_server_history;
 mod test_sheets_undo_redo;
 mod test_styles;
 mod test_to_from_bytes;
