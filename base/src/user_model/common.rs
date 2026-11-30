@@ -522,7 +522,12 @@ impl<'a> UserModel<'a> {
         let style = self.model.get_style_for_cell(sheet, row, column)?;
 
         let line_count = value.split('\n').count() as f64;
-        let row_height = self.model.get_row_height(sheet, row)?;
+        // A hidden row reads as 0 high; fit the text to the height it keeps.
+        let row_height = self
+            .model
+            .workbook
+            .worksheet(sheet)?
+            .get_actual_row_height(row)?;
         // This is in sync with the front-end auto fit row
         let font_size = style.font.sz;
         let line_height = font_size * 1.5;
