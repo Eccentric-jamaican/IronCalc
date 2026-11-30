@@ -425,19 +425,7 @@ impl<'a> UserModel<'a> {
                     let sheet_id = old_data.sheet_id;
                     self.model
                         .insert_sheet(sheet_name, sheet_index, Some(sheet_id))?;
-                    let worksheet = self.model.workbook.worksheet_mut(*sheet)?;
-                    for (row, column, cell) in old_data.sheet_data.cells() {
-                        worksheet.update_cell(row, column, cell.into_owned())?;
-                    }
-                    worksheet.rows = old_data.rows.clone();
-                    worksheet.cols = old_data.cols.clone();
-                    worksheet.show_grid_lines = old_data.show_grid_lines;
-                    worksheet.frozen_columns = old_data.frozen_columns;
-                    worksheet.frozen_rows = old_data.frozen_rows;
-                    worksheet.state = old_data.state.clone();
-                    worksheet.color = old_data.color.clone();
-                    worksheet.merged_cells = old_data.merged_cells.clone();
-                    worksheet.shared_formulas = old_data.shared_formulas.clone();
+                    *self.model.workbook.worksheet_mut(*sheet)? = (**old_data).clone();
                     self.model.reset_parsed_structures();
 
                     self.set_selected_sheet(sheet_index)?;
@@ -640,6 +628,25 @@ impl<'a> UserModel<'a> {
                     // Merged cells block spilling, so a change can affect results
                     needs_evaluation = true;
                     self.model.workbook.worksheet_mut(*sheet)?.merged_cells = old_value.clone();
+                }
+                Diff::SetSheetAnchors {
+                    sheet,
+                    old_value,
+                    new_value: _,
+                } => {
+                    needs_evaluation = true;
+                    self.set_sheet_anchors(*sheet, old_value)?;
+                }
+                Diff::SetWorkbookAnchors {
+                    old_value,
+                    new_value: _,
+                } => {
+                    needs_evaluation = true;
+                    self.set_workbook_anchors(old_value);
+                }
+                Diff::RestoreFormulas { cells } => {
+                    needs_evaluation = true;
+                    self.restore_formulas(cells)?;
                 }
             }
         }
@@ -1092,6 +1099,22 @@ impl<'a> UserModel<'a> {
                     needs_evaluation = true;
                     self.model.workbook.worksheet_mut(*sheet)?.merged_cells = new_value.clone();
                 }
+                Diff::SetSheetAnchors {
+                    sheet,
+                    old_value: _,
+                    new_value,
+                } => {
+                    needs_evaluation = true;
+                    self.set_sheet_anchors(*sheet, new_value)?;
+                }
+                Diff::SetWorkbookAnchors {
+                    old_value: _,
+                    new_value,
+                } => {
+                    needs_evaluation = true;
+                    self.set_workbook_anchors(new_value);
+                }
+                Diff::RestoreFormulas { .. } => {}
             }
         }
 
