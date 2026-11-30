@@ -183,7 +183,12 @@ fn inserting_a_row_runs_again_only_the_formulas_whose_references_hold_other_cell
     model.insert_rows(0, 3, 1).unwrap();
     assert_eq!(
         sorted(ran(&mut model, &[])),
-        Some(vec!["B1", "E1", "F1", "H1"].into_iter().map(String::from).collect())
+        Some(
+            vec!["B1", "E1", "F1", "H1"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        )
     );
     assert_eq!(model._get_formula("C1"), "=A4*2");
     assert_eq!(model._get_formula("D1"), "=SUM(A5:A6)");
@@ -208,7 +213,12 @@ fn deleting_rows_and_columns_runs_again_the_readers_of_what_was_deleted() {
     model.delete_rows(0, 2, 1).unwrap();
     assert_eq!(
         sorted(ran(&mut model, &[])),
-        Some(vec!["C1", "D1", "F1"].into_iter().map(String::from).collect())
+        Some(
+            vec!["C1", "D1", "F1"]
+                .into_iter()
+                .map(String::from)
+                .collect()
+        )
     );
     assert_eq!(model._get_text("C1"), "#REF!");
     assert_eq!(model._get_text("D1"), "13");
@@ -774,19 +784,53 @@ fn contents(model: &Model) -> Vec<String> {
     texts
 }
 
+/// The input of every cell, with spilled cells left out: which array gets a
+/// cell two arrays want depends on history, which undo cannot bring back.
 fn inputs_of(model: &Model) -> Vec<String> {
     let mut texts = Vec::new();
-    for sheet in 0..model.workbook.worksheets.len() as u32 {
+    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
         for row in 1..=SPREAD {
             for column in 1..=SPREAD {
-                texts.push(format!(
-                    "{sheet}:{row}:{column}={}",
-                    model.get_cell_input(sheet, row, column).unwrap_or_default()
-                ));
+                let spilled = matches!(
+                    worksheet.cell(row, column).as_deref(),
+                    Some(crate::types::Cell::SpillCell { .. })
+                );
+                let input = if spilled {
+                    String::new()
+                } else {
+                    model
+                        .get_cell_input(sheet as u32, row, column)
+                        .unwrap_or_default()
+                };
+                texts.push(format!("{sheet}:{row}:{column}={input}"));
             }
         }
     }
     texts
+}
+
+/// Spill cells whose anchor is gone, is not an array, or keeps an area that
+/// does not cover them. Nothing ever clears such a cell.
+fn orphan_spills(model: &Model) -> Vec<String> {
+    use crate::types::Cell;
+    let mut found = Vec::new();
+    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
+        for (row, column, cell) in worksheet.sheet_data.cells() {
+            let Cell::SpillCell { a, .. } = &*cell else {
+                continue;
+            };
+            let covered = match worksheet.cell(a.0, a.1).as_deref() {
+                Some(Cell::ArrayFormula {
+                    r: (width, height), ..
+                }) => row >= a.0 && row < a.0 + height && column >= a.1 && column < a.1 + width,
+                _ => false,
+            };
+            if !covered {
+                found.push(format!("{sheet}:{row}:{column} of {a:?}"));
+            }
+        }
+    }
+    found
 }
 
 /// Lines inserted (`delta > 0`) or deleted at `at` on one sheet.
@@ -821,7 +865,10 @@ impl Lines {
 
 /// What every formula reads after inserting or deleting lines, as the text
 /// the old way of displacing gives it from its place before.
-fn displaced_texts(model: &Model, lines: &Lines) -> std::collections::BTreeMap<(u32, i32, i32), String> {
+fn displaced_texts(
+    model: &Model,
+    lines: &Lines,
+) -> std::collections::BTreeMap<(u32, i32, i32), String> {
     use crate::expressions::parser::stringify::{to_string_displaced, DisplaceData};
     let mut texts = std::collections::BTreeMap::new();
     let data = if lines.rows {
@@ -910,7 +957,13 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         everything_model.pause_evaluation();
         changed_only.evaluate();
         everything_model.evaluate();
-        let mut history: Vec<String> = vec![format!("start {:?}", inputs_of(&start).into_iter().filter(|text| !text.ends_with('=')).collect::<Vec<_>>())];
+        let mut history: Vec<String> = vec![format!(
+            "start {:?}",
+            inputs_of(&start)
+                .into_iter()
+                .filter(|text| !text.ends_with('='))
+                .collect::<Vec<_>>()
+        )];
         let mut undo_stack: Vec<Vec<String>> = Vec::new();
         let mut redo_stack: Vec<Vec<String>> = Vec::new();
         for step_number in 0..30 {
@@ -941,7 +994,9 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
             let mut cells = Vec::new();
             match &step {
                 Step::Edit((sheet, row, column, value)) => {
-                    changed_only.set_user_input(*sheet, *row, *column, value).unwrap();
+                    changed_only
+                        .set_user_input(*sheet, *row, *column, value)
+                        .unwrap();
                     everything_model
                         .set_user_input(*sheet, *row, *column, value)
                         .unwrap();
@@ -1055,7 +1110,13 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 differences(&found, &expected),
                 history.join("\n")
             );
-            if let (Some(expected_inputs), false) = (expected_inputs, mode == Mode::Contested) {
+            let orphans = orphan_spills(changed_only.get_model());
+            assert!(
+                orphans.is_empty(),
+                "seed {seed}, step {step_number}: spill cells no array covers: {orphans:?}\n{}",
+                history.join("\n")
+            );
+            if let Some(expected_inputs) = expected_inputs {
                 let now = inputs_of(changed_only.get_model());
                 assert!(
                     now == expected_inputs,
