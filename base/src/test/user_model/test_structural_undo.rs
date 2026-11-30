@@ -11,7 +11,7 @@ use crate::{
 // formats, frozen panes and tables all point at rows 3 to 6 and columns B and
 // C of the first sheet, so every structural edit below changes some of them
 // in a way that inserting or deleting the same lines again would not undo.
-fn workbook() -> UserModel<'static> {
+pub(super) fn workbook() -> UserModel<'static> {
     let mut model = new_empty_model();
     model.new_sheet();
     for row in 1..=8 {
