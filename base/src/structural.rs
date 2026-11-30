@@ -15,7 +15,7 @@
 use std::collections::HashSet;
 
 use crate::constants::{LAST_COLUMN, LAST_ROW};
-use crate::evaluation::{Area, Axis, CellKey, Fate, Shift};
+use crate::evaluation::{Area, Axis, CellKey, Fate, FormulaCell, Shift};
 use crate::expressions::parser::static_analysis::{run_static_analysis_on_node, StaticResult};
 use crate::expressions::parser::stringify::{to_string_displaced, DisplaceData};
 use crate::expressions::parser::Node;
@@ -37,6 +37,28 @@ const POSITIONAL: [Function; 9] = [
     Function::Sheets,
     Function::Info,
 ];
+
+/// Functions whose result depends on the sheets of the workbook: their names,
+/// how many there are, or the text of a formula. A formula that calls one
+/// runs again after every sheet is added, renamed or deleted.
+const ABOUT_SHEETS: [&str; 6] = [
+    "CELL(",
+    "INDIRECT(",
+    "FORMULATEXT(",
+    "SHEET(",
+    "SHEETS(",
+    "INFO(",
+];
+
+/// Whether `text`, the upper-case text of a formula, names one of `names`,
+/// given in upper case, as a sheet: bare, or quoted with its apostrophes
+/// doubled. A name that turns up anywhere else in the text counts too, which
+/// only runs a formula that did not need to.
+fn names_a_sheet(text: &str, names: &[String]) -> bool {
+    names
+        .iter()
+        .any(|name| text.contains(name.as_str()) || text.contains(&name.replace('\'', "''")))
+}
 
 /// A formula cell a structural edit wrote again, as it was before the edit,
 /// at its place before the edit.
@@ -836,5 +858,84 @@ impl Model<'_> {
         }
         self.displace_evaluation(&shift, dirty);
         Ok(rewritten)
+    }
+}
+
+impl Model<'_> {
+    /// Every formula that a sheet added, renamed or deleted under one of
+    /// `names` (upper case) can change without any cell it read changing: its
+    /// stored text names one of `names` as a sheet, uses one of `words` (see
+    /// `Model::names_about_sheets`), or calls a function of `ABOUT_SHEETS`.
+    pub(crate) fn formulas_about_sheets(&self, names: &[String], words: &[String]) -> Vec<CellKey> {
+        let mut found = Vec::new();
+        for (sheet, worksheet) in self.workbook.worksheets.iter().enumerate() {
+            let about: Vec<bool> = worksheet
+                .shared_formulas
+                .iter()
+                .map(|formula| {
+                    let upper = formula.to_uppercase();
+                    names_a_sheet(&upper, names)
+                        || words.iter().any(|word| upper.contains(word.as_str()))
+                        || ABOUT_SHEETS.iter().any(|function| upper.contains(function))
+                })
+                .collect();
+            if !about.contains(&true) {
+                continue;
+            }
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if let Some(formula) = FormulaCell::of(&cell) {
+                    if about.get(formula.f as usize).copied().unwrap_or(false) {
+                        found.push((sheet as u32, row, column));
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The upper-case names of the defined names and tables that can mean
+    /// something else once a sheet is added, renamed or deleted under one of
+    /// `names` (upper case): a defined name whose formula names one of them
+    /// as a sheet, a table on such a sheet, a defined name that belongs to the
+    /// deleted sheet `deleted` (its id and upper-case name), a table on it,
+    /// and a defined name whose formula uses any of these, and so on. The
+    /// record of reads keeps what a formula read through a name, so only the
+    /// formulas that use these names have to run again.
+    pub(crate) fn names_about_sheets(
+        &self,
+        names: &[String],
+        deleted: Option<(u32, &str)>,
+    ) -> Vec<String> {
+        let on_sheet = |sheet: &str| {
+            let sheet = sheet.to_uppercase();
+            names.contains(&sheet) || deleted.is_some_and(|(_, name)| name == sheet)
+        };
+        let mut words: Vec<String> = self
+            .workbook
+            .tables
+            .values()
+            .filter(|table| on_sheet(&table.sheet_name))
+            .map(|table| table.name.to_uppercase())
+            .collect();
+        let mut left: Vec<(String, String)> = Vec::new();
+        for defined in &self.workbook.defined_names {
+            let formula = defined.formula.to_uppercase();
+            let scoped = deleted.is_some_and(|(id, _)| defined.sheet_id == Some(id));
+            if scoped || names_a_sheet(&formula, names) {
+                words.push(defined.name.to_uppercase());
+            } else {
+                left.push((defined.name.to_uppercase(), formula));
+            }
+        }
+        loop {
+            let (uses, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, formula)| {
+                words.iter().any(|word| formula.contains(word.as_str()))
+            });
+            left = rest;
+            if uses.is_empty() {
+                return words;
+            }
+            words.extend(uses.into_iter().map(|(name, _)| name));
+        }
     }
 }

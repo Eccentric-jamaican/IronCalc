@@ -22,6 +22,8 @@ use crate::{
     utils::ParsedReference,
 };
 
+use crate::evaluation::{CellKey, SheetShift};
+use crate::expressions::types::CellReferenceIndex;
 use crate::tz::Tz;
 
 pub const APPLICATION: &str = "IronCalc Sheets";
@@ -185,14 +187,54 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn reset_parsed_structures(&mut self) {
+        self.parse_again();
+        self.evaluate();
+    }
+
+    /// Parses every formula and defined name again, for the sheets as they
+    /// are now, and leaves every value as it is.
+    fn parse_again(&mut self) {
         let defined_names = self.workbook.get_defined_names_with_scope();
         self.parser
             .set_worksheets_and_names(self.workbook.get_worksheet_names(), defined_names);
+        self.parser.set_tables(self.workbook.tables.clone());
         self.parsed_formulas = vec![];
         self.parse_formulas();
         self.parsed_defined_names = HashMap::new();
         self.parse_defined_names();
-        self.evaluate();
+    }
+
+    /// Parses the formulas again after an empty sheet was added at `index`,
+    /// and keeps the record of reads: the formulas that name the sheet, or
+    /// ask about sheets, run in the next evaluation of changed cells.
+    fn sheet_added(&mut self, index: u32) {
+        self.parse_again();
+        let Some(worksheet) = self.workbook.worksheets.get(index as usize) else {
+            return;
+        };
+        let names = vec![worksheet.name.to_uppercase()];
+        let words = self.names_about_sheets(&names, None);
+        let dirty = self.formulas_about_sheets(&names, &words);
+        self.displace_evaluation(&SheetShift::Inserted(index), dirty);
+    }
+
+    /// Parses the formulas again after the sheet at `index` got back the
+    /// cells it had, and puts every formula on it on the journal of the next
+    /// evaluation of changed cells.
+    pub(crate) fn sheet_filled(&mut self, index: u32) {
+        self.parse_again();
+        let Some(worksheet) = self.workbook.worksheets.get(index as usize) else {
+            return;
+        };
+        let filled: Vec<CellKey> = worksheet
+            .sheet_data
+            .cells()
+            .filter(|(_, _, cell)| cell.has_formula())
+            .map(|(row, column, _)| (index, row, column))
+            .collect();
+        for (sheet, row, column) in filled {
+            self.note_changed(CellReferenceIndex { sheet, row, column });
+        }
     }
 
     /// Gets the base name for new sheets
@@ -210,7 +252,14 @@ impl<'a> Model<'a> {
 
     /// Adds a sheet with a automatically generated name
     pub fn new_sheet(&mut self) -> (String, u32) {
-        self.evaluation.dependencies.clear();
+        let added = self.new_sheet_unevaluated();
+        self.evaluate_changed(&[]);
+        added
+    }
+
+    /// `new_sheet` without evaluating: the next evaluation of changed cells
+    /// runs what the new sheet changes.
+    pub(crate) fn new_sheet_unevaluated(&mut self) -> (String, u32) {
         // First we find a name
         let base_name = self.get_sheet_name();
         let base_name_uppercase = base_name.to_uppercase();
@@ -229,8 +278,9 @@ impl<'a> Model<'a> {
         let sheet_id = self.get_new_sheet_id();
         let worksheet = Model::new_empty_worksheet(&sheet_name, sheet_id);
         self.workbook.worksheets.push(worksheet);
-        self.reset_parsed_structures();
-        (sheet_name, self.workbook.worksheets.len() as u32 - 1)
+        let index = self.workbook.worksheets.len() as u32 - 1;
+        self.sheet_added(index);
+        (sheet_name, index)
     }
 
     /// Inserts a sheet with a particular index
@@ -242,7 +292,19 @@ impl<'a> Model<'a> {
         sheet_index: u32,
         sheet_id: Option<u32>,
     ) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.insert_sheet_unevaluated(sheet_name, sheet_index, sheet_id)?;
+        self.evaluate_changed(&[]);
+        Ok(())
+    }
+
+    /// `insert_sheet` without evaluating: the next evaluation of changed
+    /// cells runs what the new sheet changes.
+    pub(crate) fn insert_sheet_unevaluated(
+        &mut self,
+        sheet_name: &str,
+        sheet_index: u32,
+        sheet_id: Option<u32>,
+    ) -> Result<(), String> {
         if !is_valid_sheet_name(sheet_name) {
             return Err(format!("Invalid name for a sheet: '{sheet_name}'"));
         }
@@ -266,14 +328,13 @@ impl<'a> Model<'a> {
         self.workbook
             .worksheets
             .insert(sheet_index as usize, worksheet);
-        self.reset_parsed_structures();
+        self.sheet_added(sheet_index);
         Ok(())
     }
 
     /// Adds a sheet with a specific name
     /// Fails if a worksheet with that name already exists or the name is invalid
     pub fn add_sheet(&mut self, sheet_name: &str) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
         self.insert_sheet(sheet_name, self.workbook.worksheets.len() as u32, None)
     }
 
@@ -465,7 +526,18 @@ impl<'a> Model<'a> {
         sheet_index: u32,
         new_name: &str,
     ) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.rename_sheet_unevaluated(sheet_index, new_name)?;
+        self.evaluate_changed(&[]);
+        Ok(())
+    }
+
+    /// `rename_sheet_by_index` without evaluating: the next evaluation of
+    /// changed cells runs what the new name changes.
+    pub(crate) fn rename_sheet_unevaluated(
+        &mut self,
+        sheet_index: u32,
+        new_name: &str,
+    ) -> Result<(), String> {
         if !is_valid_sheet_name(new_name) {
             return Err(format!("Invalid name for a sheet: '{new_name}'."));
         }
@@ -476,6 +548,9 @@ impl<'a> Model<'a> {
         }
         // Gets the new name and checks that a sheet with that index exists
         let old_name = self.workbook.worksheet(sheet_index)?.get_name();
+        let names = vec![new_name.to_uppercase()];
+        let words = self.names_about_sheets(&names, None);
+        let dirty = self.formulas_about_sheets(&names, &words);
 
         // Parse all formulas with the old name
         // All internal formulas are R1C1
@@ -522,7 +597,13 @@ impl<'a> Model<'a> {
 
         // Update the name of the worksheet
         self.workbook.worksheet_mut(sheet_index)?.set_name(new_name);
-        self.reset_parsed_structures();
+        for table in self.workbook.tables.values_mut() {
+            if table.sheet_name == old_name {
+                table.sheet_name = new_name.to_string();
+            }
+        }
+        self.parse_again();
+        self.displace_evaluation(&SheetShift::Renamed, dirty);
         Ok(())
     }
 
@@ -530,7 +611,14 @@ impl<'a> Model<'a> {
     ///   * The sheet does not exists
     ///   * It is the last sheet
     pub fn delete_sheet(&mut self, sheet_index: u32) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.delete_sheet_unevaluated(sheet_index)?;
+        self.evaluate_changed(&[]);
+        Ok(())
+    }
+
+    /// `delete_sheet` without evaluating: the next evaluation of changed
+    /// cells runs what the deletion changes.
+    pub(crate) fn delete_sheet_unevaluated(&mut self, sheet_index: u32) -> Result<(), String> {
         let worksheets = &self.workbook.worksheets;
         let sheet_count = worksheets.len() as u32;
         if sheet_count == 1 {
@@ -539,8 +627,12 @@ impl<'a> Model<'a> {
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
         };
-        self.workbook.worksheets.remove(sheet_index as usize);
-        self.reset_parsed_structures();
+        let deleted = self.workbook.worksheets.remove(sheet_index as usize);
+        self.parse_again();
+        let names = vec![deleted.name.to_uppercase()];
+        let words = self.names_about_sheets(&names, Some((deleted.sheet_id, &names[0])));
+        let dirty = self.formulas_about_sheets(&names, &words);
+        self.displace_evaluation(&SheetShift::Deleted(sheet_index), dirty);
         Ok(())
     }
 

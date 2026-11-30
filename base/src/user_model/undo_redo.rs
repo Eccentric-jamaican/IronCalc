@@ -317,7 +317,8 @@ impl<'a> UserModel<'a> {
                     old_value,
                 } => self.model.set_frozen_columns(*sheet, *old_value)?,
                 Diff::NewSheet { index, name: _ } => {
-                    self.model.delete_sheet(*index)?;
+                    needs_evaluation = true;
+                    self.model.delete_sheet_unevaluated(*index)?;
                     if *index > 0 {
                         self.set_selected_sheet(*index - 1)?;
                     }
@@ -343,7 +344,8 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value: _,
                 } => {
-                    self.model.rename_sheet_by_index(*index, old_value)?;
+                    needs_evaluation = true;
+                    self.model.rename_sheet_unevaluated(*index, old_value)?;
                 }
                 Diff::MoveSheet {
                     sheet_index,
@@ -438,9 +440,9 @@ impl<'a> UserModel<'a> {
                     let sheet_index = *sheet;
                     let sheet_id = old_data.sheet_id;
                     self.model
-                        .insert_sheet(sheet_name, sheet_index, Some(sheet_id))?;
+                        .insert_sheet_unevaluated(sheet_name, sheet_index, Some(sheet_id))?;
                     *self.model.workbook.worksheet_mut(*sheet)? = (**old_data).clone();
-                    self.model.reset_parsed_structures();
+                    self.model.sheet_filled(*sheet);
 
                     self.set_selected_sheet(sheet_index)?;
                 }
@@ -859,13 +861,15 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                 } => self.model.set_frozen_columns(*sheet, *new_value)?,
                 Diff::DeleteSheet { sheet, old_data: _ } => {
-                    self.model.delete_sheet(*sheet)?;
+                    needs_evaluation = true;
+                    self.model.delete_sheet_unevaluated(*sheet)?;
                     if *sheet > 0 {
                         self.set_selected_sheet(*sheet - 1)?;
                     }
                 }
                 Diff::NewSheet { index, name } => {
-                    self.model.insert_sheet(name, *index, None)?;
+                    needs_evaluation = true;
+                    self.model.insert_sheet_unevaluated(name, *index, None)?;
                     self.set_selected_sheet(*index)?;
                 }
                 Diff::DuplicateSheet {
@@ -883,7 +887,8 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                     new_value,
                 } => {
-                    self.model.rename_sheet_by_index(*index, new_value)?;
+                    needs_evaluation = true;
+                    self.model.rename_sheet_unevaluated(*index, new_value)?;
                 }
                 Diff::MoveSheet {
                     sheet_index,

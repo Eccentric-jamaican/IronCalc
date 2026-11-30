@@ -672,9 +672,10 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [Model::new_sheet]
     pub fn new_sheet(&mut self) -> Result<(), String> {
-        let (name, index) = self.model.new_sheet();
+        let (name, index) = self.model.new_sheet_unevaluated();
         self.set_selected_sheet(index)?;
         self.push_diff_list(vec![Diff::NewSheet { index, name }]);
+        self.evaluate_if_not_paused();
         Ok(())
     }
 
@@ -685,7 +686,7 @@ impl<'a> UserModel<'a> {
     /// * [Model::insert_sheet]
     pub fn add_sheet(&mut self, name: &str) -> Result<(), String> {
         let index = self.model.workbook.worksheets.len() as u32;
-        self.model.insert_sheet(name, index, None)?;
+        self.model.insert_sheet_unevaluated(name, index, None)?;
         self.set_selected_sheet(index)?;
         self.push_diff_list(vec![Diff::NewSheet {
             index,
@@ -721,7 +722,7 @@ impl<'a> UserModel<'a> {
         let before = self.before_structural(Structural::DeleteSheet { index: sheet })?;
         let sheet_count = self.model.workbook.worksheets.len() as u32;
 
-        self.model.delete_sheet(sheet)?;
+        self.model.delete_sheet_unevaluated(sheet)?;
 
         let mut diff_list = self.restore_diffs(before)?;
         diff_list.push(Diff::DeleteSheet { sheet, old_data });
@@ -732,6 +733,7 @@ impl<'a> UserModel<'a> {
             self.view.sheet = sheet_count - 2;
         }
         self.view.sheets.remove(&sheet_id);
+        self.evaluate_if_not_paused();
         Ok(())
     }
 
@@ -744,12 +746,13 @@ impl<'a> UserModel<'a> {
         if old_value == new_name {
             return Ok(());
         }
-        self.model.rename_sheet_by_index(sheet, new_name)?;
+        self.model.rename_sheet_unevaluated(sheet, new_name)?;
         self.push_diff_list(vec![Diff::RenameSheet {
             index: sheet,
             old_value,
             new_value: new_name.to_string(),
         }]);
+        self.evaluate_if_not_paused();
         Ok(())
     }
 
