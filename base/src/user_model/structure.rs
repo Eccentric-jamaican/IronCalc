@@ -396,13 +396,40 @@ impl UserModel<'_> {
         self.model.note_formulas_using(&changed);
     }
 
-    /// Puts back formula cells as a structural edit found them. An array
-    /// there now gives up its spill, and an array put back spills again from
-    /// nothing when it next runs: the size it had is history, and every
-    /// spill cell has to lie within the size its anchor keeps, or nothing
-    /// would ever clear it.
+    /// Puts back formula cells as a structural edit found them. A cell that
+    /// holds the same formula in the same style already stays as it is: the
+    /// opposite edit wrote it back, and its value is the current one. An
+    /// array there now gives up its spill, and an array put back spills
+    /// again from nothing when it next runs: the size it had is history, and
+    /// every spill cell has to lie within the size its anchor keeps, or
+    /// nothing would ever clear it.
     pub(crate) fn restore_formulas(&mut self, cells: &[SavedFormula]) -> Result<(), String> {
         for saved in cells {
+            let same_formula = match (
+                self.model
+                    .workbook
+                    .worksheet(saved.sheet)?
+                    .cell(saved.row, saved.column)
+                    .as_deref(),
+                &saved.cell,
+            ) {
+                (Some(Cell::CellFormula { f, s, .. }), Cell::CellFormula { f: was, s: style, .. }) => {
+                    f == was && s == style
+                }
+                (
+                    Some(Cell::ArrayFormula { f, s, kind, .. }),
+                    Cell::ArrayFormula {
+                        f: was,
+                        s: style,
+                        kind: was_kind,
+                        ..
+                    },
+                ) => f == was && s == style && kind == was_kind,
+                _ => false,
+            };
+            if same_formula {
+                continue;
+            }
             for (row, column) in self.model.clear_own_spill(saved.sheet, saved.row, saved.column)? {
                 self.model.note_changed(CellReferenceIndex {
                     sheet: saved.sheet,
