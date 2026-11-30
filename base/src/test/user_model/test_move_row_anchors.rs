@@ -28,8 +28,12 @@ fn notes_and_links() -> UserModel<'static> {
     worksheet.comments.push(note("B2", "first"));
     worksheet.comments.push(note("B3", "second"));
     worksheet.comments.push(note("E2", "outside"));
-    worksheet.links.insert((2, 3), link("https://example.com/first"));
-    worksheet.links.insert((2, 5), link("https://example.com/outside"));
+    worksheet
+        .links
+        .insert((2, 3), link("https://example.com/first"));
+    worksheet
+        .links
+        .insert((2, 5), link("https://example.com/outside"));
     UserModel::from_model(model)
 }
 

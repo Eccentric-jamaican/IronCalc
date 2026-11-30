@@ -1,6 +1,9 @@
 #![deny(missing_docs)]
 
+use std::collections::HashMap;
+
 use crate::{
+    expressions::utils::{number_to_column, parse_reference_a1},
     types::Cell,
     user_model::history::{Diff, SavedFormula, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
@@ -113,6 +116,7 @@ pub(crate) fn sheet_anchors(model: &Model, sheet: u32) -> Result<SheetAnchors, S
     let worksheet = model.workbook.worksheet(sheet)?;
     Ok(SheetAnchors {
         comments: worksheet.comments.clone(),
+        links: worksheet.links.clone(),
         conditional_formatting: worksheet.conditional_formatting.clone(),
         frozen_rows: worksheet.frozen_rows,
         frozen_columns: worksheet.frozen_columns,
@@ -209,9 +213,61 @@ impl UserModel<'_> {
     ) -> Result<(), String> {
         let worksheet = self.model.workbook.worksheet_mut(sheet)?;
         worksheet.comments = anchors.comments.clone();
+        worksheet.links = anchors.links.clone();
         worksheet.conditional_formatting = anchors.conditional_formatting.clone();
         worksheet.frozen_rows = anchors.frozen_rows;
         worksheet.frozen_columns = anchors.frozen_columns;
+        Ok(())
+    }
+
+    /// Moves the notes and links of the cells in columns
+    /// `first_column..=last_column` from row `from` to row `to` for each
+    /// `(from, to)` in `moves`, the way sorting those rows moves them. Notes
+    /// and links in other columns, or in rows not listed, stay. It is one
+    /// change in the undo history.
+    pub fn move_row_anchors(
+        &mut self,
+        sheet: u32,
+        first_column: i32,
+        last_column: i32,
+        moves: &[(i32, i32)],
+    ) -> Result<(), String> {
+        let to: HashMap<i32, i32> = moves.iter().copied().collect();
+        let columns = first_column..=last_column;
+        let old = sheet_anchors(&self.model, sheet)?;
+        let mut new = old.clone();
+        for comment in &mut new.comments {
+            let Some(cell) = parse_reference_a1(&comment.cell_ref.to_uppercase()) else {
+                continue;
+            };
+            if !columns.contains(&cell.column) {
+                continue;
+            }
+            if let (Some(row), Some(column)) = (to.get(&cell.row), number_to_column(cell.column)) {
+                comment.cell_ref = format!("{column}{row}");
+            }
+        }
+        new.links = old
+            .links
+            .iter()
+            .map(|(&(row, column), link)| {
+                let row = if columns.contains(&column) {
+                    to.get(&row).copied().unwrap_or(row)
+                } else {
+                    row
+                };
+                ((row, column), link.clone())
+            })
+            .collect();
+        if new == old {
+            return Ok(());
+        }
+        self.set_sheet_anchors(sheet, &new)?;
+        self.push_diff_list(vec![Diff::SetSheetAnchors {
+            sheet,
+            old_value: Box::new(old),
+            new_value: Box::new(new),
+        }]);
         Ok(())
     }
 

@@ -10,11 +10,12 @@ use crate::{
     },
 };
 
-/// What a sheet anchors to its cells besides formulas, links and merged
-/// cells: notes, conditional formats and frozen panes.
+/// What a sheet anchors to its cells besides formulas and merged cells:
+/// notes, links, conditional formats and frozen panes.
 #[derive(Clone, Encode, Decode, PartialEq)]
 pub(crate) struct SheetAnchors {
     pub(crate) comments: Vec<Comment>,
+    pub(crate) links: HashMap<(i32, i32), Link>,
     pub(crate) conditional_formatting: Vec<ConditionalFormatting>,
     pub(crate) frozen_rows: i32,
     pub(crate) frozen_columns: i32,
@@ -342,10 +343,10 @@ pub(crate) enum Diff {
         old_value: Vec<MergedCell>,
         new_value: Vec<MergedCell>,
     },
-    /// Sets a sheet's notes, conditional formats and frozen panes. Structural
+    /// Sets a sheet's notes, links, conditional formats and frozen panes. Structural
     /// edits push it with `old_value == new_value`, as they do
-    /// `SetMergedCells`, so that undo restores them exactly; moving notes
-    /// with sorted rows pushes the moved ones as `new_value`.
+    /// `SetMergedCells`, so that undo restores them exactly; moving notes and
+    /// links with sorted rows pushes the moved ones as `new_value`.
     SetSheetAnchors {
         sheet: u32,
         old_value: Box<SheetAnchors>,
