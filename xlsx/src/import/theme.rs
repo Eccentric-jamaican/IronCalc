@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 
 use super::xml::XmlNode;
@@ -67,40 +68,82 @@ fn try_load<R: Read + std::io::Seek>(
         .to_string();
     let mut theme = Theme {
         name: theme_name,
+        system_colors: BTreeMap::new(),
         ..Default::default()
     };
 
     for (tag, set) in &SLOTS {
         if let Some(slot) = scheme.children().find(|n| n.has_tag_name(tag)) {
-            if let Some(hex) = read_color(slot) {
-                set(&mut theme, hex);
+            match read_color(slot) {
+                Some(SlotColor::Rgb(hex)) => set(&mut theme, hex),
+                Some(SlotColor::System { name, last }) => {
+                    if let Some(hex) = last.or_else(|| usual_system_color(&name)) {
+                        set(&mut theme, hex);
+                    }
+                    theme.system_colors.insert(tag.to_string(), name);
+                }
+                None => {}
             }
         }
+    }
+    if let Some(typeface) = latin_typeface(&doc, "majorFont") {
+        theme.major_font = typeface;
+    }
+    if let Some(typeface) = latin_typeface(&doc, "minorFont") {
+        theme.minor_font = typeface;
     }
 
     Ok(theme)
 }
 
-fn read_color(slot: &XmlNode) -> Option<String> {
+enum SlotColor {
+    Rgb(String),
+    /// A colour Excel takes from the operating system, with the colour it last saw.
+    System {
+        name: String,
+        last: Option<String>,
+    },
+}
+
+fn read_color(slot: &XmlNode) -> Option<SlotColor> {
     for child in slot.children() {
         match child.tag_name() {
             "srgbClr" => {
                 if let Some(val) = child.attribute("val") {
-                    return Some(format_hex(val));
+                    return Some(SlotColor::Rgb(format_hex(val)));
                 }
             }
             "sysClr" => {
-                if let Some(val) = child
-                    .attribute("lastClr")
-                    .or_else(|| child.attribute("val"))
-                {
-                    return Some(format_hex(val));
+                if let Some(name) = child.attribute("val") {
+                    return Some(SlotColor::System {
+                        name: name.to_string(),
+                        last: child.attribute("lastClr").map(format_hex),
+                    });
                 }
             }
             _ => {}
         }
     }
     None
+}
+
+/// The colour of a system colour saved without `lastClr`, as Windows draws it by default.
+fn usual_system_color(name: &str) -> Option<String> {
+    match name {
+        "windowText" => Some("#000000".to_string()),
+        "window" => Some("#FFFFFF".to_string()),
+        _ => None,
+    }
+}
+
+fn latin_typeface(doc: &XmlNode, font: &str) -> Option<String> {
+    doc.descendants()
+        .find(|n| n.has_tag_name(font))?
+        .children()
+        .find(|n| n.has_tag_name("latin"))?
+        .attribute("typeface")
+        .filter(|typeface| !typeface.is_empty())
+        .map(str::to_string)
 }
 
 fn format_hex(raw: &str) -> String {
