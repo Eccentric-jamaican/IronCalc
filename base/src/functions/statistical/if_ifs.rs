@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::arithmetic::bcast_idx;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
@@ -39,17 +41,17 @@ struct Elements {
 }
 
 impl Elements {
-    /// The result of the call: `one` of each element, in an array of the
-    /// elements' shape.
-    fn answer(&self, mut one: impl FnMut(&[CalcResult]) -> CalcResult) -> CalcResult {
-        let mut each = self.each.iter();
+    /// The result of the call: `one` of each element, with its place in
+    /// `each`, in an array of the elements' shape.
+    fn answer(&self, mut one: impl FnMut(usize, &[CalcResult]) -> CalcResult) -> CalcResult {
+        let mut each = self.each.iter().enumerate();
         let mut output = Vec::with_capacity(self.rows);
         for _ in 0..self.rows {
             let mut output_row = Vec::with_capacity(self.columns);
-            for scalars in each.by_ref().take(self.columns) {
+            for (place, scalars) in each.by_ref().take(self.columns) {
                 output_row.push(match scalars {
                     None => ArrayNode::Error(Error::NA),
-                    Some(scalars) => match one(scalars) {
+                    Some(scalars) => match one(place, scalars) {
                         CalcResult::Number(number) => ArrayNode::Number(number),
                         CalcResult::Error { error, .. } => ArrayNode::Error(error),
                         _ => ArrayNode::Error(Error::VALUE),
@@ -60,6 +62,37 @@ impl Elements {
         }
         CalcResult::Array(output)
     }
+
+    /// For each element, the number of the first element with the same
+    /// criteria, which answers for both; `None` for an element that gives
+    /// #N/A. With the number of distinct elements.
+    fn groups(&self) -> (Vec<Option<usize>>, usize) {
+        let mut seen: HashMap<Vec<String>, usize> = HashMap::new();
+        let groups = self
+            .each
+            .iter()
+            .enumerate()
+            .map(|(place, scalars)| {
+                scalars.as_ref().map(|scalars| {
+                    let count = seen.len();
+                    let key = scalars
+                        .iter()
+                        .map(|scalar| match scalar {
+                            CalcResult::Number(number) => format!("n{}", number.to_bits()),
+                            CalcResult::String(text) => format!("s{text}"),
+                            CalcResult::Boolean(value) => format!("b{value}"),
+                            CalcResult::Error { error, .. } => format!("e{error}"),
+                            CalcResult::EmptyCell => "c".to_owned(),
+                            CalcResult::EmptyArg => "a".to_owned(),
+                            _ => format!("p{place}"),
+                        })
+                        .collect();
+                    *seen.entry(key).or_insert(count)
+                })
+            })
+            .collect();
+        (groups, seen.len())
+    }
 }
 
 /// The cells of the criteria ranges of one *IFS call whose criteria include a
@@ -68,22 +101,28 @@ impl Elements {
 /// element after another is then answered from them, instead of walking the
 /// ranges again for each.
 ///
-/// A range is read only at the positions where some element meets every
-/// criterion before it, which are the cells a walk of each element on its
-/// own reads: a cell in a row that every element's earlier criteria excluded
-/// is never evaluated, so a formula there that reads this one does not make
-/// it circular. The other positions hold an empty cell that no element looks
-/// at, since each fails an earlier criterion there first.
+/// The ranges are read one after another. The first is read whole. A later
+/// one is read only at the positions where some element meets every
+/// criterion before it, which are the cells a walk of each element on its own
+/// reads: a cell in a row that every element's earlier criteria excluded is
+/// never evaluated, so a formula there that reads this one does not make it
+/// circular. Each distinct element keeps the positions that meet its criteria
+/// so far, narrowed one criterion at a time, through an index of the range's
+/// values where that gives fewer to check.
 struct Walked {
     origin: Range,
     width: usize,
-    values: Vec<Vec<CalcResult>>,
-    /// For each criterion read so far that is a range or an array, an index
-    /// of the values of its range.
-    indexes: Vec<Option<ValueIndex>>,
     /// Whether each position meets the criteria read so far that are single
     /// values, which are the same for every element.
     mask: Vec<bool>,
+    /// The element group of each element (`Elements::groups`).
+    groups: Vec<Option<usize>>,
+    /// How many element groups there are.
+    distinct: usize,
+    /// For each element group, once a criterion that is a range or an array
+    /// has been read, the positions that meet its criteria so far, in
+    /// increasing order. Until then every group has the positions of `mask`.
+    matches: Option<Vec<Vec<usize>>>,
 }
 
 fn is_grid(criterion: &CalcResult) -> bool {
@@ -91,57 +130,91 @@ fn is_grid(criterion: &CalcResult) -> bool {
 }
 
 impl Walked {
-    /// The positions that meet every criterion read so far in `scalars`, one
-    /// element of each array criterion and the single values, in increasing
-    /// order.
-    fn matching(&self, scalars: &[CalcResult], locale: &Locale) -> Vec<usize> {
-        let criteria: Vec<Option<Criterion<'_>>> = scalars
-            .iter()
-            .zip(&self.indexes)
-            .map(|(criterion, index)| index.as_ref().map(|_| build_criteria(criterion, locale)))
-            .collect();
-        let mut driver: Option<Vec<usize>> = None;
-        for (criterion, index) in scalars.iter().zip(&self.indexes) {
-            let Some(found) = index
-                .as_ref()
-                .and_then(|index| index.candidates(criterion, locale))
-            else {
-                continue;
-            };
-            if driver.as_ref().is_none_or(|best| found.len() < best.len()) {
-                driver = Some(found);
-            }
-        }
-        let accepts = |position: usize| {
-            self.mask[position]
-                && criteria
-                    .iter()
-                    .zip(&self.values)
-                    .all(|(criterion, values)| {
-                        criterion
-                            .as_ref()
-                            .is_none_or(|criterion| criterion(&values[position]))
-                    })
-        };
-        match driver {
-            Some(found) => found.into_iter().filter(|p| accepts(*p)).collect(),
-            None => (0..self.mask.len()).filter(|p| accepts(*p)).collect(),
+    /// The positions that meet every criterion of the element at `place`.
+    fn matching(&self, place: usize) -> Vec<usize> {
+        match (&self.matches, self.groups.get(place).copied().flatten()) {
+            (Some(matches), Some(group)) => matches[group].clone(),
+            (None, Some(_)) => (0..self.mask.len()).filter(|p| self.mask[*p]).collect(),
+            (_, None) => Vec::new(),
         }
     }
 
     /// The positions where some element meets every criterion read so far:
     /// those at which the next criteria range is read.
-    fn reached(&self, elements: &Elements, locale: &Locale) -> Vec<usize> {
-        if self.indexes.iter().all(Option::is_none) {
+    fn reached(&self) -> Vec<usize> {
+        let Some(matches) = &self.matches else {
             return (0..self.mask.len()).filter(|p| self.mask[*p]).collect();
-        }
+        };
         let mut reached = vec![false; self.mask.len()];
-        for scalars in elements.each.iter().flatten() {
-            for position in self.matching(scalars, locale) {
-                reached[position] = true;
-            }
+        for position in matches.iter().flatten() {
+            reached[*position] = true;
         }
         (0..reached.len()).filter(|p| reached[*p]).collect()
+    }
+
+    /// Narrows every element group by its own value of the criterion at
+    /// `place`, a range or an array, over `values`, the range just read.
+    fn narrow(
+        &mut self,
+        elements: &Elements,
+        place: usize,
+        values: &[CalcResult],
+        locale: &Locale,
+    ) {
+        let index = ValueIndex::new(values);
+        let groups = self.distinct;
+        let mut criteria: Vec<Option<&CalcResult>> = vec![None; groups];
+        for (scalars, group) in elements.each.iter().zip(&self.groups) {
+            if let (Some(scalars), Some(group)) = (scalars, group) {
+                criteria[*group] = scalars.get(place);
+            }
+        }
+        let before = self.matches.take();
+        let mut matches = Vec::with_capacity(groups);
+        for (group, criterion) in criteria.into_iter().enumerate() {
+            let Some(criterion) = criterion else {
+                matches.push(Vec::new());
+                continue;
+            };
+            let meets = build_criteria(criterion, locale);
+            let candidates = index.candidates(criterion, locale);
+            let found: Vec<usize> = match (&before, candidates) {
+                (Some(before), Some(candidates)) if candidates.len() < before[group].len() => {
+                    candidates
+                        .into_iter()
+                        .filter(|p| before[group].binary_search(p).is_ok() && meets(&values[*p]))
+                        .collect()
+                }
+                (Some(before), _) => before[group]
+                    .iter()
+                    .copied()
+                    .filter(|p| meets(&values[*p]))
+                    .collect(),
+                (None, Some(candidates)) => candidates
+                    .into_iter()
+                    .filter(|p| self.mask[*p] && meets(&values[*p]))
+                    .collect(),
+                (None, None) => (0..values.len())
+                    .filter(|p| self.mask[*p] && meets(&values[*p]))
+                    .collect(),
+            };
+            matches.push(found);
+        }
+        self.matches = Some(matches);
+    }
+
+    /// Narrows the mask, and every element group, by `criterion`, a single
+    /// value, over `values`, the range just read.
+    fn narrow_all(&mut self, criterion: &CalcResult, values: &[CalcResult], locale: &Locale) {
+        let meets = build_criteria(criterion, locale);
+        for (keeps, value) in self.mask.iter_mut().zip(values) {
+            *keeps = *keeps && meets(value);
+        }
+        if let Some(matches) = &mut self.matches {
+            for found in matches {
+                found.retain(|p| meets(&values[*p]));
+            }
+        }
     }
 
     /// The cell of `origin` at `position`.
@@ -169,18 +242,20 @@ impl<'a> Model<'a> {
         let width = (origin.right.column - origin.left.column + 1).max(0) as usize;
         let height = (last_row - origin.left.row + 1).max(0) as usize;
         let count = width * height;
+        let (groups, distinct) = elements.groups();
         let mut walked = Walked {
             origin,
             width,
-            values: Vec::with_capacity(ranges.len()),
-            indexes: Vec::with_capacity(ranges.len()),
             mask: vec![true; count],
+            groups,
+            distinct,
+            matches: None,
         };
-        for (range, criterion) in ranges.iter().zip(criteria) {
-            let reached = if walked.values.is_empty() {
+        for (place, (range, criterion)) in ranges.iter().zip(criteria).enumerate() {
+            let reached = if place == 0 {
                 (0..count).collect()
             } else {
-                walked.reached(elements, self.locale)
+                walked.reached()
             };
             let mut values = vec![CalcResult::EmptyCell; count];
             for position in reached {
@@ -191,15 +266,10 @@ impl<'a> Model<'a> {
                 });
             }
             if is_grid(criterion) {
-                walked.indexes.push(Some(ValueIndex::new(&values)));
+                walked.narrow(elements, place, &values, self.locale);
             } else {
-                walked.indexes.push(None);
-                let fn_criterion = build_criteria(criterion, self.locale);
-                for (meets, value) in walked.mask.iter_mut().zip(&values) {
-                    *meets = *meets && fn_criterion(value);
-                }
+                walked.narrow_all(criterion, &values, self.locale);
             }
-            walked.values.push(values);
         }
         walked
     }
@@ -243,8 +313,8 @@ impl<'a> Model<'a> {
         }
         let walked = self.walk(first, last_row, ranges, criteria, elements);
         let locale = self.locale;
-        Some(elements.answer(|scalars| {
-            let mut total = walked.matching(scalars, locale).len() as f64;
+        Some(elements.answer(|place, scalars| {
+            let mut total = walked.matching(place).len() as f64;
             if beyond > 0.0
                 && scalars
                     .iter()
@@ -289,10 +359,9 @@ impl<'a> Model<'a> {
             },
         };
         let walked = self.walk(origin, last_row, ranges, criteria, &elements);
-        let locale = self.locale;
-        elements.answer(|scalars| {
+        elements.answer(|place, _| {
             let mut values = Vec::new();
-            for position in walked.matching(scalars, locale) {
+            for position in walked.matching(place) {
                 match self.evaluate_cell(walked.cell_at(position)) {
                     CalcResult::Number(number) => values.push(number),
                     error @ CalcResult::Error { .. } => return error,
@@ -362,7 +431,7 @@ impl<'a> Model<'a> {
             Some(elements) => self
                 .count_ifs_walked(&ranges, &criteria, &elements, cell)
                 .unwrap_or_else(|| {
-                    elements.answer(|scalars| self.count_ifs(&ranges, scalars, cell))
+                    elements.answer(|_, scalars| self.count_ifs(&ranges, scalars, cell))
                 }),
         }
     }
