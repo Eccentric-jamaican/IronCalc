@@ -1,10 +1,12 @@
 #![deny(missing_docs)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
+    expressions::types::CellReferenceIndex,
     expressions::utils::{number_to_column, parse_reference_a1},
-    types::Cell,
+    structural::Rewritten,
+    types::{ArrayKind, Cell, FormulaValue},
     user_model::history::{Diff, SavedFormula, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
 };
@@ -112,6 +114,19 @@ pub(crate) struct Before {
     workbook: WorkbookAnchors,
 }
 
+impl Before {
+    /// Adds the formula cells the edit wrote again, as they were.
+    pub(crate) fn with(mut self, rewritten: Vec<Rewritten>) -> Self {
+        self.formulas.extend(rewritten.into_iter().map(|cell| SavedFormula {
+            sheet: cell.sheet,
+            row: cell.row,
+            column: cell.column,
+            cell: cell.cell,
+        }));
+        self
+    }
+}
+
 pub(crate) fn sheet_anchors(model: &Model, sheet: u32) -> Result<SheetAnchors, String> {
     let worksheet = model.workbook.worksheet(sheet)?;
     Ok(SheetAnchors {
@@ -131,6 +146,89 @@ pub(crate) fn workbook_anchors(model: &Model) -> WorkbookAnchors {
 }
 
 impl UserModel<'_> {
+    /// Takes what inserting or deleting lines may change before it runs, but
+    /// the formulas: the edit gives back those it writes again
+    /// (`Model::shift_lines`), and `Before::with` adds them.
+    pub(crate) fn before_lines(&self, edit: Structural) -> Result<Before, String> {
+        let sheet = match edit.sheet() {
+            Some(sheet) => Some(sheet_anchors(&self.model, sheet)?),
+            None => None,
+        };
+        Ok(Before {
+            edit,
+            formulas: Vec::new(),
+            sheet,
+            workbook: workbook_anchors(&self.model),
+        })
+    }
+
+    /// Puts on the journal of the next evaluation of changed cells every
+    /// cell `diff` writes when applied or undone, as it then stands: a value,
+    /// a formula, a cleared range, a formula put back, the cells of rows or
+    /// columns brought back. Structural edits keep the journal themselves.
+    pub(crate) fn journal_written(&mut self, diff: &Diff) {
+        let note = |model: &mut Model, sheet: u32, row: i32, column: i32| {
+            model.note_changed(CellReferenceIndex { sheet, row, column });
+        };
+        match diff {
+            Diff::SetCellValue {
+                sheet, row, column, ..
+            } => note(&mut self.model, *sheet, *row, *column),
+            Diff::SetArrayValue {
+                sheet,
+                row,
+                column,
+                width,
+                height,
+                ..
+            }
+            | Diff::RangeClearContents {
+                sheet,
+                row,
+                column,
+                width,
+                height,
+                ..
+            }
+            | Diff::RangeClearAll {
+                sheet,
+                row,
+                column,
+                width,
+                height,
+                ..
+            } => {
+                for r in *row..*row + *height {
+                    for c in *column..*column + *width {
+                        note(&mut self.model, *sheet, r, c);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Puts on the journal every cell of `rows` rows from `row` on and of
+    /// `columns` columns from `column` on of `sheet` that holds something:
+    /// what undoing a deletion brought back.
+    pub(crate) fn journal_lines(&mut self, sheet: u32, rows: Option<(i32, i32)>, columns: Option<(i32, i32)>) {
+        let Ok(worksheet) = self.model.workbook.worksheet(sheet) else {
+            return;
+        };
+        let cells: Vec<(i32, i32)> = worksheet
+            .sheet_data
+            .cells()
+            .filter(|(row, column, _)| {
+                rows.is_some_and(|(first, count)| (first..first + count).contains(row))
+                    || columns.is_some_and(|(first, count)| (first..first + count).contains(column))
+            })
+            .map(|(row, column, _)| (row, column))
+            .collect();
+        for (row, column) in cells {
+            self.model.note_changed(CellReferenceIndex { sheet, row, column });
+        }
+    }
+
     /// Takes what `edit` may change before it runs.
     pub(crate) fn before_structural(&self, edit: Structural) -> Result<Before, String> {
         let mut formulas = Vec::new();
@@ -272,18 +370,66 @@ impl UserModel<'_> {
     }
 
     pub(crate) fn set_workbook_anchors(&mut self, anchors: &WorkbookAnchors) {
+        if self.model.workbook.tables != anchors.tables {
+            self.model.evaluation.dependencies.clear();
+        }
+        let changed: HashSet<String> = self
+            .model
+            .workbook
+            .defined_names
+            .iter()
+            .chain(&anchors.defined_names)
+            .filter(|name| {
+                let before = self.model.workbook.defined_names.iter().find(|other| {
+                    other.name == name.name && other.sheet_id == name.sheet_id
+                });
+                let after = anchors.defined_names.iter().find(|other| {
+                    other.name == name.name && other.sheet_id == name.sheet_id
+                });
+                before != after
+            })
+            .map(|name| name.name.to_uppercase())
+            .collect();
         self.model.workbook.defined_names = anchors.defined_names.clone();
         self.model.workbook.tables = anchors.tables.clone();
         self.model.refresh_names_and_tables();
+        self.model.note_formulas_using(&changed);
     }
 
+    /// Puts back formula cells as a structural edit found them. An array
+    /// there now gives up its spill, and an array put back spills again from
+    /// nothing when it next runs: the size it had is history, and every
+    /// spill cell has to lie within the size its anchor keeps, or nothing
+    /// would ever clear it.
     pub(crate) fn restore_formulas(&mut self, cells: &[SavedFormula]) -> Result<(), String> {
-        self.model.evaluation.dependencies.clear();
         for saved in cells {
+            for (row, column) in self.model.clear_own_spill(saved.sheet, saved.row, saved.column)? {
+                self.model.note_changed(CellReferenceIndex {
+                    sheet: saved.sheet,
+                    row,
+                    column,
+                });
+            }
+            let mut cell = saved.cell.clone();
+            if let Cell::ArrayFormula {
+                r,
+                v,
+                kind: ArrayKind::Dynamic,
+                ..
+            } = &mut cell
+            {
+                *r = (1, 1);
+                *v = FormulaValue::Unevaluated;
+            }
             self.model
                 .workbook
                 .worksheet_mut(saved.sheet)?
-                .update_cell(saved.row, saved.column, saved.cell.clone())?;
+                .update_cell(saved.row, saved.column, cell)?;
+            self.model.note_changed(CellReferenceIndex {
+                sheet: saved.sheet,
+                row: saved.row,
+                column: saved.column,
+            });
         }
         Ok(())
     }

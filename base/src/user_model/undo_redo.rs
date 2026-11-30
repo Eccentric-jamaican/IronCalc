@@ -663,6 +663,21 @@ impl<'a> UserModel<'a> {
                     self.restore_formulas(cells)?;
                 }
             }
+            match diff {
+                Diff::DeleteRows {
+                    sheet,
+                    row,
+                    old_data,
+                    ..
+                } => self.journal_lines(*sheet, Some((*row, old_data.len() as i32)), None),
+                Diff::DeleteColumns {
+                    sheet,
+                    column,
+                    old_data,
+                    ..
+                } => self.journal_lines(*sheet, None, Some((*column, old_data.len() as i32))),
+                _ => self.journal_written(diff),
+            }
         }
         if needs_evaluation {
             self.evaluate_if_not_paused();
@@ -1130,6 +1145,7 @@ impl<'a> UserModel<'a> {
                 }
                 Diff::RestoreFormulas { .. } => {}
             }
+            self.journal_written(diff);
         }
 
         if needs_evaluation {

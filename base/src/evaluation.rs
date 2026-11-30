@@ -408,6 +408,77 @@ impl Dependencies {
         readers.insert(formula);
     }
 
+    /// Moves the record with the cells a shift moved, so that it stays true
+    /// of every formula whose reads hold the same cells. A formula that read
+    /// a cell the shift deleted, or a range that holds other cells now, is
+    /// added to `dirty`, with its place after the shift: it has to run again.
+    /// So is an anchor whose area or need holds other cells now. Formulas the
+    /// shift deleted are dropped.
+    fn displace(&mut self, shift: &Shift, dirty: &mut Vec<CellKey>) {
+        let old = std::mem::take(self);
+        self.complete = old.complete;
+        for (formula, reads) in old.reads {
+            let Some(moved) = shift.place(formula) else {
+                continue;
+            };
+            let mut changed = false;
+            let mut kept = Reads::default();
+            for cell in reads.cells {
+                match shift.place(cell) {
+                    Some(cell) => kept.cells.push(cell),
+                    None => changed = true,
+                }
+            }
+            for area in reads.areas {
+                let area = match shift.area(area) {
+                    Fate::Kept(area) => area,
+                    Fate::Resized(area) => {
+                        changed = true;
+                        area
+                    }
+                    Fate::Gone => {
+                        changed = true;
+                        continue;
+                    }
+                };
+                if !kept.areas.contains(&area) {
+                    kept.areas.push(area);
+                }
+            }
+            if changed {
+                dirty.push(moved);
+            }
+            for cell in &kept.cells {
+                self.cell_readers.entry(*cell).or_default().insert(moved);
+            }
+            for area in &kept.areas {
+                let readers = self.area_readers.entry(*area).or_insert_with(|| {
+                    self.index.insert(*area);
+                    HashSet::default()
+                });
+                readers.insert(moved);
+            }
+            self.reads.insert(moved, kept);
+        }
+        for (kept, old_areas) in [(&mut self.outputs, old.outputs), (&mut self.needs, old.needs)] {
+            for (anchor, area) in old_areas {
+                let Some(moved) = shift.place(anchor) else {
+                    continue;
+                };
+                match shift.area(area) {
+                    Fate::Kept(area) => {
+                        kept.insert(moved, area);
+                    }
+                    Fate::Resized(area) => {
+                        kept.insert(moved, area);
+                        dirty.push(moved);
+                    }
+                    Fate::Gone => dirty.push(moved),
+                }
+            }
+        }
+    }
+
     /// Records the area `anchor` occupies after it ran (`outputs`).
     fn record_output(&mut self, anchor: CellKey, area: Area) {
         self.outputs.insert(anchor, area);
@@ -469,6 +540,143 @@ impl Dependencies {
             }
         }
         found
+    }
+}
+
+/// The direction lines are inserted or deleted in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Axis {
+    Rows,
+    Columns,
+}
+
+/// Lines inserted (`delta > 0`) or deleted (`delta < 0`) at `at` on one
+/// sheet, as a map of where every cell goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shift {
+    pub(crate) sheet: u32,
+    pub(crate) axis: Axis,
+    pub(crate) at: i32,
+    pub(crate) delta: i32,
+}
+
+/// What a shift does to a rectangle of cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Fate {
+    /// Every cell of it moved by the same amount, or none moved: it holds the
+    /// same cells as before.
+    Kept(Area),
+    /// Lines were inserted inside it, or some of its lines deleted, or it was
+    /// pushed past the end of the sheet: it holds other cells now.
+    Resized(Area),
+    /// Every line of it was deleted.
+    Gone,
+}
+
+impl Shift {
+    fn last(&self) -> i32 {
+        match self.axis {
+            Axis::Rows => LAST_ROW,
+            Axis::Columns => LAST_COLUMN,
+        }
+    }
+
+    /// The deleted lines, first and last, when lines are deleted.
+    fn deleted(&self) -> Option<(i32, i32)> {
+        (self.delta < 0).then(|| (self.at, self.at - self.delta - 1))
+    }
+
+    /// Where line `line` of the shifted sheet goes, or `None` when it is
+    /// deleted or pushed past the end of the sheet.
+    pub(crate) fn line(&self, line: i32) -> Option<i32> {
+        if line < self.at {
+            return Some(line);
+        }
+        if let Some((_, last_deleted)) = self.deleted() {
+            if line <= last_deleted {
+                return None;
+            }
+        }
+        let moved = line + self.delta;
+        (moved <= self.last()).then_some(moved)
+    }
+
+    /// Where the cell goes, or `None` when it is deleted.
+    pub(crate) fn place(&self, (sheet, row, column): CellKey) -> Option<CellKey> {
+        if sheet != self.sheet {
+            return Some((sheet, row, column));
+        }
+        match self.axis {
+            Axis::Rows => Some((sheet, self.line(row)?, column)),
+            Axis::Columns => Some((sheet, row, self.line(column)?)),
+        }
+    }
+
+    /// What happens to the lines `first..=last`: where they end up and
+    /// whether they still hold the same cells, or `None` when all are deleted.
+    pub(crate) fn span(&self, first: i32, last: i32) -> Option<(i32, i32, bool)> {
+        let end = self.last();
+        match self.deleted() {
+            None => {
+                if last < self.at {
+                    Some((first, last, true))
+                } else if first >= self.at {
+                    let (moved_first, moved_last) = (first + self.delta, last + self.delta);
+                    if moved_first > end {
+                        None
+                    } else {
+                        Some((moved_first, moved_last.min(end), moved_last <= end))
+                    }
+                } else {
+                    Some((first, (last + self.delta).min(end), false))
+                }
+            }
+            Some((first_deleted, last_deleted)) => {
+                if last < first_deleted {
+                    Some((first, last, true))
+                } else if first > last_deleted {
+                    Some((first + self.delta, last + self.delta, true))
+                } else {
+                    let kept_first = if first < first_deleted { first } else { first_deleted };
+                    let kept_last = if last > last_deleted {
+                        last + self.delta
+                    } else {
+                        first_deleted - 1
+                    };
+                    (kept_last >= kept_first).then_some((kept_first, kept_last, false))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn area(&self, area: Area) -> Fate {
+        if area.sheet != self.sheet {
+            return Fate::Kept(area);
+        }
+        let (first, last) = match self.axis {
+            Axis::Rows => (area.row1, area.row2),
+            Axis::Columns => (area.column1, area.column2),
+        };
+        let Some((first, last, kept)) = self.span(first, last) else {
+            return Fate::Gone;
+        };
+        let moved = match self.axis {
+            Axis::Rows => Area {
+                row1: first,
+                row2: last,
+                ..area
+            },
+            Axis::Columns => Area {
+                column1: first,
+                column2: last,
+                ..area
+            },
+        };
+        if kept {
+            Fate::Kept(moved)
+        } else {
+            Fate::Resized(moved)
+        }
     }
 }
 
@@ -787,6 +995,11 @@ pub(crate) struct Evaluation {
     /// starts from the sheet as the edit left it: which array keeps contested
     /// cells depends on what the sheet held.
     pub(crate) array_writes: Vec<(CellKey, Option<Cell>)>,
+    /// Cells changed since the last evaluation that the next evaluation of
+    /// changed cells is not told about: those undo and redo wrote, and the
+    /// formulas a structural edit found need to run again. Kept only while
+    /// the record of reads is complete; a full evaluation clears it.
+    pub(crate) journal: HashSet<CellKey, KeyBuild>,
     /// True while `evaluate()` is running a pass. Outside a pass (conditional
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
@@ -883,6 +1096,7 @@ impl Default for Evaluation {
             only: None,
             pending: Vec::new(),
             array_writes: Vec::new(),
+            journal: HashSet::default(),
             in_pass: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
@@ -926,6 +1140,50 @@ impl Evaluation {
 }
 
 impl<'a> Model<'a> {
+    /// Puts `cell` on the journal of cells the next evaluation of changed
+    /// cells runs from, as if its caller had listed it. Nothing is kept while
+    /// the record of reads is incomplete: that evaluation is a full one.
+    pub(crate) fn note_changed(&mut self, cell: CellReferenceIndex) {
+        if self.evaluation.dependencies.complete {
+            self.evaluation.journal.insert(key(cell));
+        }
+    }
+
+    /// Moves what the evaluation knows about positions with the cells a
+    /// shift moved: the record of reads, the anchor order, the turns of the
+    /// last full pass and the journal. `dirty` are formulas, at their place
+    /// after the shift, that have to run again; the record adds those whose
+    /// reads hold other cells now.
+    pub(crate) fn displace_evaluation(&mut self, shift: &Shift, mut dirty: Vec<CellKey>) {
+        let evaluation = &mut self.evaluation;
+        if !evaluation.dependencies.complete {
+            evaluation.journal.clear();
+            return;
+        }
+        evaluation.dependencies.displace(shift, &mut dirty);
+        let at = |cell: CellReferenceIndex| {
+            shift
+                .place(key(cell))
+                .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
+        };
+        evaluation.anchor_order = evaluation.anchor_order.iter().filter_map(|anchor| at(*anchor)).collect();
+        evaluation.reached_by = std::mem::take(&mut evaluation.reached_by)
+            .into_iter()
+            .filter_map(|(formula, root)| Some((shift.place(formula)?, shift.place(root)?)))
+            .collect();
+        evaluation.circular = std::mem::take(&mut evaluation.circular)
+            .into_iter()
+            .filter_map(|cell| shift.place(cell))
+            .collect();
+        evaluation.anchor_ranks.clear();
+        evaluation.read_before.clear();
+        evaluation.journal = std::mem::take(&mut evaluation.journal)
+            .into_iter()
+            .filter_map(|cell| shift.place(cell))
+            .chain(dirty)
+            .collect();
+    }
+
     /// Evaluates every formula in the workbook.
     ///
     /// Runs passes until one completes without a restart. `RestartLog` learns
@@ -1013,6 +1271,7 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&first_spills);
         }
         self.evaluation.held_before = None;
+        self.evaluation.journal.clear();
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
@@ -1042,6 +1301,22 @@ impl<'a> Model<'a> {
         &mut self,
         changed: &[CellReferenceIndex],
     ) -> Option<Vec<CellReferenceIndex>> {
+        let mut listed: HashSet<CellKey, KeyBuild> = changed.iter().map(|cell| key(*cell)).collect();
+        let mut journal: Vec<CellKey> = std::mem::take(&mut self.evaluation.journal)
+            .into_iter()
+            .filter(|cell| listed.insert(*cell))
+            .collect();
+        journal.sort_unstable();
+        let changed: Vec<CellReferenceIndex> = changed
+            .iter()
+            .copied()
+            .chain(journal.into_iter().map(|(sheet, row, column)| CellReferenceIndex {
+                sheet,
+                row,
+                column,
+            }))
+            .collect();
+        let changed = changed.as_slice();
         let natural = self.dynamic_anchors_in_natural_order();
         self.sync_anchor_order(&natural);
         if !self.evaluation.dependencies.complete {

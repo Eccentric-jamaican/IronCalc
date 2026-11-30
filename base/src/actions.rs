@@ -12,7 +12,9 @@ use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
 use crate::language::get_default_language;
 use crate::locale::get_default_locale;
+use crate::evaluation::{Axis, Shift};
 use crate::model::{CellStructure, Model};
+use crate::structural::Rewritten;
 use crate::types::{ArrayKind, Cell, Link, MergedCell, TableColumn, Worksheet};
 
 /// Applies `map` to the (row, column) key of every link in the worksheet, so
@@ -895,7 +897,18 @@ impl<'a> Model<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.insert_columns_saving(sheet, column, column_count)
+            .map(|_| ())
+    }
+
+    /// `insert_columns`, giving the formula cells it wrote again as they were
+    /// (`Model::shift_lines`).
+    pub(crate) fn insert_columns_saving(
+        &mut self,
+        sheet: u32,
+        column: i32,
+        column_count: i32,
+    ) -> Result<Vec<Rewritten>, String> {
         if column_count <= 0 {
             return Err("Cannot add a negative number of cells :)".to_string());
         }
@@ -913,23 +926,12 @@ impl<'a> Model<'a> {
                     .to_string(),
             );
         }
-        self.reset_dynamic_array_spills(sheet)?;
-        // Merged ranges are remapped at the end; take them out so the cell moves
-        // (which go through `set_user_input`) do not trip the covered-cell guard.
-        let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
-        let worksheet = self.workbook.worksheet(sheet)?;
-        let all_rows = worksheet.sheet_data.rows();
-        for row in all_rows {
-            let sorted_columns = self.get_columns_for_row(sheet, row, true)?;
-            for col in sorted_columns {
-                if col >= column {
-                    self.move_cell(sheet, row, col, row, col + column_count)?;
-                } else {
-                    // Break because columns are in descending order.
-                    break;
-                }
-            }
-        }
+        let rewritten = self.shift_lines(Shift {
+            sheet,
+            axis: Axis::Columns,
+            at: column,
+            delta: column_count,
+        })?;
 
         // Links move with their cells
         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
@@ -941,7 +943,6 @@ impl<'a> Model<'a> {
         });
 
         // Merged ranges shift right or grow when columns are inserted inside them
-        self.workbook.worksheet_mut(sheet)?.merged_cells = merged_cells;
         displace_merged_cells(
             self.workbook.worksheet_mut(sheet)?,
             |first_row, first_column, last_row, last_column| {
@@ -968,7 +969,6 @@ impl<'a> Model<'a> {
             column,
             delta: column_count,
         };
-        self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         self.displace_anchors(sheet, &disp)?;
 
@@ -999,7 +999,7 @@ impl<'a> Model<'a> {
 
         worksheet.cols = new_columns;
 
-        Ok(())
+        Ok(rewritten)
     }
 
     /// Deletes one or more columns from the model starting at the specified index.
@@ -1015,7 +1015,18 @@ impl<'a> Model<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.delete_columns_saving(sheet, column, column_count)
+            .map(|_| ())
+    }
+
+    /// `delete_columns`, giving the formula cells it wrote again as they were
+    /// (`Model::shift_lines`).
+    pub(crate) fn delete_columns_saving(
+        &mut self,
+        sheet: u32,
+        column: i32,
+        column_count: i32,
+    ) -> Result<Vec<Rewritten>, String> {
         if column_count <= 0 {
             return Err("Please use insert columns instead".to_string());
         }
@@ -1030,32 +1041,16 @@ impl<'a> Model<'a> {
                 "Cannot delete columns because that would break an array formula".to_string(),
             );
         }
-
-        self.reset_dynamic_array_spills(sheet)?;
-        // Merged ranges are remapped at the end; take them out so the cell moves
-        // (which go through `set_user_input`) do not trip the covered-cell guard.
-        let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
         // first column being deleted
         let column_start = column;
         // last column being deleted
         let column_end = column + column_count - 1;
-
-        // Move cells
-        let worksheet = &self.workbook.worksheet(sheet)?;
-        let all_rows = worksheet.sheet_data.rows();
-
-        for r in all_rows {
-            let columns: Vec<i32> = self.get_columns_for_row(sheet, r, false)?;
-            for col in columns {
-                if col >= column_start {
-                    if col > column_end {
-                        self.move_cell(sheet, r, col, r, col - column_count)?;
-                    } else {
-                        self.workbook.worksheet_mut(sheet)?.remove_cell(r, col)?;
-                    }
-                }
-            }
-        }
+        let rewritten = self.shift_lines(Shift {
+            sheet,
+            axis: Axis::Columns,
+            at: column,
+            delta: -column_count,
+        })?;
         // Links move with their cells; the links of the deleted columns are removed
         displace_links(self.workbook.worksheet_mut(sheet)?, |r, c| {
             if c < column_start {
@@ -1068,7 +1063,6 @@ impl<'a> Model<'a> {
         });
 
         // Merged ranges shrink or shift left; fully deleted ones are removed
-        self.workbook.worksheet_mut(sheet)?.merged_cells = merged_cells;
         displace_merged_cells(
             self.workbook.worksheet_mut(sheet)?,
             |first_row, first_column, last_row, last_column| {
@@ -1099,7 +1093,6 @@ impl<'a> Model<'a> {
             column,
             delta: -column_count,
         };
-        self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         self.displace_anchors(sheet, &disp)?;
         let worksheet = &mut self.workbook.worksheet_mut(sheet)?;
@@ -1161,7 +1154,7 @@ impl<'a> Model<'a> {
         }
         worksheet.cols = new_columns;
 
-        Ok(())
+        Ok(rewritten)
     }
 
     // Returns true if inserting rows at `row` would not split any array formula.
@@ -1287,7 +1280,17 @@ impl<'a> Model<'a> {
     /// * `row` - The index at which the new rows should be inserted.
     /// * `row_count` - The number of rows to insert.
     pub fn insert_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.insert_rows_saving(sheet, row, row_count).map(|_| ())
+    }
+
+    /// `insert_rows`, giving the formula cells it wrote again as they were
+    /// (`Model::shift_lines`).
+    pub(crate) fn insert_rows_saving(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        row_count: i32,
+    ) -> Result<Vec<Rewritten>, String> {
         if row_count <= 0 {
             return Err("Cannot add a negative number of cells :)".to_string());
         }
@@ -1304,26 +1307,12 @@ impl<'a> Model<'a> {
             );
         }
 
-        self.reset_dynamic_array_spills(sheet)?;
-        // Merged ranges are remapped at the end; take them out so the cell moves
-        // (which go through `set_user_input`) do not trip the covered-cell guard.
-        let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
-        // Move cells
-        let worksheet = &self.workbook.worksheet(sheet)?;
-        let mut all_rows = worksheet.sheet_data.rows();
-        all_rows.reverse();
-        for r in all_rows {
-            if r >= row {
-                // We do not really need the columns in any order
-                let columns: Vec<i32> = self.get_columns_for_row(sheet, r, false)?;
-                for column in columns {
-                    self.move_cell(sheet, r, column, r + row_count, column)?;
-                }
-            } else {
-                // Rows are in descending order
-                break;
-            }
-        }
+        let rewritten = self.shift_lines(Shift {
+            sheet,
+            axis: Axis::Rows,
+            at: row,
+            delta: row_count,
+        })?;
         // In the list of rows styles:
         // * Add all rows above the rows we are inserting unchanged
         // * Shift the ones below
@@ -1350,7 +1339,6 @@ impl<'a> Model<'a> {
         });
 
         // Merged ranges shift down or grow when rows are inserted inside them
-        self.workbook.worksheet_mut(sheet)?.merged_cells = merged_cells;
         displace_merged_cells(
             self.workbook.worksheet_mut(sheet)?,
             |first_row, first_column, last_row, last_column| {
@@ -1377,11 +1365,10 @@ impl<'a> Model<'a> {
             row,
             delta: row_count,
         };
-        self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         self.displace_anchors(sheet, &disp)?;
 
-        Ok(())
+        Ok(rewritten)
     }
 
     /// Deletes one or more rows from the model starting at the specified index.
@@ -1392,7 +1379,17 @@ impl<'a> Model<'a> {
     /// * `row` - The index of the first row to delete.
     /// * `row_count` - The number of rows to delete.
     pub fn delete_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.delete_rows_saving(sheet, row, row_count).map(|_| ())
+    }
+
+    /// `delete_rows`, giving the formula cells it wrote again as they were
+    /// (`Model::shift_lines`).
+    pub(crate) fn delete_rows_saving(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        row_count: i32,
+    ) -> Result<Vec<Rewritten>, String> {
         if row_count <= 0 {
             return Err("Please use insert rows instead".to_string());
         }
@@ -1406,29 +1403,12 @@ impl<'a> Model<'a> {
             return Err("Cannot delete rows because that would break an array formula".to_string());
         }
 
-        self.reset_dynamic_array_spills(sheet)?;
-        // Merged ranges are remapped at the end; take them out so the cell moves
-        // (which go through `set_user_input`) do not trip the covered-cell guard.
-        let merged_cells = std::mem::take(&mut self.workbook.worksheet_mut(sheet)?.merged_cells);
-        // Move cells
-        let worksheet = &self.workbook.worksheet(sheet)?;
-        let all_rows = worksheet.sheet_data.rows();
-
-        for r in all_rows {
-            if r >= row {
-                // We do not need ordered, but it is safer to eliminate sources of randomness in the algorithm
-                let columns: Vec<i32> = self.get_columns_for_row(sheet, r, false)?;
-                if r >= row + row_count {
-                    // displace all cells in column
-                    for column in columns {
-                        self.move_cell(sheet, r, column, r - row_count, column)?;
-                    }
-                } else {
-                    // remove all cells in row
-                    self.workbook.worksheet_mut(sheet)?.sheet_data.remove_row(r);
-                }
-            }
-        }
+        let rewritten = self.shift_lines(Shift {
+            sheet,
+            axis: Axis::Rows,
+            at: row,
+            delta: -row_count,
+        })?;
         // In the list of rows styles:
         // * Add all rows above the rows we are deleting unchanged
         // * Skip all those we are deleting
@@ -1458,7 +1438,6 @@ impl<'a> Model<'a> {
         });
 
         // Merged ranges shrink or shift up; fully deleted ones are removed
-        self.workbook.worksheet_mut(sheet)?.merged_cells = merged_cells;
         displace_merged_cells(
             self.workbook.worksheet_mut(sheet)?,
             |first_row, first_column, last_row, last_column| {
@@ -1488,10 +1467,9 @@ impl<'a> Model<'a> {
             row,
             delta: -row_count,
         };
-        self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
         self.displace_anchors(sheet, &disp)?;
-        Ok(())
+        Ok(rewritten)
     }
 
     // Inner column move: no boundary/can check, no spill reset.

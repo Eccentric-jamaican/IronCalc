@@ -226,6 +226,83 @@ impl SheetData {
         }
     }
 
+    /// Takes a row out, with its cells, if it exists.
+    fn take_row(&mut self, row: i32) -> Option<Row> {
+        let (chunk_index, index) = locate(row)?;
+        let chunk = self.chunks.get_mut(chunk_index)?.as_mut()?;
+        let taken = chunk.rows[index].take()?;
+        chunk.used -= 1;
+        self.row_count -= 1;
+        if chunk.used == 0 {
+            self.chunks[chunk_index] = None;
+        }
+        Some(taken)
+    }
+
+    /// Puts a row taken out with `take_row` at another place, which holds no
+    /// row. Nothing happens outside the sheet.
+    fn put_row(&mut self, row: i32, cells: Row) {
+        if let Some(slot) = self.row_or_insert(row) {
+            *slot = cells;
+        }
+    }
+
+    /// Moves every row from `at` on by `delta` rows: down when rows are
+    /// inserted, up when the `-delta` rows from `at` are deleted, which drops
+    /// them. A row pushed past the last row is dropped. The cells move as they
+    /// are; nothing in them changes.
+    pub fn shift_rows(&mut self, at: i32, delta: i32) {
+        let rows: Vec<i32> = self.rows().into_iter().filter(|row| *row >= at).collect();
+        if delta > 0 {
+            for row in rows.into_iter().rev() {
+                if let Some(cells) = self.take_row(row) {
+                    self.put_row(row + delta, cells);
+                }
+            }
+        } else {
+            for row in rows {
+                let Some(cells) = self.take_row(row) else {
+                    continue;
+                };
+                if row >= at - delta {
+                    self.put_row(row + delta, cells);
+                }
+            }
+        }
+    }
+
+    /// Moves every cell from column `at` on by `delta` columns, as
+    /// `shift_rows` does with rows.
+    pub fn shift_columns(&mut self, at: i32, delta: i32) {
+        for row in self.rows() {
+            let Some(cells) = self.row(row) else {
+                continue;
+            };
+            if !cells.iter_from(at).any(|_| true) {
+                continue;
+            }
+            let moved: Vec<(i32, Cell)> = cells
+                .to_cells()
+                .into_iter()
+                .filter_map(|(column, cell)| {
+                    if column < at {
+                        Some((column, cell))
+                    } else if delta < 0 && column < at - delta {
+                        None
+                    } else {
+                        let column = column + delta;
+                        (column <= crate::constants::LAST_COLUMN).then_some((column, cell))
+                    }
+                })
+                .collect();
+            if moved.is_empty() {
+                self.remove_row(row);
+            } else {
+                self.set_row(row, moved);
+            }
+        }
+    }
+
     /// Replaces the cells of a row. The row exists afterwards, even with no
     /// cells. If a column is given twice the last one stays.
     pub fn set_row(&mut self, row: i32, cells: impl IntoIterator<Item = (i32, Cell)>) {

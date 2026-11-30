@@ -1139,15 +1139,15 @@ impl<'a> UserModel<'a> {
     ///
     /// See also [`Model::insert_rows`].
     pub fn insert_rows(&mut self, sheet: u32, row: i32, row_count: i32) -> Result<(), String> {
-        let before = self.before_structural(Structural::Rows {
+        let before = self.before_lines(Structural::Rows {
             sheet,
             at: row,
             delta: row_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.insert_rows(sheet, row, row_count)?;
+        let rewritten = self.model.insert_rows_saving(sheet, row, row_count)?;
 
-        let mut diff_list = self.restore_diffs(before)?;
+        let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);
         diff_list.push(Diff::InsertRows {
             sheet,
@@ -1177,15 +1177,15 @@ impl<'a> UserModel<'a> {
         column: i32,
         column_count: i32,
     ) -> Result<(), String> {
-        let before = self.before_structural(Structural::Columns {
+        let before = self.before_lines(Structural::Columns {
             sheet,
             at: column,
             delta: column_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.insert_columns(sheet, column, column_count)?;
+        let rewritten = self.model.insert_columns_saving(sheet, column, column_count)?;
 
-        let mut diff_list = self.restore_diffs(before)?;
+        let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);
         diff_list.push(Diff::InsertColumns {
             sheet,
@@ -1248,15 +1248,15 @@ impl<'a> UserModel<'a> {
             height: row_count,
         })?;
 
-        let before = self.before_structural(Structural::Rows {
+        let before = self.before_lines(Structural::Rows {
             sheet,
             at: row,
             delta: -row_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_rows(sheet, row, row_count)?;
+        let rewritten = self.model.delete_rows_saving(sheet, row, row_count)?;
 
-        let mut diff_list = self.restore_diffs(before)?;
+        let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);
         diff_list.extend(link_diffs);
         diff_list.push(Diff::DeleteRows {
@@ -1334,15 +1334,15 @@ impl<'a> UserModel<'a> {
             height: LAST_ROW,
         })?;
 
-        let before = self.before_structural(Structural::Columns {
+        let before = self.before_lines(Structural::Columns {
             sheet,
             at: column,
             delta: -column_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        self.model.delete_columns(sheet, column, column_count)?;
+        let rewritten = self.model.delete_columns_saving(sheet, column, column_count)?;
 
-        let mut diff_list = self.restore_diffs(before)?;
+        let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);
         diff_list.extend(link_diffs);
         diff_list.push(Diff::DeleteColumns {
@@ -2401,6 +2401,9 @@ impl<'a> UserModel<'a> {
     }
 
     pub(crate) fn push_diff_list(&mut self, diff_list: DiffList) {
+        for diff in &diff_list {
+            self.journal_written(diff);
+        }
         self.send_queue.push(QueueDiffs {
             r#type: DiffType::Redo,
             list: diff_list.clone(),
