@@ -1,6 +1,9 @@
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fmt::Display};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Display,
+};
 
 use crate::{cf_types::ConditionalFormatting, expressions::token::Error};
 
@@ -921,6 +924,32 @@ pub struct Theme {
     pub accent6: String,
     pub hlink: String,
     pub fol_hlink: String,
+    /// The colours Excel takes from the operating system (`<a:sysClr>`), as the
+    /// slot (`dk1`) and the system colour (`windowText`). The slot's value above
+    /// is the colour Excel last saw there (`lastClr`).
+    #[serde(default = "default_system_colors")]
+    pub system_colors: BTreeMap<String, String>,
+    /// The latin typeface of the theme's headings font (`<a:majorFont>`).
+    #[serde(default = "default_major_font")]
+    pub major_font: String,
+    /// The latin typeface of the theme's body font (`<a:minorFont>`).
+    #[serde(default = "default_minor_font")]
+    pub minor_font: String,
+}
+
+fn default_system_colors() -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("dk1".to_string(), "windowText".to_string()),
+        ("lt1".to_string(), "window".to_string()),
+    ])
+}
+
+fn default_major_font() -> String {
+    "Aptos Display".to_string()
+}
+
+fn default_minor_font() -> String {
+    "Aptos Narrow".to_string()
 }
 
 impl Default for Theme {
@@ -939,6 +968,9 @@ impl Default for Theme {
             accent6: "#70AD47".to_string(),
             hlink: "#0563C1".to_string(),
             fol_hlink: "#954F72".to_string(),
+            system_colors: default_system_colors(),
+            major_font: default_major_font(),
+            minor_font: default_minor_font(),
         }
     }
 }

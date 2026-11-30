@@ -88,3 +88,20 @@ fn an_edited_workbook_round_trips_through_json() {
     assert_eq!(reopened.get_formatted_cell_value(0, 4, 1).unwrap(), "3");
     assert_eq!(reopened.get_cell_content(0, 3, 3).unwrap(), "'0042");
 }
+
+// A workbook stored before it kept the opening tab, the theme's system colours
+// and the theme fonts reads with the values IronCalc wrote before.
+#[test]
+fn a_workbook_stored_without_the_opening_tab_or_theme_details_reads_with_their_defaults() {
+    let model = ironcalc_base::Model::new_empty("json", "en", "UTC", "en").unwrap();
+    let mut stored = serde_json::to_value(&model.workbook).unwrap();
+    stored.as_object_mut().unwrap().remove("opening_sheet_id");
+    let theme = stored["theme"].as_object_mut().unwrap();
+    for field in ["system_colors", "major_font", "minor_font"] {
+        assert!(theme.remove(field).is_some(), "{field}");
+    }
+    let back: Workbook = serde_json::from_value(stored).unwrap();
+    assert_eq!(back.opening_sheet_id, None);
+    assert_eq!(back.theme, ironcalc_base::types::Theme::default());
+    assert!(back == model.workbook);
+}
