@@ -3,11 +3,38 @@ use std::collections::HashMap;
 use bitcode::{Decode, Encode};
 
 use crate::{
-    cf_types::CfRule,
+    cf_types::{CfRule, ConditionalFormatting},
     types::{
-        Cell, Col, Color, Link, MergedCell, Row, SheetState, Style, StyleIncludes, Theme, Worksheet,
+        Cell, Col, Color, Comment, DefinedName, Link, MergedCell, Row, SheetState, Style,
+        StyleIncludes, Table, Theme, Worksheet,
     },
 };
+
+/// What a sheet anchors to its cells besides formulas, links and merged
+/// cells: notes, conditional formats and frozen panes.
+#[derive(Clone, Encode, Decode, PartialEq)]
+pub(crate) struct SheetAnchors {
+    pub(crate) comments: Vec<Comment>,
+    pub(crate) conditional_formatting: Vec<ConditionalFormatting>,
+    pub(crate) frozen_rows: i32,
+    pub(crate) frozen_columns: i32,
+}
+
+/// What the workbook anchors to cells of its sheets: defined names and tables.
+#[derive(Clone, Encode, Decode, PartialEq)]
+pub(crate) struct WorkbookAnchors {
+    pub(crate) defined_names: Vec<DefinedName>,
+    pub(crate) tables: HashMap<String, Table>,
+}
+
+/// A formula cell as it was before a structural edit changed it.
+#[derive(Clone, Encode, Decode)]
+pub(crate) struct SavedFormula {
+    pub(crate) sheet: u32,
+    pub(crate) row: i32,
+    pub(crate) column: i32,
+    pub(crate) cell: Cell,
+}
 
 #[derive(Clone, Encode, Decode)]
 pub(crate) struct RowData {
@@ -314,6 +341,29 @@ pub(crate) enum Diff {
         sheet: u32,
         old_value: Vec<MergedCell>,
         new_value: Vec<MergedCell>,
+    },
+    /// Sets a sheet's notes, conditional formats and frozen panes. Structural
+    /// edits push it with `old_value == new_value`, as they do
+    /// `SetMergedCells`, so that undo restores them exactly; moving notes
+    /// with sorted rows pushes the moved ones as `new_value`.
+    SetSheetAnchors {
+        sheet: u32,
+        old_value: Box<SheetAnchors>,
+        new_value: Box<SheetAnchors>,
+    },
+    /// Sets the workbook's defined names and tables, the same way.
+    SetWorkbookAnchors {
+        old_value: Box<WorkbookAnchors>,
+        new_value: Box<WorkbookAnchors>,
+    },
+    /// Formula cells a structural edit rewrote, as they were before it, at
+    /// the place they had before it. Inserting or deleting the same lines
+    /// again cannot bring back a reference that became #REF!, or a range
+    /// whose edge was deleted, so undo writes these back. Apply leaves the
+    /// cells as they are: it runs before the edit, when they already hold
+    /// these values.
+    RestoreFormulas {
+        cells: Vec<SavedFormula>,
     },
 }
 
