@@ -140,23 +140,102 @@ fn a_volatile_formula_runs_on_every_change() {
 }
 
 #[test]
-fn moving_cells_evaluates_everything_and_arrays_do_not() {
+fn moving_cells_keeps_what_each_formula_read() {
     let mut model = new_empty_model();
     model._set("A1", "1");
     model._set("B1", "=A1+1");
     model.evaluate();
     model.insert_rows(0, 1, 1).unwrap();
-    model._set("A2", "5");
-    assert_eq!(ran(&mut model, &["A2"]), None);
-    assert_eq!(model._get_text("B2"), "6");
+    assert_eq!(ran(&mut model, &[]), Some(vec![]));
+    assert_eq!(model._get_text("B2"), "2");
     model._set("A2", "6");
     assert_eq!(ran(&mut model, &["A2"]), Some(vec!["B2".to_owned()]));
+    assert_eq!(model._get_text("B2"), "7");
     model._set("C1", "=SEQUENCE(3)");
     assert!(ran(&mut model, &["C1"]).is_some());
     assert_eq!(model._get_text("C3"), "3");
     model._set("C1", "4");
     assert!(ran(&mut model, &["C1"]).is_some());
     assert_eq!(model._get_text("C3"), "");
+}
+
+fn sorted(cells: Option<Vec<String>>) -> Option<Vec<String>> {
+    cells.map(|mut cells| {
+        cells.sort();
+        cells
+    })
+}
+
+#[test]
+fn inserting_a_row_runs_again_only_the_formulas_whose_references_hold_other_cells() {
+    let mut model = new_empty_model();
+    for row in 1..=5 {
+        model._set(&format!("A{row}"), &row.to_string());
+    }
+    model._set("B1", "=SUM(A1:A5)");
+    model._set("C1", "=A3*2");
+    model._set("D1", "=SUM(A4:A5)");
+    model._set("E1", "=ROW(A3)");
+    model._set("F1", "=MATCH(4,A1:A5,0)");
+    model._set("G1", "=C1+1");
+    model._set("H1", "=F1+1");
+    model.evaluate();
+    model.insert_rows(0, 3, 1).unwrap();
+    assert_eq!(
+        sorted(ran(&mut model, &[])),
+        Some(vec!["B1", "E1", "F1", "H1"].into_iter().map(String::from).collect())
+    );
+    assert_eq!(model._get_formula("C1"), "=A4*2");
+    assert_eq!(model._get_formula("D1"), "=SUM(A5:A6)");
+    assert_eq!(model._get_formula("B1"), "=SUM(A1:A6)");
+    assert_eq!(model._get_text("C1"), "6");
+    assert_eq!(model._get_text("E1"), "4");
+    assert_eq!(model._get_text("F1"), "5");
+    assert_eq!(model._get_text("H1"), "6");
+}
+
+#[test]
+fn deleting_rows_and_columns_runs_again_the_readers_of_what_was_deleted() {
+    let mut model = new_empty_model();
+    for row in 1..=5 {
+        model._set(&format!("A{row}"), &row.to_string());
+    }
+    model._set("C1", "=A2");
+    model._set("D1", "=SUM(A1:A5)");
+    model._set("E1", "=A5*10");
+    model._set("F1", "=C1&\"!\"");
+    model.evaluate();
+    model.delete_rows(0, 2, 1).unwrap();
+    assert_eq!(
+        sorted(ran(&mut model, &[])),
+        Some(vec!["C1", "D1", "F1"].into_iter().map(String::from).collect())
+    );
+    assert_eq!(model._get_text("C1"), "#REF!");
+    assert_eq!(model._get_text("D1"), "13");
+    assert_eq!(model._get_formula("E1"), "=A4*10");
+    assert_eq!(model._get_text("E1"), "50");
+    model.delete_columns(0, 2, 1).unwrap();
+    assert_eq!(sorted(ran(&mut model, &[])), Some(Vec::new()));
+    assert_eq!(model._get_formula("D1"), "=A4*10");
+    assert_eq!(model._get_text("D1"), "50");
+    assert_eq!(model._get_formula("E1"), "=B1&\"!\"");
+}
+
+#[test]
+fn a_spill_that_lines_are_inserted_into_spills_again_whole() {
+    let mut model = new_empty_model();
+    model._set("A1", "=SEQUENCE(4)");
+    model._set("B1", "=SUM(A1#)");
+    model._set("C1", "=A3");
+    model.evaluate();
+    model.insert_rows(0, 3, 1).unwrap();
+    assert!(ran(&mut model, &[]).is_some());
+    assert_eq!(model._get_text("A3"), "3");
+    assert_eq!(model._get_text("A4"), "4");
+    assert_eq!(model._get_text("A5"), "");
+    assert_eq!(model._get_text("B1"), "10");
+    assert_eq!(model._get_formula("C1"), "=A4");
+    assert_eq!(model._get_text("C1"), "4");
 }
 
 #[test]
