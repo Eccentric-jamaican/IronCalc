@@ -321,12 +321,13 @@ fn clearing_a_cell_that_blocks_an_array_lets_it_spill() {
     assert_eq!(model._get_text("C1"), "3");
 }
 
-fn anchor_order(model: &Model) -> Vec<CellReferenceIndex> {
-    model.evaluation.anchor_order.clone()
+fn reloaded(model: &Model) -> Model<'static> {
+    let json = serde_json::to_string(&model.workbook).unwrap();
+    Model::from_workbook(serde_json::from_str(&json).unwrap(), "en").unwrap()
 }
 
 #[test]
-fn arrays_added_in_separate_edits_contest_cells_in_the_order_a_full_evaluation_keeps() {
+fn contested_cells_go_to_the_array_first_in_the_sheet_however_the_arrays_were_entered() {
     let mut changed_only = new_empty_model();
     let mut everything = new_empty_model();
     for model in [&mut changed_only, &mut everything] {
@@ -341,22 +342,57 @@ fn arrays_added_in_separate_edits_contest_cells_in_the_order_a_full_evaluation_k
         for model in [&mut changed_only, &mut everything] {
             model._set(cell, input);
         }
-        assert!(ran(&mut changed_only, &[cell]).is_some(), "{cell}");
+        ran(&mut changed_only, &[cell]);
         everything.evaluate();
-        assert_eq!(
-            anchor_order(&changed_only),
-            anchor_order(&everything),
-            "{cell}"
-        );
     }
-    assert_eq!(everything._get_text("B2"), "101");
-    assert_eq!(everything._get_text("B1"), "#SPILL!");
-    for cell in ["A2", "B1", "B2"] {
-        assert_eq!(
-            changed_only._get_text(cell),
-            everything._get_text(cell),
-            "{cell}"
-        );
+    let mut cold = reloaded(&everything);
+    cold.evaluate();
+    for model in [&changed_only, &everything, &cold] {
+        assert_eq!(model._get_text("B2"), "201");
+        assert_eq!(model._get_text("A2"), "#SPILL!");
+    }
+
+    let mut warm = new_empty_model();
+    warm._set("D1", "1");
+    warm._set("A2", "=SEQUENCE(1,D1,100)");
+    warm.evaluate();
+    warm._set("B1", "=SEQUENCE(D1,1,200)");
+    warm.evaluate();
+    let mut cold = reloaded(&warm);
+    for model in [&mut warm, &mut cold] {
+        model._set("D1", "2");
+        model.evaluate();
+    }
+    assert_eq!(warm._get_text("B2"), "201");
+    assert_eq!(cold._get_text("B2"), "201");
+    for model in [&mut warm, &mut cold] {
+        model._set("D1", "1");
+        model.evaluate();
+        model._set("D1", "2");
+        model.evaluate();
+    }
+    assert_eq!(warm._get_text("B2"), cold._get_text("B2"));
+    assert_eq!(warm._get_text("B2"), "201");
+}
+
+#[test]
+fn an_array_keeps_the_cells_it_holds_when_an_earlier_one_grows_into_them() {
+    let mut model = new_empty_model();
+    model._set("D1", "1");
+    model._set("E1", "1");
+    model._set("A2", "=SEQUENCE(1,E1,100)");
+    model._set("B1", "=SEQUENCE(D1,1,200)");
+    model.evaluate();
+    model._set("E1", "2");
+    model.evaluate();
+    assert_eq!(model._get_text("B2"), "101");
+    model._set("D1", "2");
+    assert!(ran(&mut model, &["D1"]).is_some());
+    let mut cold = reloaded(&model);
+    cold.evaluate();
+    for model in [&model, &cold] {
+        assert_eq!(model._get_text("B2"), "101");
+        assert_eq!(model._get_text("B1"), "#SPILL!");
     }
 }
 
@@ -539,6 +575,11 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         everything_model.evaluate();
         let mut history: Vec<String> = Vec::new();
         for step in 0..25 {
+            if random.below(10) == 0 {
+                changed_only = reloaded(&changed_only);
+                history.push(format!("step {step}: saved and reloaded"));
+            }
+            let mut cold = reloaded(&changed_only);
             let mut changed = Vec::new();
             for _ in 0..1 + random.below(2) {
                 let sheet = random.below(SHEETS.len()) as u32;
@@ -550,6 +591,8 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
                     .unwrap();
                 everything_model
                     .set_user_input(sheet, row, column, value.clone())
+                    .unwrap();
+                cold.set_user_input(sheet, row, column, value.clone())
                     .unwrap();
                 inputs.insert((sheet, row, column), value.clone());
                 changed.push((CellReferenceIndex { sheet, row, column }, value));
@@ -568,13 +611,13 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
             }
             history.push(format!("step {step}: {changed:?} ran {partial:?}"));
             everything_model.evaluate();
+            cold.evaluate();
             let found = everything(&changed_only);
             let expected = everything(&everything_model);
-            if anchor_order(&changed_only) != anchor_order(&everything_model) {
+            let from_storage = everything(&cold);
+            if from_storage != expected {
                 panic!(
-                    "seed {seed}, step {step}, after {changed:?}: anchor order {:?}, everything {:?}\ncells {cells:?}\n{}",
-                    anchor_order(&changed_only),
-                    anchor_order(&everything_model),
+                    "seed {seed}, step {step}, after {changed:?}: a full evaluation after a reload gives {from_storage:?}, one in memory {expected:?}\ncells {cells:?}\n{}",
                     history.join("\n")
                 );
             }
