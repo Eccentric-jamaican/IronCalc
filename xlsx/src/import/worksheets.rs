@@ -44,6 +44,7 @@ pub(crate) struct Sheet {
 pub(crate) struct WorkbookXML {
     pub(crate) worksheets: Vec<Sheet>,
     pub(crate) defined_names: Vec<DefinedName>,
+    pub(crate) opening_sheet_id: Option<u32>,
 }
 
 pub(crate) struct Relationship {

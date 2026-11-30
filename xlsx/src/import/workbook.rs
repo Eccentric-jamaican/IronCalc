@@ -68,9 +68,23 @@ pub(super) fn load_workbook<R: Read + std::io::Seek>(
             sheet_id,
         })
     }
+    // The tab Excel opens on is the first window's `activeTab`, an index into the sheets.
+    // The first visible sheet is the default a download falls back to, so it is kept as `None`.
+    let first_visible = sheets
+        .iter()
+        .position(|sheet| sheet.state == SheetState::Visible);
+    let opening_sheet_id = doc
+        .descendants()
+        .find(|n| n.has_tag_name("workbookView"))
+        .and_then(|view| view.attribute("activeTab"))
+        .and_then(|tab| tab.parse::<usize>().ok())
+        .filter(|tab| Some(*tab) != first_visible)
+        .and_then(|tab| sheets.get(tab))
+        .map(|sheet| sheet.sheet_id);
     // read the relationships file
     Ok(WorkbookXML {
         worksheets: sheets,
         defined_names,
+        opening_sheet_id,
     })
 }
