@@ -29,20 +29,60 @@ fn array_node_to_calc_result(node: &ArrayNode, cell: CellReferenceIndex) -> Calc
     }
 }
 
+/// The criteria of one *IFS call with a range or an array among them, one
+/// list of single values per element of the result, row by row. `None` for an
+/// element that one of the arrays lacks: it gives #N/A and reads nothing.
+struct Elements {
+    rows: usize,
+    columns: usize,
+    each: Vec<Option<Vec<CalcResult>>>,
+}
+
+impl Elements {
+    /// The result of the call: `one` of each element, in an array of the
+    /// elements' shape.
+    fn answer(&self, mut one: impl FnMut(&[CalcResult]) -> CalcResult) -> CalcResult {
+        let mut each = self.each.iter();
+        let mut output = Vec::with_capacity(self.rows);
+        for _ in 0..self.rows {
+            let mut output_row = Vec::with_capacity(self.columns);
+            for scalars in each.by_ref().take(self.columns) {
+                output_row.push(match scalars {
+                    None => ArrayNode::Error(Error::NA),
+                    Some(scalars) => match one(scalars) {
+                        CalcResult::Number(number) => ArrayNode::Number(number),
+                        CalcResult::Error { error, .. } => ArrayNode::Error(error),
+                        _ => ArrayNode::Error(Error::VALUE),
+                    },
+                });
+            }
+            output.push(output_row);
+        }
+        CalcResult::Array(output)
+    }
+}
+
 /// The cells of the criteria ranges of one *IFS call whose criteria include a
-/// range or an array, read once, in the order the call walks them: row by
-/// row over `origin`, the first criteria range or the sum range, with every
-/// criteria range read at the same offset. One criterion after another is
-/// then answered from them, instead of walking the ranges again for each.
+/// range or an array, each read once, over `origin`, the first criteria range
+/// or the sum range, with every criteria range read at the same offset. One
+/// element after another is then answered from them, instead of walking the
+/// ranges again for each.
+///
+/// A range is read only at the positions where some element meets every
+/// criterion before it, which are the cells a walk of each element on its
+/// own reads: a cell in a row that every element's earlier criteria excluded
+/// is never evaluated, so a formula there that reads this one does not make
+/// it circular. The other positions hold an empty cell that no element looks
+/// at, since each fails an earlier criterion there first.
 struct Walked {
     origin: Range,
     width: usize,
     values: Vec<Vec<CalcResult>>,
-    /// For each criterion that is a range or an array, an index of the
-    /// values of its range.
+    /// For each criterion read so far that is a range or an array, an index
+    /// of the values of its range.
     indexes: Vec<Option<ValueIndex>>,
-    /// Whether each position meets the criteria that are single values,
-    /// which are the same for every element.
+    /// Whether each position meets the criteria read so far that are single
+    /// values, which are the same for every element.
     mask: Vec<bool>,
 }
 
@@ -51,8 +91,9 @@ fn is_grid(criterion: &CalcResult) -> bool {
 }
 
 impl Walked {
-    /// The positions that meet every criterion in `scalars`, one element of
-    /// each array criterion and the single values, in increasing order.
+    /// The positions that meet every criterion read so far in `scalars`, one
+    /// element of each array criterion and the single values, in increasing
+    /// order.
     fn matching(&self, scalars: &[CalcResult], locale: &Locale) -> Vec<usize> {
         let criteria: Vec<Option<Criterion<'_>>> = scalars
             .iter()
@@ -88,6 +129,21 @@ impl Walked {
         }
     }
 
+    /// The positions where some element meets every criterion read so far:
+    /// those at which the next criteria range is read.
+    fn reached(&self, elements: &Elements, locale: &Locale) -> Vec<usize> {
+        if self.indexes.iter().all(Option::is_none) {
+            return (0..self.mask.len()).filter(|p| self.mask[*p]).collect();
+        }
+        let mut reached = vec![false; self.mask.len()];
+        for scalars in elements.each.iter().flatten() {
+            for position in self.matching(scalars, locale) {
+                reached[position] = true;
+            }
+        }
+        (0..reached.len()).filter(|p| reached[*p]).collect()
+    }
+
     /// The cell of `origin` at `position`.
     fn cell_at(&self, position: usize) -> CellReferenceIndex {
         CellReferenceIndex {
@@ -100,48 +156,52 @@ impl Walked {
 
 impl<'a> Model<'a> {
     /// Reads the criteria ranges once for a call with range or array
-    /// criteria (`Walked`), over `origin` down to `last_row`.
+    /// criteria (`Walked`), over `origin` down to `last_row`, one range after
+    /// another.
     fn walk(
         &mut self,
         origin: Range,
         last_row: i32,
         ranges: &[Range],
         criteria: &[CalcResult],
+        elements: &Elements,
     ) -> Walked {
         let width = (origin.right.column - origin.left.column + 1).max(0) as usize;
-        let mut values: Vec<Vec<CalcResult>> = vec![Vec::new(); ranges.len()];
-        for row in origin.left.row..=last_row {
-            for column in origin.left.column..=origin.right.column {
-                for (range, walked) in ranges.iter().zip(values.iter_mut()) {
-                    walked.push(self.evaluate_cell(CellReferenceIndex {
-                        sheet: range.left.sheet,
-                        row: range.left.row + row - origin.left.row,
-                        column: range.left.column + column - origin.left.column,
-                    }));
-                }
-            }
-        }
-        let count = values.first().map_or(0, Vec::len);
-        let mut mask = vec![true; count];
-        let mut indexes = Vec::with_capacity(criteria.len());
-        for (criterion, walked) in criteria.iter().zip(&values) {
-            if is_grid(criterion) {
-                indexes.push(Some(ValueIndex::new(walked)));
-                continue;
-            }
-            indexes.push(None);
-            let fn_criterion = build_criteria(criterion, self.locale);
-            for (meets, value) in mask.iter_mut().zip(walked) {
-                *meets = *meets && fn_criterion(value);
-            }
-        }
-        Walked {
+        let height = (last_row - origin.left.row + 1).max(0) as usize;
+        let count = width * height;
+        let mut walked = Walked {
             origin,
             width,
-            values,
-            indexes,
-            mask,
+            values: Vec::with_capacity(ranges.len()),
+            indexes: Vec::with_capacity(ranges.len()),
+            mask: vec![true; count],
+        };
+        for (range, criterion) in ranges.iter().zip(criteria) {
+            let reached = if walked.values.is_empty() {
+                (0..count).collect()
+            } else {
+                walked.reached(elements, self.locale)
+            };
+            let mut values = vec![CalcResult::EmptyCell; count];
+            for position in reached {
+                values[position] = self.evaluate_cell(CellReferenceIndex {
+                    sheet: range.left.sheet,
+                    row: range.left.row + (position / width) as i32,
+                    column: range.left.column + (position % width) as i32,
+                });
+            }
+            if is_grid(criterion) {
+                walked.indexes.push(Some(ValueIndex::new(&values)));
+            } else {
+                walked.indexes.push(None);
+                let fn_criterion = build_criteria(criterion, self.locale);
+                for (meets, value) in walked.mask.iter_mut().zip(&values) {
+                    *meets = *meets && fn_criterion(value);
+                }
+            }
+            walked.values.push(values);
         }
+        walked
     }
 
     /// COUNTIFS whose criteria include a range or an array: the criteria
@@ -151,7 +211,8 @@ impl<'a> Model<'a> {
     fn count_ifs_walked(
         &mut self,
         ranges: &[Range],
-        criteria: Vec<CalcResult>,
+        criteria: &[CalcResult],
+        elements: &Elements,
         cell: CellReferenceIndex,
     ) -> Option<CalcResult> {
         let first = ranges[0].clone();
@@ -180,9 +241,9 @@ impl<'a> Model<'a> {
                 );
             }
         }
-        let walked = self.walk(first, last_row, ranges, &criteria);
-        Some(self.for_each_criteria(criteria, cell, |model, scalars| {
-            let locale = model.locale;
+        let walked = self.walk(first, last_row, ranges, criteria, elements);
+        let locale = self.locale;
+        Some(elements.answer(|scalars| {
             let mut total = walked.matching(scalars, locale).len() as f64;
             if beyond > 0.0
                 && scalars
@@ -204,7 +265,8 @@ impl<'a> Model<'a> {
         &mut self,
         sum_range: Range,
         ranges: &[Range],
-        criteria: Vec<CalcResult>,
+        criteria: &[CalcResult],
+        elements: Elements,
         cell: CellReferenceIndex,
         aggregate: fn(&[f64], CellReferenceIndex) -> CalcResult,
     ) -> CalcResult {
@@ -226,11 +288,12 @@ impl<'a> Model<'a> {
                 column: last_column,
             },
         };
-        let walked = self.walk(origin, last_row, ranges, &criteria);
-        self.for_each_criteria(criteria, cell, |model, scalars| {
+        let walked = self.walk(origin, last_row, ranges, criteria, &elements);
+        let locale = self.locale;
+        elements.answer(|scalars| {
             let mut values = Vec::new();
-            for position in walked.matching(scalars, model.locale) {
-                match model.evaluate_cell(walked.cell_at(position)) {
+            for position in walked.matching(scalars, locale) {
+                match self.evaluate_cell(walked.cell_at(position)) {
                     CalcResult::Number(number) => values.push(number),
                     error @ CalcResult::Error { .. } => return error,
                     _ => {}
@@ -294,14 +357,14 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::VALUE, cell, "Expected a range".to_string());
             }
         }
-        if criteria.iter().any(is_grid) {
-            if let Some(counted) = self.count_ifs_walked(&ranges, criteria.clone(), cell) {
-                return counted;
-            }
+        match self.criteria_elements(&criteria, cell) {
+            None => self.count_ifs(&ranges, &criteria, cell),
+            Some(elements) => self
+                .count_ifs_walked(&ranges, &criteria, &elements, cell)
+                .unwrap_or_else(|| {
+                    elements.answer(|scalars| self.count_ifs(&ranges, scalars, cell))
+                }),
         }
-        self.for_each_criteria(criteria, cell, |model, criteria| {
-            model.count_ifs(&ranges, criteria, cell)
-        })
     }
 
     /// COUNTIFS for one value of each criterion.
@@ -485,38 +548,35 @@ impl<'a> Model<'a> {
             Ok(arguments) => arguments,
             Err(error) => return error,
         };
-        if criteria.iter().any(is_grid) {
-            return self.aggregate_ifs_walked(sum_range, &ranges, criteria, cell, aggregate);
+        if let Some(elements) = self.criteria_elements(&criteria, cell) {
+            return self
+                .aggregate_ifs_walked(sum_range, &ranges, &criteria, elements, cell, aggregate);
         }
-        self.for_each_criteria(criteria, cell, |model, criteria| {
-            let locale = model.locale;
-            let fn_criteria: Vec<Criterion<'_>> = criteria
-                .iter()
-                .map(|criterion| build_criteria(criterion, locale))
-                .collect();
-            let mut values = Vec::new();
-            match model.run_ifs(&sum_range, &ranges, &fn_criteria, cell, |value| {
-                values.push(value)
-            }) {
-                Ok(()) => aggregate(&values, cell),
-                Err(error) => error,
-            }
-        })
+        let locale = self.locale;
+        let fn_criteria: Vec<Criterion<'_>> = criteria
+            .iter()
+            .map(|criterion| build_criteria(criterion, locale))
+            .collect();
+        let mut values = Vec::new();
+        match self.run_ifs(&sum_range, &ranges, &fn_criteria, cell, |value| {
+            values.push(value)
+        }) {
+            Ok(()) => aggregate(&values, cell),
+            Err(error) => error,
+        }
     }
 
-    /// Computes `one` for the criteria as they are, or, when any of them is a
-    /// range or an array, once per element, giving an array of the results.
-    /// Several array criteria are paired element by element. One with a single
-    /// row or column repeats to cover the others; a position that one of them
-    /// lacks gives #N/A.
-    fn for_each_criteria(
+    /// The elements of criteria that include a range or an array, or `None`
+    /// when every criterion is a single value. Several array criteria are
+    /// paired element by element. One with a single row or column repeats to
+    /// cover the others; a position that one of them lacks gives #N/A.
+    fn criteria_elements(
         &mut self,
-        criteria: Vec<CalcResult>,
+        criteria: &[CalcResult],
         cell: CellReferenceIndex,
-        mut one: impl FnMut(&mut Self, &[CalcResult]) -> CalcResult,
-    ) -> CalcResult {
+    ) -> Option<Elements> {
         let mut grids: Vec<Option<Vec<Vec<ArrayNode>>>> = Vec::with_capacity(criteria.len());
-        for criterion in &criteria {
+        for criterion in criteria {
             grids.push(match criterion {
                 CalcResult::Range { left, right } => Some(self.evaluate_range(*left, *right)),
                 CalcResult::Array(array) => Some(array.clone()),
@@ -524,7 +584,7 @@ impl<'a> Model<'a> {
             });
         }
         if grids.iter().all(Option::is_none) {
-            return one(self, &criteria);
+            return None;
         }
         let rows = grids.iter().flatten().map(Vec::len).max().unwrap_or(0);
         let columns = grids
@@ -533,9 +593,8 @@ impl<'a> Model<'a> {
             .map(|grid| grid.first().map_or(0, Vec::len))
             .max()
             .unwrap_or(0);
-        let mut output = Vec::with_capacity(rows);
+        let mut each = Vec::with_capacity(rows * columns);
         for row in 0..rows {
-            let mut output_row = Vec::with_capacity(columns);
             for column in 0..columns {
                 let mut scalars = Vec::with_capacity(criteria.len());
                 for (criterion, grid) in criteria.iter().zip(&grids) {
@@ -552,19 +611,14 @@ impl<'a> Model<'a> {
                         None => break,
                     }
                 }
-                output_row.push(if scalars.len() < criteria.len() {
-                    ArrayNode::Error(Error::NA)
-                } else {
-                    match one(self, &scalars) {
-                        CalcResult::Number(number) => ArrayNode::Number(number),
-                        CalcResult::Error { error, .. } => ArrayNode::Error(error),
-                        _ => ArrayNode::Error(Error::VALUE),
-                    }
-                });
+                each.push((scalars.len() == criteria.len()).then_some(scalars));
             }
-            output.push(output_row);
         }
-        CalcResult::Array(output)
+        Some(Elements {
+            rows,
+            columns,
+            each,
+        })
     }
 
     /// Walks `sum_range` and applies `apply` to every numeric cell whose parallel
@@ -674,20 +728,20 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         // A scalar criterion takes the ordinary (non-spilling) SUMIFS path.
         let value = self.evaluate_node_in_context(criteria, cell);
-        match &value {
-            CalcResult::Range { left, right } if left.sheet != right.sheet => {
+        if let CalcResult::Range { left, right } = &value {
+            if left.sheet != right.sheet {
                 return CalcResult::new_error(
                     Error::VALUE,
                     cell,
                     "Ranges are in different sheets".to_string(),
                 );
             }
-            CalcResult::Range { .. } | CalcResult::Array(_) => {}
-            _ => {
-                let arguments = vec![sum_range.clone(), criteria_range.clone(), criteria.clone()];
-                return self.fn_sumifs(&arguments, cell);
-            }
         }
+        let values = [value];
+        let Some(elements) = self.criteria_elements(&values, cell) else {
+            let arguments = vec![sum_range.clone(), criteria_range.clone(), criteria.clone()];
+            return self.fn_sumifs(&arguments, cell);
+        };
 
         // Range/array criteria: resolve the ranges once, then compute one sum
         // per criterion and spill the results.
@@ -702,7 +756,8 @@ impl<'a> Model<'a> {
         self.aggregate_ifs_walked(
             sum_range,
             &[criteria_range],
-            vec![value],
+            &values,
+            elements,
             cell,
             |values, _| CalcResult::Number(values.iter().fold(0.0, |total, value| total + value)),
         )
