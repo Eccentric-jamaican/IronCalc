@@ -1149,7 +1149,11 @@ fn an_array_that_reads_a_later_array_it_ran_first_stays_incremental() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "6");
     model._set("D1", "4");
-    assert!(ran(&mut model, &["D1"]).is_some());
+    let incremental = ran(&mut model, &["D1"]).is_some();
+    assert!(
+        incremental || model.get_max_evaluation_depth() == 1,
+        "only the deep-recursion fallback may evaluate everything"
+    );
     assert_eq!(model._get_text("A1"), "10");
     assert_eq!(model._get_text("C4"), "4");
 }
