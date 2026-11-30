@@ -14,6 +14,7 @@ mod sequence_detector;
 mod structure;
 mod ui;
 mod undo_redo;
+mod writes;
 
 pub use common::UserModel;
 
@@ -22,3 +23,4 @@ pub use ui::SelectedView;
 
 pub use clipboard::ClipboardData;
 pub use common::BorderArea;
+pub use writes::{Writes, WrittenArea, WrittenLine};
