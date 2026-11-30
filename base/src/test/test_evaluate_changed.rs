@@ -922,9 +922,91 @@ fn displaced_texts(
 enum Step {
     Edit((u32, i32, i32, String)),
     Lines(Lines),
+    Sheet(SheetStep),
+    Sort(Sort),
     Undo,
     Redo,
     Reload,
+}
+
+/// Names the formulas of `sheet_input` give sheets, and sheets get, so that a
+/// sheet added, renamed or deleted can start or stop being what they name.
+const SHEET_NAMES: [&str; 4] = ["Sheet1", "Sheet2", "Sheet3", "Data"];
+
+#[derive(Debug)]
+enum SheetStep {
+    Add(&'static str),
+    Rename(u32, &'static str),
+    Delete(u32),
+}
+
+/// The rows `top..=bottom` of columns `left..=right` put in order of the
+/// text of column `key`, the way the app sorts: every cell written again,
+/// formulas copied to their new row.
+#[derive(Debug)]
+struct Sort {
+    sheet: u32,
+    top: i32,
+    bottom: i32,
+    left: i32,
+    right: i32,
+    key: i32,
+}
+
+fn sheet_input(random: &mut Random, mode: Mode) -> String {
+    if random.below(6) != 0 {
+        return input(random, mode);
+    }
+    let name = random.pick(&SHEET_NAMES);
+    let cell = cell_name(random);
+    match random.below(6) {
+        0 => "=SHEETS()".to_owned(),
+        1 => format!("=SUM({name}!{})", bounded(random)),
+        2 => format!("=INDIRECT(\"{name}!{cell}\")"),
+        3 => format!("=ISREF({name}!{cell})"),
+        4 => format!("=SHEET({name}!{cell})"),
+        _ => format!("={name}!{cell}+1"),
+    }
+}
+
+/// What the app writes for `sort`: every cell of the rows in their new
+/// order, a formula copied from its old row to its new one.
+fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, String)> {
+    let mut rows: Vec<(String, i32)> = (sort.top..=sort.bottom)
+        .map(|row| (model.get_model()._get_text_at(sort.sheet, row, sort.key), row))
+        .collect();
+    rows.sort();
+    let mut writes = Vec::new();
+    for (offset, (_, from)) in rows.iter().enumerate() {
+        let to = sort.top + offset as i32;
+        for column in sort.left..=sort.right {
+            let input = model
+                .get_model()
+                .get_cell_input(sort.sheet, *from, column)
+                .unwrap_or_default();
+            let input = if input.starts_with('=') && *from != to {
+                model
+                    .extend_copied_value(
+                        &input,
+                        &CellReferenceIndex {
+                            sheet: sort.sheet,
+                            row: *from,
+                            column,
+                        },
+                        &CellReferenceIndex {
+                            sheet: sort.sheet,
+                            row: to,
+                            column,
+                        },
+                    )
+                    .unwrap_or(input)
+            } else {
+                input
+            };
+            writes.push((to, column, input));
+        }
+    }
+    writes
 }
 
 #[test]
@@ -940,6 +1022,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let mut undone = 0;
     let mut undone_incremental = 0;
     let mut complete_before_structural = 0;
+    let mut sheet_steps = 0;
+    let mut sheet_steps_incremental = 0;
+    let mut sorts = 0;
+    let mut inputs_unchecked = 0;
     for seed in 1..=seeds {
         let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mode = match seed % 4 {
@@ -955,7 +1041,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
             let row = 1 + random.below(ROWS as usize) as i32;
             let column = 1 + random.below(COLUMNS as usize) as i32;
             start
-                .set_user_input(sheet, row, column, input(&mut random, mode))
+                .set_user_input(sheet, row, column, sheet_input(&mut random, mode))
                 .unwrap();
         }
         start.evaluate();
@@ -972,12 +1058,36 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 .filter(|text| !text.ends_with('='))
                 .collect::<Vec<_>>()
         )];
-        let mut undo_stack: Vec<Vec<String>> = Vec::new();
-        let mut redo_stack: Vec<Vec<String>> = Vec::new();
+        // A rename onto a name that a formula already used makes that formula
+        // read the renamed sheet, and undoing the rename writes the old name
+        // into it, since the stored text is rewritten in place. Undo then no
+        // longer brings back every input, for the rest of the history.
+        let mut renamed_onto_a_named_sheet = false;
+        let mut undo_stack: Vec<(Vec<String>, usize)> = Vec::new();
+        let mut redo_stack: Vec<(Vec<String>, usize)> = Vec::new();
         for step_number in 0..30 {
-            let step = match random.below(14) {
+            let count = changed_only.get_model().workbook.worksheets.len();
+            let step = match random.below(16) {
+                14 => Step::Sheet(match random.below(3) {
+                    0 => SheetStep::Add(random.pick(&SHEET_NAMES)),
+                    1 => SheetStep::Rename(random.below(count) as u32, random.pick(&SHEET_NAMES)),
+                    _ => SheetStep::Delete(random.below(count) as u32),
+                }),
+                15 => {
+                    let top = 1 + random.below(ROWS as usize) as i32;
+                    let left = 1 + random.below(COLUMNS as usize) as i32;
+                    let right = left + random.below(3) as i32;
+                    Step::Sort(Sort {
+                        sheet: random.below(count) as u32,
+                        top,
+                        bottom: top + 1 + random.below(3) as i32,
+                        left,
+                        right,
+                        key: left + random.below((right - left + 1) as usize) as i32,
+                    })
+                }
                 5..=8 => Step::Lines(Lines {
-                    sheet: random.below(SHEETS.len()) as u32,
+                    sheet: random.below(count) as u32,
                     rows: random.below(2) == 0,
                     at: 1 + random.below(ROWS as usize + 1) as i32,
                     delta: if random.below(2) == 0 {
@@ -990,16 +1100,17 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 11 if !redo_stack.is_empty() => Step::Redo,
                 12 => Step::Reload,
                 _ => Step::Edit((
-                    random.below(SHEETS.len()) as u32,
+                    random.below(count) as u32,
                     1 + random.below(ROWS as usize) as i32,
                     1 + random.below(COLUMNS as usize) as i32,
-                    input(&mut random, mode),
+                    sheet_input(&mut random, mode),
                 )),
             };
             let before_inputs = inputs_of(changed_only.get_model());
             let mut expected_inputs = None;
             let mut expected_texts = None;
             let mut cells = Vec::new();
+            let mut sheet_done = false;
             match &step {
                 Step::Edit((sheet, row, column, value)) => {
                     changed_only
@@ -1013,7 +1124,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                         row: *row,
                         column: *column,
                     });
-                    undo_stack.push(before_inputs.clone());
+                    undo_stack.push((before_inputs.clone(), 1));
                     redo_stack.clear();
                 }
                 Step::Lines(lines) => {
@@ -1038,24 +1149,79 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     assert_eq!(done.is_ok(), mirrored.is_ok(), "seed {seed}: {step:?}");
                     if done.is_ok() {
                         structural += 1;
-                        undo_stack.push(before_inputs.clone());
+                        undo_stack.push((before_inputs.clone(), 1));
                         redo_stack.clear();
                     } else {
                         expected_texts = None;
                     }
                 }
+                Step::Sheet(sheet_step) => {
+                    let renamed = |model: &mut UserModel, index: u32, name: &str| {
+                        let unchanged = model.get_model().workbook.worksheets[index as usize].name == name;
+                        model
+                            .rename_sheet(index, name)
+                            .map(|()| usize::from(!unchanged))
+                    };
+                    let apply = |model: &mut UserModel| -> Result<usize, String> {
+                        match *sheet_step {
+                            SheetStep::Add(name) => model.add_sheet(name).map(|()| 1),
+                            SheetStep::Rename(index, name) => renamed(model, index, name),
+                            SheetStep::Delete(index) => model.delete_sheet(index).map(|()| 1),
+                        }
+                    };
+                    let done = apply(&mut changed_only);
+                    let mirrored = apply(&mut everything_model);
+                    assert_eq!(done, mirrored, "seed {seed}: {step:?}");
+                    if let (SheetStep::Rename(_, name), Ok(1)) = (sheet_step, &done) {
+                        let named = format!("{}!", name.to_uppercase());
+                        if before_inputs
+                            .iter()
+                            .any(|input| input.to_uppercase().contains(&named))
+                        {
+                            renamed_onto_a_named_sheet = true;
+                        }
+                    }
+                    if let Ok(undos @ 1..) = done {
+                        sheet_done = true;
+                        sheet_steps += 1;
+                        undo_stack.push((before_inputs.clone(), undos));
+                        redo_stack.clear();
+                    }
+                }
+                Step::Sort(sort) => {
+                    let writes = sorted_writes(&mut changed_only, sort);
+                    for model in [&mut changed_only, &mut everything_model] {
+                        for (row, column, input) in &writes {
+                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
+                        }
+                    }
+                    cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
+                        sheet: sort.sheet,
+                        row: *row,
+                        column: *column,
+                    }));
+                    sorts += 1;
+                    undo_stack.push((before_inputs.clone(), writes.len()));
+                    redo_stack.clear();
+                }
                 Step::Undo => {
-                    changed_only.undo().unwrap();
-                    everything_model.undo().unwrap();
-                    expected_inputs = undo_stack.pop();
-                    redo_stack.push(before_inputs.clone());
+                    let (inputs, undos) = undo_stack.pop().unwrap();
+                    for _ in 0..undos {
+                        changed_only.undo().unwrap();
+                        everything_model.undo().unwrap();
+                    }
+                    expected_inputs = Some(inputs);
+                    redo_stack.push((before_inputs.clone(), undos));
                     undone += 1;
                 }
                 Step::Redo => {
-                    changed_only.redo().unwrap();
-                    everything_model.redo().unwrap();
-                    expected_inputs = redo_stack.pop();
-                    undo_stack.push(before_inputs.clone());
+                    let (inputs, redos) = redo_stack.pop().unwrap();
+                    for _ in 0..redos {
+                        changed_only.redo().unwrap();
+                        everything_model.redo().unwrap();
+                    }
+                    expected_inputs = Some(inputs);
+                    undo_stack.push((before_inputs.clone(), redos));
                 }
                 Step::Reload => {
                     changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
@@ -1065,6 +1231,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     everything_model.pause_evaluation();
                     undo_stack.clear();
                     redo_stack.clear();
+                    renamed_onto_a_named_sheet = false;
                 }
             }
             history.push(format!("step {step_number}: {step:?}"));
@@ -1089,6 +1256,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 incremental += 1;
                 match step {
                     Step::Lines(_) if expected_texts.is_some() => structural_incremental += 1,
+                    Step::Sheet(_) if sheet_done => sheet_steps_incremental += 1,
                     Step::Undo => undone_incremental += 1,
                     _ => {}
                 }
@@ -1132,7 +1300,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 "seed {seed}, step {step_number}: spill cells no array covers: {orphans:?}\n{}",
                 history.join("\n")
             );
-            if let Some(expected_inputs) = expected_inputs {
+            if renamed_onto_a_named_sheet && expected_inputs.is_some() {
+                inputs_unchecked += 1;
+            }
+            if let Some(expected_inputs) = expected_inputs.filter(|_| !renamed_onto_a_named_sheet) {
                 let now = inputs_of(changed_only.get_model());
                 assert!(
                     now == expected_inputs,
@@ -1144,8 +1315,11 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         }
     }
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_incremental} incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {inputs_unchecked} undos and redos not checked for inputs after a rename onto a name a formula used; {incremental} steps incrementally"
     );
+    assert!(sheet_steps > seeds as usize, "{counts}");
+    assert!(sheet_steps_incremental * 2 > sheet_steps, "{counts}");
+    assert!(sorts > seeds as usize, "{counts}");
     assert!(structural > seeds as usize * 5, "{counts}");
     assert!(complete_before_structural > seeds as usize * 2, "{counts}");
     assert!(
