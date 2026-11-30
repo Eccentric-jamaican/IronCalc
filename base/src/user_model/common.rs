@@ -678,6 +678,23 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// Adds a sheet called `name` after the last one. Undo deletes it, and a
+    /// formula that named it before it existed reads the same afterwards.
+    ///
+    /// See also:
+    /// * [Model::insert_sheet]
+    pub fn add_sheet(&mut self, name: &str) -> Result<(), String> {
+        let index = self.model.workbook.worksheets.len() as u32;
+        self.model.insert_sheet(name, index, None)?;
+        self.set_selected_sheet(index)?;
+        self.push_diff_list(vec![Diff::NewSheet {
+            index,
+            name: name.to_string(),
+        }]);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
     /// Duplicates a sheet by index, placing the copy right after it and
     /// selecting it.
     ///
