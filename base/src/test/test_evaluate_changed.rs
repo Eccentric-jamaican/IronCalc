@@ -1078,3 +1078,17 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     assert!(undone > seeds as usize * 2, "{counts}");
     assert!(undone_incremental > seeds as usize / 2, "{counts}");
 }
+
+#[test]
+fn an_array_that_reads_a_later_array_it_ran_first_stays_incremental() {
+    let mut model = new_empty_model();
+    model._set("D1", "3");
+    model._set("C1", "=SEQUENCE(D1)");
+    model._set("A1", "=SEQUENCE(1,1,SUM(C1#))");
+    model.evaluate();
+    assert_eq!(model._get_text("A1"), "6");
+    model._set("D1", "4");
+    assert!(ran(&mut model, &["D1"]).is_some());
+    assert_eq!(model._get_text("A1"), "10");
+    assert_eq!(model._get_text("C4"), "4");
+}
