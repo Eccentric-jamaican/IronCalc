@@ -680,6 +680,19 @@ impl Shift {
     }
 }
 
+/// An evaluation of changed cells that would run more cells again than this,
+/// and more than half as many as there are formulas, evaluates everything
+/// instead. The cells counted are the formulas and spills it would run, not
+/// the values the edit wrote. Run again
+/// one by one, a formula costs about one and a half times what it costs in a
+/// full evaluation: on a workbook of 12,624 formulas, inserting a row inside
+/// the range every lookup reads ran 9,536 of them again in 4.2 s, where a full
+/// evaluation takes 3.7 s, and deleting its first row gave up after starting
+/// and took 4.7 s, where a full evaluation alone takes 2.1 s. Below this
+/// number either way costs little, and running only what changed keeps the
+/// list of changed cells short.
+const MOST_TO_RUN_AGAIN_ALWAYS: usize = 1000;
+
 /// Function names whose result changes without any cell changing, or that
 /// look at more than the values of the cells they name. A formula with one of
 /// them runs again whenever anything changes.
@@ -1341,6 +1354,16 @@ impl<'a> Model<'a> {
         let mut again = self.evaluation.dependencies.dependents(seeds, None);
         again.extend(changed.iter().map(|cell| key(*cell)));
         again.extend(volatile);
+        let formulas =
+            self.evaluation.dependencies.reads.len() + self.evaluation.read_before.len();
+        let to_run = again
+            .iter()
+            .filter(|cell| !listed.contains(*cell) || self.evaluation.read_before.contains_key(*cell))
+            .count();
+        if to_run >= MOST_TO_RUN_AGAIN_ALWAYS && to_run * 2 > formulas {
+            self.evaluate_from(natural, Start::Kept);
+            return None;
+        }
         self.evaluation.anchor_ranks = self
             .evaluation
             .anchor_order
