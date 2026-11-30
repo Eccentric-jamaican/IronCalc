@@ -1312,7 +1312,9 @@ impl<'a> Model<'a> {
         // came first in the sheet: the spill that exists keeps its cells, as in
         // Excel, and the newcomer gets #SPILL! until it goes away. Such cells
         // are recorded as seen occupied, since removing them later in the pass
-        // would change this outcome.
+        // would change this outcome. Between two arrays that newly want the
+        // same cell, the one that runs first gets it: natural order, as a full
+        // evaluation learns it.
         let mut blocked = false;
         let mut occupied_by_other_spills = Vec::new();
         {
@@ -1341,6 +1343,9 @@ impl<'a> Model<'a> {
                     }
                 }
             }
+        }
+        if self.gives_up_on_a_cell_taken_in_this_pass(anchor, &occupied_by_other_spills) {
+            return Ok(None);
         }
         for position in occupied_by_other_spills {
             self.record_seen(position, Seen::Occupied);
