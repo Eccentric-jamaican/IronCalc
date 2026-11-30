@@ -37,7 +37,7 @@ use crate::{
     utils as common,
 };
 
-use crate::evaluation::{CellKey, Evaluation, FormulaCell, Seen};
+use crate::evaluation::{circular_reference, CellKey, Evaluation, FormulaCell, Seen};
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -1315,7 +1315,7 @@ impl<'a> Model<'a> {
         // would change this outcome. Between two arrays that newly want the
         // same cell, the one that runs first gets it: natural order, as a full
         // evaluation learns it.
-        let mut blocked = false;
+        let mut blocked_for_good = false;
         let mut occupied_by_other_spills = Vec::new();
         {
             let worksheet = self.workbook.worksheet(sheet)?;
@@ -1325,25 +1325,41 @@ impl<'a> Model<'a> {
                         continue;
                     }
                     if worksheet.merged_cell_containing(r, c).is_some() {
-                        blocked = true;
+                        blocked_for_good = true;
                         continue;
                     }
                     match worksheet.cell(r, c).as_deref() {
                         None | Some(Cell::EmptyCell { .. }) => {}
                         Some(Cell::SpillCell { a, .. }) if *a == (row, column) => {}
                         Some(Cell::SpillCell { .. }) => {
-                            blocked = true;
                             occupied_by_other_spills.push(CellReferenceIndex {
                                 sheet,
                                 row: r,
                                 column: c,
                             });
                         }
-                        Some(_) => blocked = true,
+                        Some(_) => blocked_for_good = true,
                     }
                 }
             }
         }
+        let writes: Vec<CellKey> = (row..row + height)
+            .flat_map(|r| (column..column + width).map(move |c| (sheet, r, c)))
+            .filter(|&(_, r, c)| (r, c) != (row, column))
+            .collect();
+        // An array whose area covers a cell it read is on a loop, whether or
+        // not another array's spill blocks it: which arrays hold cells depends
+        // on what an earlier evaluation left. Cells no array can give up
+        // block it for good, and then it never writes what it read.
+        if !blocked_for_good
+            && self.spill_feeds_its_anchor(anchor, &writes, !occupied_by_other_spills.is_empty())
+        {
+            if self.evaluation.restart.is_some() {
+                return Ok(None);
+            }
+            return Ok(Some(circular_reference(anchor)));
+        }
+        let blocked = blocked_for_good || !occupied_by_other_spills.is_empty();
         if self.gives_up_on_a_cell_taken_in_this_pass(anchor, &occupied_by_other_spills) {
             return Ok(None);
         }
@@ -1354,10 +1370,6 @@ impl<'a> Model<'a> {
             return Ok(spill_error("Cannot spill array result"));
         }
 
-        let writes: Vec<CellKey> = (row..row + height)
-            .flat_map(|r| (column..column + width).map(move |c| (sheet, r, c)))
-            .filter(|&(_, r, c)| (r, c) != (row, column))
-            .collect();
         let clears = self.own_spill_cells_outside(anchor, old_area, (width, height))?;
         if self.spill_contradicts_a_read(anchor, &writes, &clears) {
             return Ok(None);

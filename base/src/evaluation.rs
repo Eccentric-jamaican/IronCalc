@@ -17,7 +17,8 @@
 //!   the order breaks a fact not yet known, so there are at most `n²` of
 //!   them, and a loop of anchors reading each other's areas shows up as a
 //!   cycle among the facts. An anchor whose own inputs read its area is
-//!   contradicted by itself wherever it sits: it is circular.
+//!   circular for the rest of the pass, and stores `#CIRC!` instead of
+//!   spilling; an array that later writes what it read restarts the pass.
 //! * Spill cells left by a previous evaluation are never read as values
 //!   before their anchor has run in the current pass; they still block other
 //!   arrays, which is how the array that spilled first keeps its cells. The
@@ -144,6 +145,7 @@ pub(crate) enum Seen {
 /// as empty on its behalf, and then blocks an array evaluated on demand
 /// inside it. Keeping only the first record would let the anchor remove the
 /// cell without contradicting the blocked array.
+///
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct SeenRecord {
     pub(crate) empty: Option<CellReferenceIndex>,
@@ -482,6 +484,57 @@ impl Dependencies {
         }
     }
 
+    /// The formulas that read a cell of `area`, themselves or within a range.
+    fn readers_of(&self, area: Area) -> Vec<CellKey> {
+        let mut readers: Vec<CellKey> = Vec::new();
+        let mut met: HashSet<Area, KeyBuild> = HashSet::default();
+        if area.size() <= self.cell_readers.len().max(self.area_readers.len()) as i64 {
+            for cell in area.cells() {
+                if let Some(by_cell) = self.cell_readers.get(&cell) {
+                    readers.extend(by_cell);
+                }
+                self.index.meeting_cell(cell, &mut |read| {
+                    met.insert(*read);
+                });
+            }
+        } else {
+            for (cell, by_cell) in &self.cell_readers {
+                if area.contains(*cell) {
+                    readers.extend(by_cell);
+                }
+            }
+            met.extend(self.area_readers.keys().filter(|read| read.meets(&area)));
+        }
+        for read in &met {
+            if let Some(by_area) = self.area_readers.get(read) {
+                readers.extend(by_area);
+            }
+        }
+        readers
+    }
+
+    /// Whether `formula` read a cell of `areas`, or read a formula that did,
+    /// and so on: the formulas whose values it is computed from. Unlike
+    /// `dependents`, the spill areas and needs of other arrays are not
+    /// followed. A formula that reads another array's spill depends on that
+    /// array's area, and loops through areas are found by restarts
+    /// (`RestartLog`), which blame every array on them.
+    fn reaches(&self, areas: impl IntoIterator<Item = Area>, formula: CellKey) -> bool {
+        let mut found: HashSet<CellKey, KeyBuild> = HashSet::default();
+        let mut todo: Vec<Area> = areas.into_iter().collect();
+        while let Some(area) = todo.pop() {
+            for reader in self.readers_of(area) {
+                if reader == formula {
+                    return true;
+                }
+                if found.insert(reader) {
+                    todo.push(Area::cell(reader));
+                }
+            }
+        }
+        false
+    }
+
     /// Records the area `anchor` occupies after it ran (`outputs`).
     fn record_output(&mut self, anchor: CellKey, area: Area) {
         self.outputs.insert(anchor, area);
@@ -504,30 +557,7 @@ impl Dependencies {
         let mut found: HashSet<CellKey, KeyBuild> = HashSet::default();
         let mut todo: Vec<Area> = areas.into_iter().collect();
         while let Some(area) = todo.pop() {
-            let mut readers: Vec<CellKey> = Vec::new();
-            let mut met: HashSet<Area, KeyBuild> = HashSet::default();
-            if area.size() <= self.cell_readers.len().max(self.area_readers.len()) as i64 {
-                for cell in area.cells() {
-                    if let Some(by_cell) = self.cell_readers.get(&cell) {
-                        readers.extend(by_cell);
-                    }
-                    self.index.meeting_cell(cell, &mut |read| {
-                        met.insert(*read);
-                    });
-                }
-            } else {
-                for (cell, by_cell) in &self.cell_readers {
-                    if area.contains(*cell) {
-                        readers.extend(by_cell);
-                    }
-                }
-                met.extend(self.area_readers.keys().filter(|read| read.meets(&area)));
-            }
-            for read in &met {
-                if let Some(by_area) = self.area_readers.get(read) {
-                    readers.extend(by_area);
-                }
-            }
+            let mut readers = self.readers_of(area);
             for (anchor, need) in &self.needs {
                 if need.meets(&area) && apart != Some(*anchor) {
                     readers.push(*anchor);
@@ -783,6 +813,7 @@ pub(crate) enum Restart {
     StaleRead {
         anchor: CellReferenceIndex,
         reader: CellReferenceIndex,
+        cell: CellReferenceIndex,
     },
     /// What this anchor is about to write contradicts something read on behalf
     /// of `readers`, other cells: the anchor should have run before them.
@@ -795,13 +826,11 @@ pub(crate) enum Restart {
         anchor: CellReferenceIndex,
         readers: Vec<CellReferenceIndex>,
     },
-    /// What this anchor is about to write contradicts only reads made on its
-    /// own behalf: its inputs depend on its own output. It is circular.
-    SelfContradiction(CellReferenceIndex),
     /// The spill cells this anchor is giving up, left by a previous
-    /// evaluation, blocked an array evaluated on its own behalf and nothing
-    /// else. The anchor's inputs depended on its history, not on its output:
-    /// the cells are dropped for the rest of the evaluation.
+    /// evaluation, blocked an array, and no write of the anchor contradicts a
+    /// read. Whoever they blocked depended on the anchor's history, not on its
+    /// output: an evaluation that started without them would not have been
+    /// blocked, so the cells are dropped for the rest of the evaluation.
     /// An example will be:
     ///   A1 = 1
     ///   B2 = IF(A1=1, SEQUENCE(2,2), IF(ISERROR(C1), 5, 7))
@@ -844,7 +873,6 @@ impl Restart {
         match self {
             Restart::StaleRead { anchor, .. }
             | Restart::Conflict { anchor, .. }
-            | Restart::SelfContradiction(anchor)
             | Restart::StaleCells(anchor, _)
             | Restart::PartialPass(anchor)
             | Restart::Contest(anchor) => *anchor,
@@ -874,6 +902,11 @@ struct RestartLog {
     /// `(a, r)`: `a` runs before `r`. Learned from restarts; never broken by
     /// the order; acyclic.
     facts: Vec<(CellReferenceIndex, CellReferenceIndex)>,
+    /// `(a, c)`: a spill cell `c` that anchor `a` left in a previous
+    /// evaluation was read before `a` ran (`Restart::StaleRead`). The fact
+    /// learned from it holds only if `a` spills over `c` again
+    /// (`Model::leftovers_not_borne_out`).
+    leftovers: Vec<(CellReferenceIndex, CellReferenceIndex)>,
     /// Every restart of this evaluation.
     restarts: u32,
 }
@@ -883,6 +916,7 @@ impl RestartLog {
         RestartLog {
             circular: Vec::new(),
             facts: Vec::new(),
+            leftovers: Vec::new(),
             restarts: 0,
         }
     }
@@ -898,17 +932,16 @@ impl RestartLog {
         self.restarts += 1;
         let anchor = restart.anchor();
         let readers: Vec<CellReferenceIndex> = match restart {
-            Restart::StaleRead { reader, .. } => vec![*reader],
+            Restart::StaleRead { reader, cell, .. } => {
+                self.leftovers.push((anchor, *cell));
+                vec![*reader]
+            }
             Restart::Conflict { readers, .. } => readers.clone(),
-            Restart::SelfContradiction(_) => vec![],
             Restart::StaleCells(..) | Restart::PartialPass(_) | Restart::Contest(_) => {
                 return Vec::new()
             }
         };
         let mut newly_circular: Vec<CellReferenceIndex> = Vec::new();
-        if let Restart::SelfContradiction(_) = restart {
-            self.mark(anchor, &mut newly_circular);
-        }
         for reader in readers {
             if self.circular.contains(&key(anchor)) {
                 break;
@@ -1029,8 +1062,9 @@ pub(crate) struct Evaluation {
     /// on whose behalf every read of the pass is recorded.
     pub(crate) root: Option<CellReferenceIndex>,
     /// Cells known to be circular. Marked on the stack when a read closes a
-    /// loop, or by the driver when an anchor's spill contradicts its own inputs;
-    /// the latter survive restarts within one evaluation.
+    /// loop, when an anchor's spill feeds its own inputs
+    /// (`Model::spill_feeds_its_anchor`), or by the driver when anchors read
+    /// each other's areas; the latter survive restarts within one evaluation.
     pub(crate) circular: HashSet<CellKey, KeyBuild>,
     /// What formulas saw at the positions they read in the current pass, and
     /// the root of the recursion the read was made in (the cell the driver was
@@ -1285,6 +1319,12 @@ impl<'a> Model<'a> {
     /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
     /// is marked, so there is nothing of it to read or to contradict.
     ///
+    /// A spill cell left by an earlier evaluation and read before its anchor
+    /// ran teaches that the anchor runs first. When the anchor's spill does
+    /// not cover that cell once the passes are done, the evaluation starts
+    /// over without the anchor's leftover cells
+    /// (`Model::leftovers_not_borne_out`), at most once per anchor.
+    ///
     /// The result depends only on the workbook as it stands, not on the
     /// order an earlier evaluation kept (`Start`).
     pub fn evaluate(&mut self) {
@@ -1304,23 +1344,31 @@ impl<'a> Model<'a> {
         // of stale spill cells: an anchor's own when it gave them up, a marked
         // anchor's when it is marked.
         let first_spills = self.dynamic_spills();
+        let kept = self.evaluation.anchor_order.clone();
         let mut start = match start {
-            Start::Kept if self.evaluation.anchor_order != natural => Start::Kept,
+            Start::Kept if kept != natural => Start::Kept,
             _ => Start::Natural,
         };
         let mut restarts = 0;
+        // Anchors whose leftover spill cells taught a fact their spill did
+        // not bear out: the evaluation starts over without those cells.
+        let mut not_borne_out: Vec<CellReferenceIndex> = Vec::new();
+        let mut base = first_spills.clone();
         loop {
-            let mut spills_before = first_spills.clone();
+            let mut spills_before = base.clone();
             self.evaluation.held_before = match start {
-                Start::Kept => Some(
-                    first_spills
-                        .iter()
-                        .filter_map(|(position, cell)| match cell {
-                            Cell::SpillCell { a, .. } => Some((key(*position), *a)),
-                            _ => None,
-                        })
-                        .collect(),
-                ),
+                Start::Kept => {
+                    self.evaluation.anchor_order = kept.clone();
+                    Some(
+                        first_spills
+                            .iter()
+                            .filter_map(|(position, cell)| match cell {
+                                Cell::SpillCell { a, .. } => Some((key(*position), *a)),
+                                _ => None,
+                            })
+                            .collect(),
+                    )
+                }
                 Start::Natural => {
                     self.evaluation.anchor_order = natural.clone();
                     None
@@ -1340,17 +1388,27 @@ impl<'a> Model<'a> {
                         Restart::StaleCells(_, cells) => cells.contains(&key(*position)),
                         _ => false,
                     };
-                    let of_marked = match cell {
-                        Cell::SpillCell { a, .. } => marked
-                            .iter()
-                            .any(|m| m.sheet == position.sheet && (m.row, m.column) == *a),
-                        _ => false,
-                    };
-                    !dropped && !of_marked
+                    !dropped && !left_by(&marked, *position, cell)
                 });
                 self.restore_dynamic_spills(&spills_before);
             }
             restarts += log.restarts;
+            let not_borne_out_now = if contested {
+                Vec::new()
+            } else {
+                self.leftovers_not_borne_out(&log)
+            };
+            if !not_borne_out_now.is_empty() {
+                not_borne_out.extend(not_borne_out_now);
+                base = first_spills
+                    .iter()
+                    .filter(|(position, cell)| !left_by(&not_borne_out, *position, cell))
+                    .cloned()
+                    .collect();
+                restarts += 1;
+                self.restore_dynamic_spills(&base);
+                continue;
+            }
             if start == Start::Natural {
                 break;
             }
@@ -1361,7 +1419,7 @@ impl<'a> Model<'a> {
                 restarts += 1;
             }
             start = Start::Natural;
-            self.restore_dynamic_spills(&first_spills);
+            self.restore_dynamic_spills(&base);
         }
         self.evaluation.held_before = None;
         self.evaluation.journal.clear();
@@ -1369,6 +1427,27 @@ impl<'a> Model<'a> {
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
+    }
+
+    /// The anchors of `log.leftovers` that do not spill over the leftover cell
+    /// read before they ran, now that the pass is done: the fact that cell
+    /// taught, the anchor runs before its reader, is about the area the anchor
+    /// had in an earlier evaluation. An evaluation that starts without the
+    /// cell would not learn it, and the order it put the anchors in decides
+    /// which cells of a formula loop store `#CIRC!`.
+    fn leftovers_not_borne_out(&self, log: &RestartLog) -> Vec<CellReferenceIndex> {
+        let mut found: Vec<CellReferenceIndex> = Vec::new();
+        for (anchor, cell) in &log.leftovers {
+            let spills_over = self
+                .evaluation
+                .dependencies
+                .output(key(*anchor))
+                .is_some_and(|area| area.contains(key(*cell)));
+            if !spills_over && !found.contains(anchor) {
+                found.push(*anchor);
+            }
+        }
+        found
     }
 
     /// Evaluates the formulas that depend on `changed`, cells whose content
@@ -2215,6 +2294,7 @@ impl<'a> Model<'a> {
                     self.evaluation.restart = Some(Restart::StaleRead {
                         anchor: anchor_reference,
                         reader,
+                        cell: cell_reference,
                     });
                     CalcResult::EmptyCell
                 } else {
@@ -2598,9 +2678,11 @@ impl<'a> Model<'a> {
     /// spill cells at `writes` and removing its own spill cells at `clears` would
     /// contradict what a formula read earlier in this pass. If so, the pass is
     /// abandoned so that it can start again with the anchor first, and `true`
-    /// is returned: the anchor must not write anything. When every contradicted
-    /// read was made on the anchor's own behalf, the anchor is circular, unless
-    /// only the removals contradict: then the cells were stale, and they go.
+    /// is returned: the anchor must not write anything. When only the removals
+    /// contradict, the cells were stale, and they go, whoever they blocked:
+    /// they are history, not the anchor's output. A write that contradicts a
+    /// read the anchor depends on was found before
+    /// (`spill_feeds_its_anchor`).
     pub(crate) fn spill_contradicts_a_read(
         &mut self,
         anchor: CellReferenceIndex,
@@ -2630,23 +2712,110 @@ impl<'a> Model<'a> {
             return false;
         }
         let mut readers: Vec<CellReferenceIndex> = Vec::new();
-        for root in contradicted_by_writes.iter().chain(&contradicted_by_clears) {
+        for root in &contradicted_by_writes {
             if *root != anchor && !readers.contains(root) {
                 readers.push(*root);
             }
         }
-        self.evaluation.restart = Some(if !readers.is_empty() {
-            Restart::Conflict { anchor, readers }
-        } else if contradicted_by_writes.is_empty() {
+        self.evaluation.restart = Some(if readers.is_empty() {
             Restart::StaleCells(anchor, clears.to_vec())
         } else {
-            Restart::SelfContradiction(anchor)
+            Restart::Conflict { anchor, readers }
         });
+        true
+    }
+
+    /// Whether the dynamic anchor at `anchor`, about to spill over `writes`,
+    /// depends on one of them: its formula read it, or read a formula that
+    /// did, and so on (`Dependencies::reaches`). Its inputs then depend on its
+    /// own output, a loop, whichever formula read the cell first and whether
+    /// those formulas ran inside the anchor or before it, as their own roots.
+    /// So it is when a read made on the anchor's own behalf found one of them
+    /// empty, through whatever it read.
+    ///
+    /// Asked before other arrays' spills block the anchor (`blocked_by_spills`),
+    /// so that the verdict does not depend on whether one holds a cell of the
+    /// area, which only some evaluations start with. In a full evaluation the
+    /// cells looked for are those read empty in this pass, and the anchor is
+    /// circular for the rest of the pass and stores `#CIRC!` instead of
+    /// spilling. Its reads stay on record, so an array that writes what it
+    /// read later in the pass restarts it, with that array first: the cell
+    /// was empty only because the array had not run yet. Marked for the whole
+    /// evaluation instead, the anchor would stay circular although in the
+    /// order the restarts arrive at it reads that array's spill and is blocked
+    /// by it, and the next evaluation, which starts with the spill in place,
+    /// would say `#SPILL!`.
+    ///
+    /// In an evaluation of changed cells, a loop is left to a full evaluation
+    /// (`Restart::PartialPass`). The formulas that did not run again read
+    /// nothing in this pass, so an anchor that other arrays' spills block
+    /// looks for every cell of its area in the record of reads. One that is
+    /// not blocked writes, and `follow_spill` finds the readers.
+    pub(crate) fn spill_feeds_its_anchor(
+        &mut self,
+        anchor: CellReferenceIndex,
+        writes: &[CellKey],
+        blocked_by_spills: bool,
+    ) -> bool {
+        if !self.evaluation.in_pass {
+            return false;
+        }
+        let incremental = self.evaluation.only.is_some();
+        let seen = &self.evaluation.seen;
+        let ranges = &self.evaluation.seen_ranges;
+        let mut on_its_behalf = false;
+        let mut candidates: Vec<Area> = Vec::new();
+        for position in writes {
+            let mut roots = seen
+                .get(position)
+                .and_then(|record| record.empty)
+                .into_iter()
+                .chain(
+                    ranges
+                        .iter()
+                        .filter(|range| range.contains(*position))
+                        .map(|range| range.root),
+                )
+                .peekable();
+            if roots.peek().is_some() || (incremental && blocked_by_spills) {
+                candidates.push(Area::cell(*position));
+            }
+            if roots.any(|root| root == anchor) {
+                on_its_behalf = true;
+                break;
+            }
+        }
+        let look_up = !incremental || blocked_by_spills;
+        let fed = on_its_behalf
+            || (look_up
+                && !candidates.is_empty()
+                && self
+                    .evaluation
+                    .dependencies
+                    .reaches(candidates, key(anchor)));
+        if !fed {
+            return false;
+        }
+        if self.evaluation.only.is_some() {
+            self.evaluation.restart = Some(Restart::PartialPass(anchor));
+        } else {
+            self.evaluation.circular.insert(key(anchor));
+        }
         true
     }
 }
 
-fn circular_reference(cell_reference: CellReferenceIndex) -> CalcResult {
+/// Whether `cell`, at `position`, is a spill cell of one of `anchors`.
+fn left_by(anchors: &[CellReferenceIndex], position: CellReferenceIndex, cell: &Cell) -> bool {
+    match cell {
+        Cell::SpillCell { a, .. } => anchors
+            .iter()
+            .any(|anchor| anchor.sheet == position.sheet && (anchor.row, anchor.column) == *a),
+        _ => false,
+    }
+}
+
+pub(crate) fn circular_reference(cell_reference: CellReferenceIndex) -> CalcResult {
     CalcResult::new_error(
         Error::CIRC,
         cell_reference,

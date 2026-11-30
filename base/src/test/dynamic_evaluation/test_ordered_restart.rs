@@ -419,7 +419,8 @@ fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
 // circular: B2's inputs never depend on B2's output, only on its history.
 // Neither anchor holds the cells once B2's leftovers go, so the evaluation
 // treats them as contested and starts again from natural order: one restart
-// from the kept order, the contest, and two from natural order.
+// from the kept order, the contest, and one from natural order, where B2's
+// leftovers blocked C1 and go when B2 shrinks.
 #[test]
 fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     let formula = "=IF(A1=1,SEQUENCE(2,2),IF(ISERROR(C1),5,SEQUENCE(2,2)))";
@@ -438,7 +439,7 @@ fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("C3"), "3");
     assert_eq!(model._get_text("B3"), "");
-    assert_eq!(restarts(&model), 4);
+    assert_eq!(restarts(&model), 3);
 
     let mut fresh = new_empty_model();
     fresh._set("A1", "0");
