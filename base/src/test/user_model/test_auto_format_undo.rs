@@ -54,3 +54,33 @@ fn undoing_a_formula_from_its_diffs_takes_away_the_number_format_it_brought() {
         .unwrap();
     assert_eq!(format_of(&model, 1, 2), before);
 }
+
+// A cell that had no style of its own goes back to the style it inherits,
+// not to the library's default style, which a workbook made elsewhere does
+// not use: its font would differ from the cells around it.
+#[test]
+fn undoing_a_formula_gives_the_cell_back_the_style_it_inherits() {
+    let mut workbook = new_empty_model();
+    workbook.workbook.styles.fonts[0].name = "Calibri".to_string();
+    let mut model = UserModel::from_model(workbook);
+    model.set_user_input(0, 1, 1, "3").unwrap();
+    model
+        .update_range_style(
+            &Area {
+                sheet: 0,
+                row: 1,
+                column: 1,
+                width: 1,
+                height: 1,
+            },
+            "num_fmt",
+            "#,##0.00",
+        )
+        .unwrap();
+    model.flush_send_queue();
+    model.forget_history();
+    model.set_user_input(0, 1, 2, "=A1*2").unwrap();
+    model.undo().unwrap();
+    assert_eq!(model.get_model().get_cell_style_index(0, 1, 2).unwrap(), 0);
+    assert_eq!(model.get_cell_style(0, 1, 2).unwrap().font.name, "Calibri");
+}
