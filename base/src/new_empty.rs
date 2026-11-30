@@ -662,6 +662,7 @@ impl<'a> Model<'a> {
             },
             tables: HashMap::new(),
             theme: Default::default(),
+            opening_sheet_id: None,
         };
         let parsed_formulas = Vec::new();
         let worksheets = &workbook.worksheets;
