@@ -559,6 +559,19 @@ impl<'a> UserModel<'a> {
         self.model.set_user_input(sheet, row, column, value)?;
         let new_link = self.model.get_cell_link(sheet, row, column)?;
         if new_link == old_link {
+            // Typing can change the cell's style too: a formula takes the
+            // number format of the cells it reads. Record it so undo takes
+            // it away with the input.
+            if self.model.get_cell_style_or_none(sheet, row, column)? != old_style {
+                let new_style = self.model.get_style_for_cell(sheet, row, column)?;
+                diff_list.push(Diff::SetCellStyle {
+                    sheet,
+                    row,
+                    column,
+                    old_value: Box::new(old_style),
+                    new_value: Box::new(new_style),
+                });
+            }
             return Ok(());
         }
         if old_link.is_none() {
