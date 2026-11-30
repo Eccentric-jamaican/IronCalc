@@ -321,6 +321,45 @@ fn clearing_a_cell_that_blocks_an_array_lets_it_spill() {
     assert_eq!(model._get_text("C1"), "3");
 }
 
+fn anchor_order(model: &Model) -> Vec<CellReferenceIndex> {
+    model.evaluation.anchor_order.clone()
+}
+
+#[test]
+fn arrays_added_in_separate_edits_contest_cells_in_the_order_a_full_evaluation_keeps() {
+    let mut changed_only = new_empty_model();
+    let mut everything = new_empty_model();
+    for model in [&mut changed_only, &mut everything] {
+        model._set("D1", "1");
+        model.evaluate();
+    }
+    for (cell, input) in [
+        ("A2", "=SEQUENCE(1,D1,100)"),
+        ("B1", "=SEQUENCE(D1,1,200)"),
+        ("D1", "2"),
+    ] {
+        for model in [&mut changed_only, &mut everything] {
+            model._set(cell, input);
+        }
+        assert!(ran(&mut changed_only, &[cell]).is_some(), "{cell}");
+        everything.evaluate();
+        assert_eq!(
+            anchor_order(&changed_only),
+            anchor_order(&everything),
+            "{cell}"
+        );
+    }
+    assert_eq!(everything._get_text("B2"), "101");
+    assert_eq!(everything._get_text("B1"), "#SPILL!");
+    for cell in ["A2", "B1", "B2"] {
+        assert_eq!(
+            changed_only._get_text(cell),
+            everything._get_text(cell),
+            "{cell}"
+        );
+    }
+}
+
 struct Random(u64);
 
 impl Random {
@@ -377,7 +416,34 @@ fn bounded(random: &mut Random) -> String {
     )
 }
 
-fn input(random: &mut Random, arrays: bool) -> String {
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Plain,
+    Arrays,
+    Contested,
+}
+
+fn contested(random: &mut Random) -> String {
+    let r = cell_name(random);
+    let s = cell_name(random);
+    match random.below(10) {
+        0..=3 => format!("{}", random.below(4)),
+        4 => String::new(),
+        5 | 6 => format!(
+            "=SEQUENCE(MAX(1,MIN(3,{r})),MAX(1,MIN(3,{s})),{})",
+            random.below(9)
+        ),
+        7 => format!("=SEQUENCE(1,MAX(1,MIN(3,{r})))"),
+        8 => format!("=SEQUENCE(MAX(1,MIN(3,{r})))"),
+        _ => format!("=SUM({r}#)"),
+    }
+}
+
+fn input(random: &mut Random, mode: Mode) -> String {
+    if mode == Mode::Contested {
+        return contested(random);
+    }
+    let arrays = mode == Mode::Arrays;
     let r = reference(random);
     let s = reference(random);
     let a = range(random);
@@ -433,13 +499,19 @@ fn everything(model: &Model) -> Vec<String> {
 fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     let mut incremental_runs = 0;
     let mut incremental_array_runs = 0;
+    let mut incremental_contested_runs = 0;
     let seeds: u64 = std::env::var("IRONCALC_FUZZ_SEEDS")
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(300);
     for seed in 1..=seeds {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let arrays = seed % 4 == 0;
+        let mode = match seed % 4 {
+            0 => Mode::Arrays,
+            2 => Mode::Contested,
+            _ => Mode::Plain,
+        };
+        let first_cells = if mode == Mode::Contested { 3 } else { 20 };
         let mut changed_only = new_empty_model();
         let mut everything_model = new_empty_model();
         for model in [&mut changed_only, &mut everything_model] {
@@ -448,11 +520,11 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         let mut inputs: std::collections::BTreeMap<(u32, i32, i32), String> =
             std::collections::BTreeMap::new();
         let mut cells = Vec::new();
-        for _ in 0..20 {
+        for _ in 0..first_cells {
             let sheet = random.below(SHEETS.len()) as u32;
             let row = 1 + random.below(ROWS as usize) as i32;
             let column = 1 + random.below(COLUMNS as usize) as i32;
-            cells.push((sheet, row, column, input(&mut random, arrays)));
+            cells.push((sheet, row, column, input(&mut random, mode)));
         }
         for (sheet, row, column, value) in &cells {
             inputs.insert((*sheet, *row, *column), value.clone());
@@ -472,7 +544,7 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
                 let sheet = random.below(SHEETS.len()) as u32;
                 let row = 1 + random.below(ROWS as usize) as i32;
                 let column = 1 + random.below(COLUMNS as usize) as i32;
-                let value = input(&mut random, arrays);
+                let value = input(&mut random, mode);
                 changed_only
                     .set_user_input(sheet, row, column, value.clone())
                     .unwrap();
@@ -487,14 +559,25 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
             let partial = changed_only.evaluate_changed(&positions);
             if partial.is_some() {
                 incremental_runs += 1;
-                if arrays {
+                if mode == Mode::Arrays {
                     incremental_array_runs += 1;
+                }
+                if mode == Mode::Contested {
+                    incremental_contested_runs += 1;
                 }
             }
             history.push(format!("step {step}: {changed:?} ran {partial:?}"));
             everything_model.evaluate();
             let found = everything(&changed_only);
             let expected = everything(&everything_model);
+            if anchor_order(&changed_only) != anchor_order(&everything_model) {
+                panic!(
+                    "seed {seed}, step {step}, after {changed:?}: anchor order {:?}, everything {:?}\ncells {cells:?}\n{}",
+                    anchor_order(&changed_only),
+                    anchor_order(&everything_model),
+                    history.join("\n")
+                );
+            }
             if found != expected {
                 let mut fresh = new_empty_model();
                 fresh.new_sheet();
@@ -535,6 +618,10 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
+    );
+    assert!(
+        incremental_contested_runs > seeds as usize / 4,
+        "only {incremental_contested_runs} edits of workbooks with contested arrays were evaluated incrementally"
     );
     assert!(
         incremental_array_runs > seeds as usize / 4,

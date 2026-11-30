@@ -115,3 +115,46 @@ fn each_element_of_array_criteria_matches_the_same_criterion_alone() {
         }
     }
 }
+
+#[test]
+fn array_criteria_never_read_a_row_an_earlier_criterion_excluded() {
+    let cases = [
+        ("=COUNTIFS(A1:A2,{1;2},B1:B2,1)", "0"),
+        ("=SUMIFS(C1:C2,A1:A2,{1;2},B1:B2,1)", "0"),
+        ("=AVERAGEIFS(C1:C2,A1:A2,{1;2},B1:B2,1)", "#DIV/0!"),
+        ("=MAXIFS(C1:C2,A1:A2,{1;2},B1:B2,1)", "0"),
+        ("=MINIFS(C1:C2,A1:A2,{1;2},B1:B2,1)", "0"),
+        ("=SUMIF(A1:A2,{1;2},B1:B2)", "0"),
+        ("=COUNTIFS(A1:A2,0,C1:C2,{6;7},B1:B2,1)", "0"),
+        ("=COUNTIFS(F1:F2,{1;2},E1:E2,{2;1},B1:B2,1)", "0"),
+        ("=SUMIFS(C1:C2,F1:F2,{1;2},E1:E2,{2;1},B1:B2,1)", "0"),
+    ];
+    for (formula, expected) in cases {
+        let mut model = new_empty_model();
+        for (cell, input) in [
+            ("A1", "0"),
+            ("A2", "0"),
+            ("B1", "=D1"),
+            ("B2", "1"),
+            ("C1", "5"),
+            ("C2", "5"),
+            ("E1", "1"),
+            ("E2", "2"),
+            ("F1", "1"),
+            ("F2", "2"),
+            ("D1", formula),
+        ] {
+            model._set(cell, input);
+        }
+        model.evaluate();
+        assert_eq!(
+            [
+                model._get_text("D1"),
+                model._get_text("D2"),
+                model._get_text("B1")
+            ],
+            [expected, expected, expected],
+            "{formula}"
+        );
+    }
+}
