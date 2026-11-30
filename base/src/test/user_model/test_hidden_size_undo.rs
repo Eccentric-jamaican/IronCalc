@@ -55,3 +55,18 @@ fn undoing_a_resize_of_a_hidden_column_or_row_from_its_diffs_brings_back_its_siz
         .unwrap();
     assert_eq!(sizes(&model), before);
 }
+
+// Typing into a cell fits its row to the text. A hidden row reads as 0 high,
+// so it was grown to fit and undo then set it to 0.
+#[test]
+fn typing_into_a_hidden_row_and_undoing_keeps_its_height() {
+    let mut model = hidden_column_and_row();
+    let before = sizes(&model);
+    model.set_user_input(0, 5, 1, "typed").unwrap();
+    assert_eq!(sizes(&model), before);
+    let change = model.flush_send_queue();
+    model
+        .apply_external_diffs(&UserModel::invert_diffs(&change).unwrap())
+        .unwrap();
+    assert_eq!(sizes(&model), before);
+}
