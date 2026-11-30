@@ -687,10 +687,13 @@ impl Shift {
     }
 }
 
-/// An evaluation of changed cells that would run more cells again than this,
-/// and more than half as many as there are formulas, evaluates everything
-/// instead. The cells counted are the formulas and spills it would run, not
-/// the values the edit wrote. Run again
+/// An evaluation of changed cells after a structural edit that would run this
+/// many cells again or more, and more than half as many as the last full
+/// evaluation ran formulas, evaluates everything instead. The cells counted
+/// are the formulas and spills it would run, not the values the edit wrote.
+/// A value edit does not cut over: the costs below were measured on
+/// structural edits, whose moved ranges make most of a workbook run again
+/// and can abandon a pass after it started. Run again
 /// one by one, a formula costs about one and a half times what it costs in a
 /// full evaluation: on a workbook of 12,624 formulas, inserting a row inside
 /// the range every lookup reads ran 9,536 of them again in 4.2 s, where a full
@@ -1020,6 +1023,13 @@ pub(crate) struct Evaluation {
     /// formulas a structural edit found need to run again. Kept only while
     /// the record of reads is complete; a full evaluation clears it.
     pub(crate) journal: HashSet<CellKey, KeyBuild>,
+    /// Set by a structural edit that kept the record of reads, until the
+    /// next evaluation: only then may an evaluation of changed cells cut over
+    /// to evaluating everything (`MOST_TO_RUN_AGAIN_ALWAYS`).
+    pub(crate) lines_moved: bool,
+    /// How many formulas the last full pass ran, those that read nothing
+    /// included.
+    pub(crate) formulas_in_last_pass: usize,
     /// True while `evaluate()` is running a pass. Outside a pass (conditional
     /// formatting at load time, formula helpers) there is no driver to restart
     /// anything, so cells are simply evaluated on demand.
@@ -1117,6 +1127,8 @@ impl Default for Evaluation {
             pending: Vec::new(),
             array_writes: Vec::new(),
             journal: HashSet::default(),
+            lines_moved: false,
+            formulas_in_last_pass: 0,
             in_pass: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
@@ -1180,6 +1192,7 @@ impl<'a> Model<'a> {
             evaluation.journal.clear();
             return;
         }
+        evaluation.lines_moved = true;
         evaluation.dependencies.displace(shift, &mut dirty);
         let at = |cell: CellReferenceIndex| {
             shift
@@ -1296,6 +1309,7 @@ impl<'a> Model<'a> {
         }
         self.evaluation.held_before = None;
         self.evaluation.journal.clear();
+        self.evaluation.lines_moved = false;
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
@@ -1342,6 +1356,7 @@ impl<'a> Model<'a> {
             )
             .collect();
         let changed = changed.as_slice();
+        let lines_moved = std::mem::take(&mut self.evaluation.lines_moved);
         let natural = self.dynamic_anchors_in_natural_order();
         self.sync_anchor_order(&natural);
         if !self.evaluation.dependencies.complete {
@@ -1366,14 +1381,16 @@ impl<'a> Model<'a> {
         let mut again = self.evaluation.dependencies.dependents(seeds, None);
         again.extend(changed.iter().map(|cell| key(*cell)));
         again.extend(volatile);
-        let formulas = self.evaluation.dependencies.reads.len() + self.evaluation.read_before.len();
         let to_run = again
             .iter()
             .filter(|cell| {
                 !listed.contains(*cell) || self.evaluation.read_before.contains_key(*cell)
             })
             .count();
-        if to_run >= MOST_TO_RUN_AGAIN_ALWAYS && to_run * 2 > formulas {
+        if lines_moved
+            && to_run >= MOST_TO_RUN_AGAIN_ALWAYS
+            && to_run * 2 > self.evaluation.formulas_in_last_pass
+        {
             self.evaluate_from(natural, Start::Kept);
             return None;
         }
@@ -1951,6 +1968,7 @@ impl<'a> Model<'a> {
         self.links.clear();
         let anchors = self.evaluation.anchor_order.clone();
         let formulas = self.formula_positions();
+        self.evaluation.formulas_in_last_pass = formulas.len();
         self.run_pass_over(anchors.into_iter().chain(formulas).collect(), None)
     }
 
