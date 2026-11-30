@@ -252,3 +252,16 @@ fn delete_sheet_error() {
     assert!(model.delete_sheet(2).is_err());
     assert!(model.delete_sheet(1).is_ok());
 }
+
+#[test]
+fn renaming_a_sheet_leaves_a_range_on_a_missing_sheet_as_it_was() {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model._set("A1", "=SUM(Missing!E3:E6)");
+    model._set("A2", "=Missing!E3");
+    model.evaluate();
+    model.rename_sheet("Sheet2", "Data").unwrap();
+    assert_eq!(model._get_formula("A1"), "=SUM(Missing!E3:E6)");
+    assert_eq!(model._get_formula("A2"), "=Missing!E3");
+    assert_eq!(model._get_text("A1"), "#REF!");
+}
