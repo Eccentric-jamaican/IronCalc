@@ -4,7 +4,7 @@ use crate::{
     cf_types::ConditionalFormatting,
     constants::COLUMN_WIDTH_FACTOR,
     expressions::types::Area,
-    types::{ArrayKind, Cell, Style},
+    types::{ArrayKind, Cell},
     UserModel,
 };
 
@@ -225,8 +225,22 @@ impl<'a> UserModel<'a> {
                             .map(|c| !matches!(*c, Cell::EmptyCell { .. }))
                             .unwrap_or(false);
                         if has_content {
+                            // Give the cell the style it inherits from its row or column,
+                            // which is the workbook's default style when there is none.
+                            let worksheet = self.model.workbook.worksheet(*sheet)?;
+                            let row_style = worksheet
+                                .rows
+                                .iter()
+                                .find(|r| r.r == *row && r.custom_format)
+                                .map(|r| r.s);
+                            let inherited = match row_style {
+                                Some(style) => style,
+                                None => worksheet.get_column_style(*column)?.unwrap_or(0),
+                            };
                             self.model
-                                .set_cell_style(*sheet, *row, *column, &Style::default())?;
+                                .workbook
+                                .worksheet_mut(*sheet)?
+                                .set_cell_style(*row, *column, inherited)?;
                         } else {
                             let area = Area {
                                 sheet: *sheet,
