@@ -17,6 +17,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#3458B7".to_string(),
             hlink: "#F2994A".to_string(),
             fol_hlink: "#843BBC".to_string(),
+            ..Default::default()
         },
         // Microsoft Office default: slate navy, warm orange, sky blue
         Theme {
@@ -33,6 +34,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#70AD47".to_string(),
             hlink: "#0563C1".to_string(),
             fol_hlink: "#954F72".to_string(),
+            ..Default::default()
         },
         // Cold: icy blues and steel
         Theme {
@@ -49,6 +51,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#547AA5".to_string(),
             hlink: "#843BBC".to_string(),
             fol_hlink: "#B984E2".to_string(),
+            ..Default::default()
         },
         // Warm: terracotta, amber, and burnt orange
         Theme {
@@ -65,6 +68,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#8D4B1F".to_string(),
             hlink: "#4C4B63".to_string(),
             fol_hlink: "#9190AD".to_string(),
+            ..Default::default()
         },
         // Ocean: deep teals and aquamarines
         Theme {
@@ -81,6 +85,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#1C7C7D".to_string(),
             hlink: "#7D1C58".to_string(),
             fol_hlink: "#994B7B".to_string(),
+            ..Default::default()
         },
         // Pastel: soft candy tones on white
         Theme {
@@ -97,6 +102,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#A2CFEE".to_string(),
             hlink: "#F6A6B2".to_string(),
             fol_hlink: "#C9A6F6".to_string(),
+            ..Default::default()
         },
         // Contrast: inverted base with vivid neon-adjacent accents
         Theme {
@@ -113,6 +119,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#1255FF".to_string(),
             hlink: "#FF8009".to_string(),
             fol_hlink: "#AA38EC".to_string(),
+            ..Default::default()
         },
         // Forest: mossy greens, parchment, earthy accents
         Theme {
@@ -129,6 +136,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#5A462B".to_string(),
             hlink: "#3F88C5".to_string(),
             fol_hlink: "#86AFD2".to_string(),
+            ..Default::default()
         },
         // Greyscale: pure achromatic neutrals
         Theme {
@@ -145,6 +153,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#4F4F4F".to_string(),
             hlink: "#4F4F4F".to_string(),
             fol_hlink: "#808080".to_string(),
+            ..Default::default()
         },
         // Sunshine: oranges and golden yellows on warm cream
         Theme {
@@ -161,6 +170,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#FF9502".to_string(),
             hlink: "#2872FD".to_string(),
             fol_hlink: "#AC2CFB".to_string(),
+            ..Default::default()
         },
         // Emerald: forest greens and sage on ivory
         Theme {
@@ -177,6 +187,7 @@ pub fn builtin_themes() -> Vec<Theme> {
             accent6: "#76A45B".to_string(),
             hlink: "#5A462B".to_string(),
             fol_hlink: "#98794E".to_string(),
+            ..Default::default()
         },
     ]
 }
