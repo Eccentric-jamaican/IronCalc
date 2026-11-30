@@ -501,108 +501,115 @@ pub(crate) fn build_criteria<'a>(
     }
 }
 
-/// Where the values of one criteria range lie, by the key an equality
-/// criterion matches them on. For a criterion, `candidates` gives every
-/// position whose value it can match, perhaps with a few it does not: the
-/// caller still checks each one with the criterion `build_criteria` makes, so
-/// the index only narrows the search. A criterion it cannot narrow (one with
-/// a comparison or a wildcard) gives `None`.
+/// Which criteria can match a value, for the criteria one criteria range
+/// is tested against, one per element group of a call with range or array
+/// criteria. Each criterion is filed by the key an equality matches values
+/// on, following the branches of `build_criteria`. For a value,
+/// `candidates` gives every group whose criterion can match it, perhaps with
+/// a few whose criterion does not: the caller still checks each one with the
+/// criterion `build_criteria` makes, so the index only narrows the search.
+/// A criterion it cannot file (one with a comparison or a wildcard) is a
+/// candidate for every value.
 #[derive(Default)]
-pub(crate) struct ValueIndex {
+pub(crate) struct CriteriaIndex {
     numbers: Vec<(f64, usize)>,
     texts: HashMap<String, Vec<usize>>,
     booleans: [Vec<usize>; 2],
     errors: HashMap<String, Vec<usize>>,
     empty: Vec<usize>,
+    wide: Vec<usize>,
 }
 
-impl ValueIndex {
-    pub(crate) fn new(values: &[CalcResult]) -> ValueIndex {
-        let mut index = ValueIndex::default();
-        for (position, value) in values.iter().enumerate() {
-            match value {
-                CalcResult::Number(number) => index.numbers.push((*number, position)),
-                CalcResult::String(text) => {
-                    if let Some(number) = parse_finite_number(text) {
-                        index.numbers.push((number, position));
+impl CriteriaIndex {
+    /// Files `criteria`, the criterion of each group in turn; `None` for a
+    /// group that has none, which matches nothing.
+    pub(crate) fn new(criteria: &[Option<&CalcResult>], locale: &Locale) -> CriteriaIndex {
+        let mut index = CriteriaIndex::default();
+        for (group, criterion) in criteria.iter().enumerate() {
+            let Some(criterion) = criterion else {
+                continue;
+            };
+            match criterion {
+                CalcResult::String(s) => {
+                    if ["<=", ">=", "<>", "<", ">"]
+                        .iter()
+                        .any(|operator| s.starts_with(operator))
+                    {
+                        index.wide.push(group);
+                        continue;
                     }
-                    index
-                        .texts
-                        .entry(text.to_lowercase())
-                        .or_default()
-                        .push(position);
+                    let v = s.strip_prefix('=').unwrap_or(s);
+                    if let Some(f) = parse_finite_number(v) {
+                        index.numbers.push((f, group));
+                    } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
+                        index.booleans[usize::from(b)].push(group);
+                    } else if is_english_error_string(v) {
+                        index.errors.entry(v.to_owned()).or_default().push(group);
+                    } else if v.contains('*') || v.contains('?') {
+                        index.wide.push(group);
+                    } else if let Some(f) = parse_date_criterion(v, locale) {
+                        index.numbers.push((f, group));
+                    } else {
+                        index.texts.entry(v.to_lowercase()).or_default().push(group);
+                        if v.is_empty() {
+                            index.empty.push(group);
+                        }
+                    }
                 }
-                CalcResult::Boolean(b) => index.booleans[usize::from(*b)].push(position),
+                CalcResult::Number(target) => index.numbers.push((*target, group)),
+                CalcResult::Boolean(b) => index.booleans[usize::from(*b)].push(group),
                 CalcResult::Error { error, .. } => index
                     .errors
                     .entry(error.to_string())
                     .or_default()
-                    .push(position),
-                CalcResult::EmptyCell => index.empty.push(position),
-                _ => {}
+                    .push(group),
+                CalcResult::EmptyCell | CalcResult::EmptyArg => index.numbers.push((0.0, group)),
+                CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {}
             }
         }
         index.numbers.sort_by(|a, b| a.0.total_cmp(&b.0));
         index
     }
 
-    /// The positions of the numbers, and of the texts that read as numbers,
-    /// that an equality with `target` can match: those within twice
-    /// `f64::EPSILON`, a margin wider than the one the criterion allows.
-    fn near(&self, target: f64) -> Vec<usize> {
-        let low = target - 2.0 * f64::EPSILON;
-        let high = target + 2.0 * f64::EPSILON;
+    /// The groups filed under a number an equality with `value` can match:
+    /// those within twice `f64::EPSILON`, a margin wider than the one the
+    /// criterion allows.
+    fn near(&self, value: f64, found: &mut Vec<usize>) {
+        let low = value - 2.0 * f64::EPSILON;
+        let high = value + 2.0 * f64::EPSILON;
         let start = self.numbers.partition_point(|(number, _)| *number < low);
-        self.numbers[start..]
-            .iter()
-            .take_while(|(number, _)| *number <= high)
-            .map(|(_, position)| *position)
-            .collect()
+        found.extend(
+            self.numbers[start..]
+                .iter()
+                .take_while(|(number, _)| *number <= high)
+                .map(|(_, group)| *group),
+        );
     }
 
-    fn listed(list: Option<&Vec<usize>>) -> Vec<usize> {
-        list.cloned().unwrap_or_default()
-    }
-
-    /// The positions `criterion` can match, in increasing order, following
-    /// the branches of `build_criteria`; `None` when it compares or holds a
-    /// wildcard.
-    pub(crate) fn candidates(&self, criterion: &CalcResult, locale: &Locale) -> Option<Vec<usize>> {
-        let mut found = match criterion {
-            CalcResult::String(s) => {
-                if ["<=", ">=", "<>", "<", ">"]
-                    .iter()
-                    .any(|operator| s.starts_with(operator))
-                {
-                    return None;
+    /// The groups whose criterion can match `value`, each once.
+    pub(crate) fn candidates(&self, value: &CalcResult) -> Vec<usize> {
+        let mut found = self.wide.clone();
+        match value {
+            CalcResult::Number(number) => self.near(*number, &mut found),
+            CalcResult::String(text) => {
+                if let Some(number) = parse_finite_number(text) {
+                    self.near(number, &mut found);
                 }
-                let v = s.strip_prefix('=').unwrap_or(s);
-                if let Some(f) = parse_finite_number(v) {
-                    self.near(f)
-                } else if let Ok(b) = v.to_lowercase().parse::<bool>() {
-                    self.booleans[usize::from(b)].clone()
-                } else if is_english_error_string(v) {
-                    Self::listed(self.errors.get(v))
-                } else if v.contains('*') || v.contains('?') {
-                    return None;
-                } else if let Some(f) = parse_date_criterion(v, locale) {
-                    self.near(f)
-                } else {
-                    let mut texts = Self::listed(self.texts.get(&v.to_lowercase()));
-                    if v.is_empty() {
-                        texts.extend(&self.empty);
-                    }
-                    texts
+                if let Some(groups) = self.texts.get(&text.to_lowercase()) {
+                    found.extend(groups);
                 }
             }
-            CalcResult::Number(target) => self.near(*target),
-            CalcResult::Boolean(b) => self.booleans[usize::from(*b)].clone(),
-            CalcResult::Error { error, .. } => Self::listed(self.errors.get(&error.to_string())),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => self.near(0.0),
-            CalcResult::Range { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => Vec::new(),
-        };
+            CalcResult::Boolean(b) => found.extend(&self.booleans[usize::from(*b)]),
+            CalcResult::Error { error, .. } => {
+                if let Some(groups) = self.errors.get(&error.to_string()) {
+                    found.extend(groups);
+                }
+            }
+            CalcResult::EmptyCell => found.extend(&self.empty),
+            _ => {}
+        }
         found.sort_unstable();
         found.dedup();
-        Some(found)
+        found
     }
 }
