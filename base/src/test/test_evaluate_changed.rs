@@ -750,3 +750,331 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         "only {incremental_array_runs} edits of workbooks with arrays were evaluated incrementally"
     );
 }
+
+/// Every value and every input of the first `SPREAD` rows and columns of
+/// every sheet, enough to hold everything the structural edits push around.
+const SPREAD: i32 = 24;
+
+fn contents(model: &Model) -> Vec<String> {
+    let mut texts = Vec::new();
+    for sheet in 0..model.workbook.worksheets.len() as u32 {
+        for row in 1..=SPREAD {
+            for column in 1..=SPREAD {
+                let formula = model
+                    .get_cell_formula(sheet, row, column)
+                    .unwrap_or_default()
+                    .unwrap_or_default();
+                texts.push(format!(
+                    "{sheet}:{row}:{column}={formula}|{}",
+                    model._get_text_at(sheet, row, column)
+                ));
+            }
+        }
+    }
+    texts
+}
+
+fn inputs_of(model: &Model) -> Vec<String> {
+    let mut texts = Vec::new();
+    for sheet in 0..model.workbook.worksheets.len() as u32 {
+        for row in 1..=SPREAD {
+            for column in 1..=SPREAD {
+                texts.push(format!(
+                    "{sheet}:{row}:{column}={}",
+                    model.get_cell_input(sheet, row, column).unwrap_or_default()
+                ));
+            }
+        }
+    }
+    texts
+}
+
+/// Lines inserted (`delta > 0`) or deleted at `at` on one sheet.
+#[derive(Clone, Copy, Debug)]
+struct Lines {
+    sheet: u32,
+    rows: bool,
+    at: i32,
+    delta: i32,
+}
+
+impl Lines {
+    fn place(&self, (sheet, row, column): (u32, i32, i32)) -> Option<(u32, i32, i32)> {
+        if sheet != self.sheet {
+            return Some((sheet, row, column));
+        }
+        let line = if self.rows { row } else { column };
+        let moved = if line < self.at {
+            line
+        } else if self.delta < 0 && line < self.at - self.delta {
+            return None;
+        } else {
+            line + self.delta
+        };
+        Some(if self.rows {
+            (sheet, moved, column)
+        } else {
+            (sheet, row, moved)
+        })
+    }
+}
+
+/// What every formula reads after inserting or deleting lines, as the text
+/// the old way of displacing gives it from its place before.
+fn displaced_texts(model: &Model, lines: &Lines) -> std::collections::BTreeMap<(u32, i32, i32), String> {
+    use crate::expressions::parser::stringify::{to_string_displaced, DisplaceData};
+    let mut texts = std::collections::BTreeMap::new();
+    let data = if lines.rows {
+        DisplaceData::Row {
+            sheet: lines.sheet,
+            row: lines.at,
+            delta: lines.delta,
+        }
+    } else {
+        DisplaceData::Column {
+            sheet: lines.sheet,
+            column: lines.at,
+            delta: lines.delta,
+        }
+    };
+    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
+        for (row, column, cell) in worksheet.sheet_data.cells() {
+            let Some(f) = cell.get_formula() else {
+                continue;
+            };
+            let Some(place) = lines.place((sheet as u32, row, column)) else {
+                continue;
+            };
+            let node = &model.parsed_formulas[sheet][f as usize].0;
+            let text = to_string_displaced(
+                node,
+                &crate::expressions::types::CellReferenceRC {
+                    sheet: worksheet.get_name(),
+                    row,
+                    column,
+                },
+                &data,
+                model.locale,
+                model.language,
+            );
+            texts.insert(place, format!("={text}"));
+        }
+    }
+    texts
+}
+
+#[derive(Debug)]
+enum Step {
+    Edit((u32, i32, i32, String)),
+    Lines(Lines),
+    Undo,
+    Redo,
+    Reload,
+}
+
+#[test]
+fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
+    use crate::UserModel;
+    let seeds: u64 = std::env::var("IRONCALC_FUZZ_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(300);
+    let mut incremental = 0;
+    let mut structural = 0;
+    let mut structural_incremental = 0;
+    let mut undone = 0;
+    let mut undone_incremental = 0;
+    let mut complete_before_structural = 0;
+    for seed in 1..=seeds {
+        let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+        let mode = match seed % 4 {
+            0 => Mode::Arrays,
+            2 => Mode::Contested,
+            _ => Mode::Plain,
+        };
+        let mut start = new_empty_model();
+        start.new_sheet();
+        let first_cells = if mode == Mode::Contested { 4 } else { 20 };
+        for _ in 0..first_cells {
+            let sheet = random.below(SHEETS.len()) as u32;
+            let row = 1 + random.below(ROWS as usize) as i32;
+            let column = 1 + random.below(COLUMNS as usize) as i32;
+            start
+                .set_user_input(sheet, row, column, input(&mut random, mode))
+                .unwrap();
+        }
+        start.evaluate();
+        let mut changed_only = UserModel::from_model(reloaded(&start));
+        let mut everything_model = UserModel::from_model(reloaded(&start));
+        changed_only.pause_evaluation();
+        everything_model.pause_evaluation();
+        changed_only.evaluate();
+        everything_model.evaluate();
+        let mut history: Vec<String> = vec![format!("start {:?}", inputs_of(&start).into_iter().filter(|text| !text.ends_with('=')).collect::<Vec<_>>())];
+        let mut undo_stack: Vec<Vec<String>> = Vec::new();
+        let mut redo_stack: Vec<Vec<String>> = Vec::new();
+        for step_number in 0..30 {
+            let step = match random.below(14) {
+                5..=8 => Step::Lines(Lines {
+                    sheet: random.below(SHEETS.len()) as u32,
+                    rows: random.below(2) == 0,
+                    at: 1 + random.below(ROWS as usize + 1) as i32,
+                    delta: if random.below(2) == 0 {
+                        1 + random.below(2) as i32
+                    } else {
+                        -(1 + random.below(2) as i32)
+                    },
+                }),
+                9..=10 if !undo_stack.is_empty() => Step::Undo,
+                11 if !redo_stack.is_empty() => Step::Redo,
+                12 => Step::Reload,
+                _ => Step::Edit((
+                    random.below(SHEETS.len()) as u32,
+                    1 + random.below(ROWS as usize) as i32,
+                    1 + random.below(COLUMNS as usize) as i32,
+                    input(&mut random, mode),
+                )),
+            };
+            let before_inputs = inputs_of(changed_only.get_model());
+            let mut expected_inputs = None;
+            let mut expected_texts = None;
+            let mut cells = Vec::new();
+            match &step {
+                Step::Edit((sheet, row, column, value)) => {
+                    changed_only.set_user_input(*sheet, *row, *column, value).unwrap();
+                    everything_model
+                        .set_user_input(*sheet, *row, *column, value)
+                        .unwrap();
+                    cells.push(CellReferenceIndex {
+                        sheet: *sheet,
+                        row: *row,
+                        column: *column,
+                    });
+                    undo_stack.push(before_inputs.clone());
+                    redo_stack.clear();
+                }
+                Step::Lines(lines) => {
+                    let Lines {
+                        sheet,
+                        rows,
+                        at,
+                        delta,
+                    } = lines;
+                    expected_texts = Some(displaced_texts(changed_only.get_model(), lines));
+                    if changed_only.get_model().evaluation.dependencies.complete {
+                        complete_before_structural += 1;
+                    }
+                    let apply = |model: &mut UserModel| match (*rows, *delta > 0) {
+                        (true, true) => model.insert_rows(*sheet, *at, *delta),
+                        (true, false) => model.delete_rows(*sheet, *at, -*delta),
+                        (false, true) => model.insert_columns(*sheet, *at, *delta),
+                        (false, false) => model.delete_columns(*sheet, *at, -*delta),
+                    };
+                    let done = apply(&mut changed_only);
+                    let mirrored = apply(&mut everything_model);
+                    assert_eq!(done.is_ok(), mirrored.is_ok(), "seed {seed}: {step:?}");
+                    if done.is_ok() {
+                        structural += 1;
+                        undo_stack.push(before_inputs.clone());
+                        redo_stack.clear();
+                    } else {
+                        expected_texts = None;
+                    }
+                }
+                Step::Undo => {
+                    changed_only.undo().unwrap();
+                    everything_model.undo().unwrap();
+                    expected_inputs = undo_stack.pop();
+                    redo_stack.push(before_inputs.clone());
+                    undone += 1;
+                }
+                Step::Redo => {
+                    changed_only.redo().unwrap();
+                    everything_model.redo().unwrap();
+                    expected_inputs = redo_stack.pop();
+                    undo_stack.push(before_inputs.clone());
+                }
+                Step::Reload => {
+                    changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
+                    changed_only.pause_evaluation();
+                    everything_model =
+                        UserModel::from_model(reloaded(everything_model.get_model()));
+                    everything_model.pause_evaluation();
+                    undo_stack.clear();
+                    redo_stack.clear();
+                }
+            }
+            history.push(format!("step {step_number}: {step:?}"));
+            if let Some(texts) = &expected_texts {
+                for ((sheet, row, column), text) in texts {
+                    let found = changed_only
+                        .get_model()
+                        .get_cell_formula(*sheet, *row, *column)
+                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    assert_eq!(
+                        &found,
+                        text,
+                        "seed {seed}: the formula moved to sheet {sheet} R{row}C{column} reads differently\n{}",
+                        history.join("\n")
+                    );
+                }
+            }
+            let mut cold = reloaded(changed_only.get_model());
+            let partial = changed_only.evaluate_changed(&cells);
+            if partial.is_some() {
+                incremental += 1;
+                match step {
+                    Step::Lines(_) if expected_texts.is_some() => structural_incremental += 1,
+                    Step::Undo => undone_incremental += 1,
+                    _ => {}
+                }
+            }
+            everything_model.evaluate();
+            cold.evaluate();
+            let found = contents(changed_only.get_model());
+            let expected = contents(everything_model.get_model());
+            let from_storage = contents(&cold);
+            let differences = |a: &[String], b: &[String]| -> Vec<String> {
+                a.iter()
+                    .zip(b)
+                    .filter(|(x, y)| x != y)
+                    .map(|(x, y)| format!("{x} vs {y}"))
+                    .take(8)
+                    .collect()
+            };
+            assert!(
+                expected == from_storage,
+                "seed {seed}, step {step_number}: a full evaluation after a reload differs from one in memory: {:?}\n{}",
+                differences(&from_storage, &expected),
+                history.join("\n")
+            );
+            assert!(
+                found == expected,
+                "seed {seed}, step {step_number}: evaluating changed cells ({partial:?}) differs from evaluating everything: {:?}\n{}",
+                differences(&found, &expected),
+                history.join("\n")
+            );
+            if let (Some(expected_inputs), false) = (expected_inputs, mode == Mode::Contested) {
+                let now = inputs_of(changed_only.get_model());
+                assert!(
+                    now == expected_inputs,
+                    "seed {seed}, step {step_number}: {step:?} does not bring back what was there: {:?}\n{}",
+                    differences(&now, &expected_inputs),
+                    history.join("\n")
+                );
+            }
+        }
+    }
+    let counts = format!(
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
+    );
+    assert!(structural > seeds as usize * 5, "{counts}");
+    assert!(complete_before_structural > seeds as usize * 2, "{counts}");
+    assert!(
+        structural_incremental * 10 > complete_before_structural * 9,
+        "{counts}"
+    );
+    assert!(undone > seeds as usize * 2, "{counts}");
+    assert!(undone_incremental > seeds as usize / 2, "{counts}");
+}
