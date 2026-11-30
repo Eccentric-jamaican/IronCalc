@@ -704,6 +704,14 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
             let found = everything(&changed_only);
             let expected = everything(&everything_model);
             let from_storage = everything(&cold);
+            cold.evaluate();
+            let again = everything(&cold);
+            if again != from_storage {
+                panic!(
+                    "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again gives {again:?}, the first time {from_storage:?}\ncells {cells:?}\n{}",
+                    history.join("\n")
+                );
+            }
             if from_storage != expected {
                 panic!(
                     "seed {seed}, step {step}, after {changed:?}: a full evaluation after a reload gives {from_storage:?}, one in memory {expected:?}\ncells {cells:?}\n{}",
@@ -1098,6 +1106,14 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     .take(8)
                     .collect()
             };
+            cold.evaluate();
+            let again = contents(&cold);
+            assert!(
+                again == from_storage,
+                "seed {seed}, step {step_number}: evaluating the stored workbook again changes it: {:?}\n{}",
+                differences(&again, &from_storage),
+                history.join("\n")
+            );
             assert!(
                 expected == from_storage,
                 "seed {seed}, step {step_number}: a full evaluation after a reload differs from one in memory: {:?}\n{}",
