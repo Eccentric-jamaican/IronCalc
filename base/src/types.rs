@@ -120,6 +120,10 @@ pub struct Workbook {
     pub metadata: Metadata,
     pub tables: HashMap<String, Table>,
     pub theme: Theme,
+    /// The `sheet_id` of the sheet Excel opens on (`<workbookView activeTab>`).
+    /// A download opens on the first visible sheet when this one is hidden or gone.
+    #[serde(default)]
+    pub opening_sheet_id: Option<u32>,
 }
 
 /// A defined name. The `sheet_id` is the sheet index in case the name is local
