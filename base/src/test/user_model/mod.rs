@@ -1,4 +1,5 @@
 mod test_add_delete_sheets;
+mod test_anchors_follow_cells;
 mod test_array_formulas;
 mod test_auto_link;
 mod test_autofill_columns;
