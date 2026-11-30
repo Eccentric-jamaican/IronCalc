@@ -142,6 +142,7 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
         metadata,
         tables,
         theme,
+        opening_sheet_id: workbook.opening_sheet_id,
     })
 }
 
