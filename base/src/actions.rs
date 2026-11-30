@@ -1,16 +1,19 @@
+use std::collections::HashMap;
+
 use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
 use crate::expressions::parser::stringify::{
     to_localized_string, to_string_displaced, DisplaceData,
 };
+use crate::expressions::parser::Node;
 use crate::expressions::parser::Parser as ExprParser;
 use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
 use crate::language::get_default_language;
 use crate::locale::get_default_locale;
 use crate::model::{CellStructure, Model};
-use crate::types::{ArrayKind, Cell, Link, MergedCell, Worksheet};
+use crate::types::{ArrayKind, Cell, Link, MergedCell, TableColumn, Worksheet};
 
 /// Applies `map` to the (row, column) key of every link in the worksheet, so
 /// that links follow their cells when rows or columns are inserted, deleted or
@@ -170,9 +173,101 @@ fn displace_cf_col(col: i32, data: &DisplaceData, sheet: u32) -> Option<i32> {
     }
 }
 
-/// Displaces a single A1-style sqref part (e.g. "A1" or "A1:B5").
-/// Returns the original string unchanged if any corner would become #REF!.
-fn displace_cf_sqref_part(part: &str, data: &DisplaceData, sheet: u32) -> String {
+/// Where a span of rows or columns `first..=last` ends up after `delta` rows or
+/// columns are inserted (`delta > 0`) or deleted (`delta < 0`) at `at`, the way
+/// Excel moves a range: inserting at or before its first line moves it,
+/// inserting inside it makes it bigger, deleting part of it makes it smaller.
+/// `None` when every line of the span is deleted.
+fn displaced_span(first: i32, last: i32, at: i32, delta: i32) -> Option<(i32, i32)> {
+    if delta >= 0 {
+        let moved = |line: i32| if line >= at { line + delta } else { line };
+        return Some((moved(first), moved(last)));
+    }
+    let end = at - delta;
+    let new_first = if first < at {
+        first
+    } else if first >= end {
+        first + delta
+    } else {
+        at
+    };
+    let new_last = if last < at {
+        last
+    } else if last >= end {
+        last + delta
+    } else {
+        at - 1
+    };
+    (new_last >= new_first).then_some((new_first, new_last))
+}
+
+/// An area `(first_row, first_column, last_row, last_column)` of `sheet` after
+/// rows or columns are inserted or deleted, or `None` when all of it is
+/// deleted. Moves leave it as it is.
+fn displaced_area(
+    data: &DisplaceData,
+    sheet: u32,
+    area: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let (first_row, first_column, last_row, last_column) = area;
+    match *data {
+        DisplaceData::Row {
+            sheet: s,
+            row,
+            delta,
+        } if s == sheet => {
+            let (first, last) = displaced_span(first_row, last_row, row, delta)?;
+            Some((first, first_column, last, last_column))
+        }
+        DisplaceData::Column {
+            sheet: s,
+            column,
+            delta,
+        } if s == sheet => {
+            let (first, last) = displaced_span(first_column, last_column, column, delta)?;
+            Some((first_row, first, last_row, last))
+        }
+        _ => Some(area),
+    }
+}
+
+fn is_insert_or_delete(data: &DisplaceData) -> bool {
+    matches!(data, DisplaceData::Row { .. } | DisplaceData::Column { .. })
+}
+
+fn area_name(area: (i32, i32, i32, i32)) -> Option<String> {
+    let (first_row, first_column, last_row, last_column) = area;
+    let first = format!("{}{first_row}", utils::number_to_column(first_column)?);
+    if (first_row, first_column) == (last_row, last_column) {
+        return Some(first);
+    }
+    Some(format!(
+        "{first}:{}{last_row}",
+        utils::number_to_column(last_column)?
+    ))
+}
+
+fn parsed_area(text: &str) -> Option<(i32, i32, i32, i32)> {
+    let upper = text.to_uppercase();
+    let mut corners = upper.splitn(2, ':');
+    let first = utils::parse_reference_a1(corners.next()?)?;
+    let last = match corners.next() {
+        Some(corner) => utils::parse_reference_a1(corner)?,
+        None => utils::parse_reference_a1(&upper)?,
+    };
+    Some((first.row, first.column, last.row, last.column))
+}
+
+/// Displaces a single A1-style sqref part (e.g. "A1" or "A1:B5"). `None` when
+/// rows or columns deleted all of it. A move that would turn a corner into
+/// #REF! leaves the part as it was.
+fn displace_cf_sqref_part(part: &str, data: &DisplaceData, sheet: u32) -> Option<String> {
+    if is_insert_or_delete(data) {
+        return match parsed_area(part) {
+            Some(area) => area_name(displaced_area(data, sheet, area)?),
+            None => Some(part.to_string()),
+        };
+    }
     let upper = part.to_uppercase();
     let segs: Vec<&str> = upper.splitn(2, ':').collect();
     match segs.len() {
@@ -183,11 +278,11 @@ fn displace_cf_sqref_part(part: &str, data: &DisplaceData, sheet: u32) -> String
                     displace_cf_col(r.column, data, sheet),
                 ) {
                     if let Some(c) = utils::number_to_column(nc) {
-                        return format!("{c}{nr}");
+                        return Some(format!("{c}{nr}"));
                     }
                 }
             }
-            part.to_string()
+            Some(part.to_string())
         }
         2 => {
             if let (Some(r1), Some(r2)) = (
@@ -203,23 +298,78 @@ fn displace_cf_sqref_part(part: &str, data: &DisplaceData, sheet: u32) -> String
                     if let (Some(c1), Some(c2)) =
                         (utils::number_to_column(nc1), utils::number_to_column(nc2))
                     {
-                        return format!("{c1}{nr1}:{c2}{nr2}");
+                        return Some(format!("{c1}{nr1}:{c2}{nr2}"));
                     }
                 }
             }
-            part.to_string()
+            Some(part.to_string())
         }
-        _ => part.to_string(),
+        _ => Some(part.to_string()),
     }
 }
 
-/// Displaces every part of a space-separated sqref string.
+/// Displaces every part of a space-separated sqref string. The parts that
+/// were deleted are dropped, so the result is empty when all of them were.
 fn displace_cf_sqref(sqref: &str, data: &DisplaceData, sheet: u32) -> String {
     sqref
         .split_whitespace()
-        .map(|p| displace_cf_sqref_part(p, data, sheet))
+        .filter_map(|p| displace_cf_sqref_part(p, data, sheet))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// How many rows (or columns) stay frozen after `delta` are inserted or
+/// deleted at `at`: inserting inside the frozen panes makes them bigger and
+/// deleting inside them makes them smaller, so the same cells stay frozen.
+fn displaced_frozen(count: i32, at: i32, delta: i32) -> i32 {
+    if count <= 0 {
+        return count;
+    }
+    if delta >= 0 {
+        return if at <= count { count + delta } else { count };
+    }
+    let last_deleted = at - delta - 1;
+    let overlap = last_deleted.min(count) - at + 1;
+    count - overlap.max(0)
+}
+
+/// Adds or removes the columns of a table that starts at `first_column` when
+/// `delta` columns are inserted or deleted at `at`. Columns inserted inside
+/// the table get new unique names, as Excel gives them.
+fn displace_table_columns(columns: &mut Vec<TableColumn>, first_column: i32, at: i32, delta: i32) {
+    let width = columns.len() as i32;
+    if delta > 0 {
+        if at <= first_column || at > first_column + width - 1 {
+            return;
+        }
+        let index = (at - first_column) as usize;
+        let first_id = columns.iter().map(|column| column.id).max().unwrap_or(0) + 1;
+        let mut number = 1;
+        let mut added = Vec::new();
+        for id in first_id..first_id + delta as u32 {
+            while columns
+                .iter()
+                .chain(&added)
+                .any(|column: &TableColumn| column.name == format!("Column{number}"))
+            {
+                number += 1;
+            }
+            added.push(TableColumn {
+                id,
+                name: format!("Column{number}"),
+                ..TableColumn::default()
+            });
+        }
+        for (offset, column) in added.into_iter().enumerate() {
+            columns.insert(index + offset, column);
+        }
+        return;
+    }
+    let from = (at - first_column).max(0);
+    let to = (at - delta - first_column).min(width);
+    if from < to {
+        columns.drain(from as usize..to as usize);
+    }
 }
 
 // NOTE: There is a difference with Excel behaviour when deleting cells/rows/columns
@@ -444,6 +594,126 @@ impl<'a> Model<'a> {
         }
         self.parser.set_locale(locale);
         self.parser.set_language(language);
+        self.workbook.worksheets[sheet as usize]
+            .conditional_formatting
+            .retain(|cf| !cf.range.is_empty());
+    }
+
+    /// Moves what the workbook anchors to cells of `sheet` that formulas,
+    /// links, merged cells and conditional formats don't cover: notes, frozen
+    /// panes, defined names and tables. Notes on deleted cells are deleted,
+    /// a defined name that pointed into deleted cells reads #REF!, a table
+    /// whose cells are all deleted is removed, and inserting or deleting
+    /// columns inside a table adds or removes table columns.
+    fn displace_anchors(&mut self, sheet: u32, data: &DisplaceData) -> Result<(), String> {
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        let comments = std::mem::take(&mut worksheet.comments);
+        worksheet.comments = comments
+            .into_iter()
+            .filter_map(|mut comment| {
+                let Some(cell) = utils::parse_reference_a1(&comment.cell_ref.to_uppercase()) else {
+                    return Some(comment);
+                };
+                let row = displace_cf_row(cell.row, data, sheet)?;
+                let column = displace_cf_col(cell.column, data, sheet)?;
+                comment.cell_ref = area_name((row, column, row, column))?;
+                Some(comment)
+            })
+            .collect();
+
+        let worksheet = self.workbook.worksheet_mut(sheet)?;
+        match *data {
+            DisplaceData::Row {
+                sheet: s,
+                row,
+                delta,
+            } if s == sheet => {
+                worksheet.frozen_rows = displaced_frozen(worksheet.frozen_rows, row, delta);
+            }
+            DisplaceData::Column {
+                sheet: s,
+                column,
+                delta,
+            } if s == sheet => {
+                worksheet.frozen_columns =
+                    displaced_frozen(worksheet.frozen_columns, column, delta);
+            }
+            _ => {}
+        }
+
+        let sheet_name = worksheet.get_name();
+        let context = self.defined_name_context();
+        let mut names_moved = false;
+        for index in 0..self.workbook.defined_names.len() {
+            let formula = self.workbook.defined_names[index].formula.clone();
+            let trimmed = formula.trim();
+            let had_equals = trimmed.starts_with('=');
+            let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
+            let node = self.parse_internal_formula(body, &context);
+            if let Node::ParseErrorKind { .. } = node {
+                continue;
+            }
+            let english = get_default_language();
+            let before = to_string_displaced(
+                &node,
+                &context,
+                &DisplaceData::None,
+                get_default_locale(),
+                english,
+            );
+            let after = to_string_displaced(&node, &context, data, get_default_locale(), english);
+            if before != after {
+                self.workbook.defined_names[index].formula = if had_equals {
+                    format!("={after}")
+                } else {
+                    after
+                };
+                names_moved = true;
+            }
+        }
+        if names_moved {
+            self.parsed_defined_names = HashMap::new();
+            self.parse_defined_names();
+        }
+
+        let mut tables_moved = false;
+        let mut kept = HashMap::new();
+        for (key, mut table) in std::mem::take(&mut self.workbook.tables) {
+            if table.sheet_name != sheet_name {
+                kept.insert(key, table);
+                continue;
+            }
+            let Some(area) = parsed_area(&table.reference) else {
+                kept.insert(key, table);
+                continue;
+            };
+            let Some(moved) = displaced_area(data, sheet, area) else {
+                tables_moved = true;
+                continue;
+            };
+            if let DisplaceData::Column {
+                sheet: s,
+                column,
+                delta,
+            } = *data
+            {
+                if s == sheet {
+                    displace_table_columns(&mut table.columns, area.1, column, delta);
+                }
+            }
+            if moved != area {
+                if let Some(reference) = area_name(moved) {
+                    table.reference = reference;
+                    tables_moved = true;
+                }
+            }
+            kept.insert(key, table);
+        }
+        self.workbook.tables = kept;
+        if tables_moved {
+            self.parser.set_tables(self.workbook.tables.clone());
+        }
+        Ok(())
     }
 
     /// Retrieves the column indices for a specific row in a given sheet, sorted in ascending or descending order.
@@ -700,6 +970,7 @@ impl<'a> Model<'a> {
         };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
 
         // In the list of columns:
         // * Keep all the columns to the left
@@ -830,6 +1101,7 @@ impl<'a> Model<'a> {
         };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
         let worksheet = &mut self.workbook.worksheet_mut(sheet)?;
 
         // deletes all the column styles
@@ -1107,6 +1379,7 @@ impl<'a> Model<'a> {
         };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
 
         Ok(())
     }
@@ -1217,6 +1490,7 @@ impl<'a> Model<'a> {
         };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
         Ok(())
     }
 
@@ -1374,6 +1648,7 @@ impl<'a> Model<'a> {
         };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
         Ok(())
     }
 
@@ -1521,6 +1796,7 @@ impl<'a> Model<'a> {
         let disp = DisplaceData::RowMove { sheet, row, delta };
         self.displace_cells(&disp)?;
         self.displace_cf_ranges(sheet, &disp);
+        self.displace_anchors(sheet, &disp)?;
         Ok(())
     }
 

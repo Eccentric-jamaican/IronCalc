@@ -100,7 +100,8 @@ fn queue_undo_redo_multiple() {
 
     // Check everything is as expected
     assert_eq!(model2.get_frozen_columns_count(0), Ok(5));
-    assert_eq!(model2.get_frozen_rows_count(0), Ok(6));
+    // The two rows were inserted inside the six frozen ones, which grew to eight
+    assert_eq!(model2.get_frozen_rows_count(0), Ok(8));
     assert_eq!(model2.get_column_width(0, 7), Ok(300.0));
     // I inserted two rows
     assert_eq!(
