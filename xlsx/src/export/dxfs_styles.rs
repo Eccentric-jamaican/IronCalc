@@ -5,17 +5,18 @@ use super::escape::escape_xml;
 
 fn get_dxf_font_xml(font: &DxfFont) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if font.b == Some(true) {
-        parts.push("<b/>".to_string());
-    }
-    if font.i == Some(true) {
-        parts.push("<i/>".to_string());
-    }
-    if font.u == Some(true) {
-        parts.push("<u/>".to_string());
-    }
-    if font.strike == Some(true) {
-        parts.push("<strike/>".to_string());
+    for (tag, flag) in [
+        ("b", font.b),
+        ("i", font.i),
+        ("u", font.u),
+        ("strike", font.strike),
+    ] {
+        match (tag, flag) {
+            (_, None) => {}
+            (_, Some(true)) => parts.push(format!("<{tag}/>")),
+            ("u", Some(false)) => parts.push("<u val=\"none\"/>".to_string()),
+            (_, Some(false)) => parts.push(format!("<{tag} val=\"0\"/>")),
+        }
     }
     if let Some(sz) = font.sz {
         parts.push(format!("<sz val=\"{sz}\"/>"));
