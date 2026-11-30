@@ -1594,7 +1594,8 @@ impl<'a> Model<'a> {
     /// which turn decides whether a spill is read before its own array ran,
     /// and so whether the full evaluation restarts and learns a new order
     /// (`RestartLog`). While every formula reads the formulas it read before,
-    /// that stays as it was.
+    /// that stays as it was. Reads are compared cell by cell: a range that
+    /// grew or shrank changes only the cells it gained or lost.
     fn reads_moved_under_an_array(&mut self, formula: CellKey) -> bool {
         let Some(root) = self.evaluation.root else {
             return false;
@@ -1616,10 +1617,46 @@ impl<'a> Model<'a> {
         let mut cells: Vec<CellKey> = Vec::new();
         cells.extend(now.cells.iter().filter(|cell| !before.include(**cell)));
         cells.extend(before.cells.iter().filter(|cell| !now.include(**cell)));
-        let mut areas: Vec<Area> = Vec::new();
-        areas.extend(now.areas.iter().filter(|area| !before.areas.contains(area)));
-        areas.extend(before.areas.iter().filter(|area| !now.areas.contains(area)));
-        self.turns_move(turn, cells, areas)
+        let mut areas: Vec<(Area, &Reads)> = Vec::new();
+        areas.extend(
+            now.areas
+                .iter()
+                .filter(|area| !before.areas.contains(area))
+                .map(|area| (*area, before)),
+        );
+        areas.extend(
+            before
+                .areas
+                .iter()
+                .filter(|area| !now.areas.contains(area))
+                .map(|area| (*area, now)),
+        );
+        let areas: Vec<(Area, Reads)> = areas
+            .into_iter()
+            .map(|(area, other)| {
+                (
+                    area,
+                    Reads {
+                        cells: other.cells.clone(),
+                        areas: other.areas.clone(),
+                    },
+                )
+            })
+            .collect();
+        for (area, other) in areas {
+            let Ok((last_row, last_column)) = self.used_area(area.sheet) else {
+                return true;
+            };
+            let clipped = Area {
+                row2: area.row2.min(last_row),
+                column2: area.column2.min(last_column),
+                ..area
+            };
+            if clipped.row1 <= clipped.row2 && clipped.column1 <= clipped.column2 {
+                cells.extend(clipped.cells().filter(|cell| !other.include(*cell)));
+            }
+        }
+        self.turns_move(turn, cells, Vec::new())
     }
 
     /// Whether a formula that stopped being one, `formula`, read formulas in
@@ -2011,9 +2048,11 @@ impl<'a> Model<'a> {
             self.record_seen(cell_reference, Seen::Empty);
             return CalcResult::EmptyCell;
         };
+        let anchor_state = self.evaluation.cells.get(&key(anchor_reference)).copied();
         if matches!(kind, ArrayKind::Dynamic)
             && self.evaluation.in_pass
             && self.evaluation.only.is_some()
+            && anchor_state != Some(CellState::Evaluated)
         {
             if let Some(root) = self.evaluation.root {
                 if root != anchor_reference && self.runs_before(key(root), key(anchor_reference)) {
@@ -2022,7 +2061,6 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        let anchor_state = self.evaluation.cells.get(&key(anchor_reference)).copied();
         match (kind, anchor_state) {
             // Written by the anchor in this pass.
             (_, Some(CellState::Evaluated)) => self.stored_value(cell_reference),
