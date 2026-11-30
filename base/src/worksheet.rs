@@ -662,6 +662,20 @@ impl Worksheet {
     }
 
     /// Returns the height of a row in pixels
+    /// Returns the height of a row in pixels, ignoring hidden status
+    pub fn get_actual_row_height(&self, row: i32) -> Result<f64, String> {
+        if !is_valid_row(row) {
+            return Err(format!("Row number '{row}' is not valid."));
+        }
+        Ok(self
+            .rows
+            .iter()
+            .find(|r| r.r == row)
+            .map_or(constants::DEFAULT_ROW_HEIGHT, |r| {
+                r.height * constants::ROW_HEIGHT_FACTOR
+            }))
+    }
+
     pub fn row_height(&self, row: i32) -> Result<f64, String> {
         if !is_valid_row(row) {
             return Err(format!("Row number '{row}' is not valid."));
