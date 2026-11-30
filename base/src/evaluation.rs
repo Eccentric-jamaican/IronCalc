@@ -316,9 +316,15 @@ impl AreaIndex {
 }
 
 #[derive(Default, Debug)]
-struct Reads {
+pub(crate) struct Reads {
     cells: Vec<CellKey>,
     areas: Vec<Area>,
+}
+
+impl Reads {
+    fn include(&self, cell: CellKey) -> bool {
+        self.cells.contains(&cell) || self.areas.iter().any(|area| area.contains(cell))
+    }
 }
 
 /// Which formula read what, as found while the formulas ran. A full
@@ -355,29 +361,29 @@ impl Dependencies {
         *self = Dependencies::default();
     }
 
-    /// Drops what `formula` read, before it runs again or once it is gone.
-    fn forget(&mut self, formula: CellKey) {
+    /// Drops what `formula` read, before it runs again or once it is gone,
+    /// and gives it back.
+    fn forget(&mut self, formula: CellKey) -> Option<Reads> {
         self.needs.remove(&formula);
-        let Some(reads) = self.reads.remove(&formula) else {
-            return;
-        };
-        for cell in reads.cells {
-            if let Some(readers) = self.cell_readers.get_mut(&cell) {
+        let reads = self.reads.remove(&formula)?;
+        for cell in &reads.cells {
+            if let Some(readers) = self.cell_readers.get_mut(cell) {
                 readers.remove(&formula);
                 if readers.is_empty() {
-                    self.cell_readers.remove(&cell);
+                    self.cell_readers.remove(cell);
                 }
             }
         }
-        for area in reads.areas {
-            if let Some(readers) = self.area_readers.get_mut(&area) {
+        for area in &reads.areas {
+            if let Some(readers) = self.area_readers.get_mut(area) {
                 readers.remove(&formula);
                 if readers.is_empty() {
-                    self.area_readers.remove(&area);
-                    self.index.remove(area);
+                    self.area_readers.remove(area);
+                    self.index.remove(*area);
                 }
             }
         }
+        Some(reads)
     }
 
     fn add_cell(&mut self, formula: CellKey, cell: CellKey) {
@@ -693,6 +699,16 @@ pub(crate) struct Evaluation {
     /// next evaluation needs no restart. New anchors are appended in natural
     /// `(sheet, row, column)` order.
     pub(crate) anchor_order: Vec<CellReferenceIndex>,
+    /// In an evaluation of changed cells, the place of each anchor in
+    /// `anchor_order`.
+    pub(crate) anchor_ranks: HashMap<CellKey, usize, KeyBuild>,
+    /// In an evaluation of changed cells, what each formula that ran again
+    /// read the time before.
+    pub(crate) read_before: HashMap<CellKey, Reads, KeyBuild>,
+    /// The array whose turn each formula ran in during the last full pass,
+    /// the root of the recursion that first reached it. A formula no array
+    /// reached ran in a turn of its own and is not here.
+    pub(crate) reached_by: HashMap<CellKey, CellKey, KeyBuild>,
     /// Formula cells touched in the current pass, and their state.
     pub(crate) cells: HashMap<CellKey, CellState, KeyBuild>,
     /// Cells being evaluated, innermost last.
@@ -819,6 +835,9 @@ impl Default for Evaluation {
     fn default() -> Self {
         Evaluation {
             anchor_order: Vec::new(),
+            anchor_ranks: HashMap::default(),
+            read_before: HashMap::default(),
+            reached_by: HashMap::default(),
             cells: HashMap::default(),
             stack: Vec::new(),
             root: None,
@@ -886,6 +905,14 @@ impl<'a> Model<'a> {
     /// is marked, so there is nothing of it to read or to contradict.
     pub fn evaluate(&mut self) {
         self.sync_anchor_order();
+        self.evaluate_in_anchor_order();
+    }
+
+    /// `evaluate` without bringing the anchor order up to date first: for an
+    /// evaluation of changed cells that gives up, which brought it up to date
+    /// from the sheet as the edit left it, before its own pass changed which
+    /// cells are anchors.
+    fn evaluate_in_anchor_order(&mut self) {
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
         // The only changes to that sheet within an evaluation are the dropping
@@ -927,7 +954,11 @@ impl<'a> Model<'a> {
     /// (`Restart`).
     ///
     /// Arrays run in the order the full evaluation keeps for them
-    /// (`anchor_order`), before every other formula, as they do there. An
+    /// (`anchor_order`), before every other formula, as they do there. The
+    /// order is brought up to date first, as `evaluate` does, so an array
+    /// added since the last evaluation takes the place in it that a full
+    /// evaluation would give it: which of two arrays keeps the cells both
+    /// want depends on that order, for as long as both exist. An
     /// array whose spill grows or shrinks changes cells nobody marked: the
     /// formulas that read them join the pass, or, when one that already ran
     /// may have read them, the whole workbook is evaluated.
@@ -935,30 +966,53 @@ impl<'a> Model<'a> {
         &mut self,
         changed: &[CellReferenceIndex],
     ) -> Option<Vec<CellReferenceIndex>> {
+        self.sync_anchor_order();
         if !self.evaluation.dependencies.complete {
-            self.evaluate();
+            self.evaluate_in_anchor_order();
             return None;
         }
         let mut seeds: Vec<Area> = Vec::new();
+        let mut was_an_array: Vec<CellKey> = Vec::new();
+        self.evaluation.read_before.clear();
         for cell in changed {
             seeds.push(Area::cell(key(*cell)));
             if let Some(output) = self.evaluation.dependencies.outputs.remove(&key(*cell)) {
                 seeds.push(output);
+                was_an_array.push(key(*cell));
             }
-            self.evaluation.dependencies.forget(key(*cell));
+            if let Some(before) = self.evaluation.dependencies.forget(key(*cell)) {
+                self.evaluation.read_before.insert(key(*cell), before);
+            }
         }
         let volatile = self.volatile_formulas();
         seeds.extend(volatile.iter().map(|cell| Area::cell(*cell)));
         let mut again = self.evaluation.dependencies.dependents(seeds, None);
         again.extend(changed.iter().map(|cell| key(*cell)));
         again.extend(volatile);
-        let order: HashMap<CellReferenceIndex, usize> = self
+        self.evaluation.anchor_ranks = self
             .evaluation
             .anchor_order
             .iter()
             .enumerate()
-            .map(|(position, anchor)| (*anchor, position))
+            .map(|(position, anchor)| (key(*anchor), position))
             .collect();
+        let mut gone: Vec<(CellKey, bool)> = Vec::new();
+        for cell in changed {
+            let still = self
+                .fetch_cell(*cell)
+                .as_deref()
+                .and_then(FormulaCell::of)
+                .is_some();
+            if !still && self.evaluation.read_before.contains_key(&key(*cell)) {
+                gone.push((key(*cell), was_an_array.contains(&key(*cell))));
+            }
+        }
+        for (formula, was) in gone {
+            if self.reads_gone_with(formula, was) {
+                self.evaluate_in_anchor_order();
+                return None;
+            }
+        }
         let mut anchors: Vec<CellReferenceIndex> = Vec::new();
         let mut formulas: Vec<CellReferenceIndex> = Vec::new();
         for (sheet, row, column) in &again {
@@ -976,13 +1030,19 @@ impl<'a> Model<'a> {
                 None => {}
             }
         }
-        anchors.sort_by_key(|cell| (order.get(cell).copied().unwrap_or(usize::MAX), key(*cell)));
+        let ranks = &self.evaluation.anchor_ranks;
+        anchors.sort_by_key(|cell| {
+            (
+                ranks.get(&key(*cell)).copied().unwrap_or(usize::MAX),
+                key(*cell),
+            )
+        });
         formulas.sort_by_key(|cell| key(*cell));
         let roots: Vec<CellReferenceIndex> = anchors.into_iter().chain(formulas).collect();
         self.evaluation.array_writes.clear();
         if self.run_pass_over(roots, Some(again)).is_some() {
             self.undo_array_writes();
-            self.evaluate();
+            self.evaluate_in_anchor_order();
             return None;
         }
         let mut touched: Vec<CellKey> = self.evaluation.cells.keys().copied().collect();
@@ -1080,7 +1140,8 @@ impl<'a> Model<'a> {
             .dependents(changed, Some(key(anchor)));
         let mut joining: Vec<CellReferenceIndex> = Vec::new();
         for reader in readers {
-            if self.evaluation.cells.contains_key(&reader) {
+            if self.evaluation.cells.contains_key(&reader) || self.runs_before(reader, key(anchor))
+            {
                 self.evaluation.restart = Some(Restart::PartialPass(anchor));
                 return false;
             }
@@ -1101,6 +1162,129 @@ impl<'a> Model<'a> {
         }
         self.evaluation.pending.extend(joining);
         true
+    }
+
+    /// In an evaluation of changed cells, whether `reader` is an anchor that
+    /// a full evaluation runs before the array at `anchor`, which is not yet
+    /// in the order when it became an array in this pass. A full evaluation
+    /// would then see `reader` read what `anchor` writes before it writes it,
+    /// restart, and learn a new order (`RestartLog`), which this evaluation
+    /// does not: it gives up instead, and the full evaluation learns it.
+    fn runs_before(&self, reader: CellKey, anchor: CellKey) -> bool {
+        let ranks = &self.evaluation.anchor_ranks;
+        match (ranks.get(&reader), ranks.get(&anchor)) {
+            (Some(reader), Some(anchor)) => reader < anchor,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+
+    /// In an evaluation of changed cells, whether `formula`, which just ran
+    /// again while an array was the root, now reads a formula it did not read
+    /// before, or no longer reads one it did, so that a full evaluation would
+    /// run that formula in another array's turn than it did. A full
+    /// evaluation runs every formula an array reads, directly or not, when
+    /// that array's turn comes, unless an earlier array ran it. What runs in
+    /// which turn decides whether a spill is read before its own array ran,
+    /// and so whether the full evaluation restarts and learns a new order
+    /// (`RestartLog`). While every formula reads the formulas it read before,
+    /// that stays as it was.
+    fn reads_moved_under_an_array(&mut self, formula: CellKey) -> bool {
+        let Some(root) = self.evaluation.root else {
+            return false;
+        };
+        let Some(&turn) = self.evaluation.anchor_ranks.get(&key(root)) else {
+            return false;
+        };
+        if self.evaluation.only.is_none() {
+            return false;
+        }
+        let empty = Reads::default();
+        let before = self.evaluation.read_before.get(&formula).unwrap_or(&empty);
+        let now = self
+            .evaluation
+            .dependencies
+            .reads
+            .get(&formula)
+            .unwrap_or(&empty);
+        let mut cells: Vec<CellKey> = Vec::new();
+        cells.extend(now.cells.iter().filter(|cell| !before.include(**cell)));
+        cells.extend(before.cells.iter().filter(|cell| !now.include(**cell)));
+        let mut areas: Vec<Area> = Vec::new();
+        areas.extend(now.areas.iter().filter(|area| !before.areas.contains(area)));
+        areas.extend(before.areas.iter().filter(|area| !now.areas.contains(area)));
+        self.turns_move(turn, cells, areas)
+    }
+
+    /// Whether a formula that stopped being one, `formula`, read formulas in
+    /// the turn it ran in, so that they now run in a later one (see
+    /// `reads_moved_under_an_array`). An array that stopped being one is
+    /// always taken to: its own turn is gone from the order.
+    fn reads_gone_with(&mut self, formula: CellKey, was_an_array: bool) -> bool {
+        if was_an_array {
+            return true;
+        }
+        let ranks = &self.evaluation.anchor_ranks;
+        let Some(turn) = self
+            .evaluation
+            .reached_by
+            .get(&formula)
+            .and_then(|array| ranks.get(array))
+            .copied()
+        else {
+            return false;
+        };
+        let Some(before) = self.evaluation.read_before.get(&formula) else {
+            return false;
+        };
+        let cells = before.cells.clone();
+        let areas = before.areas.clone();
+        self.turns_move(turn, cells, areas)
+    }
+
+    /// Whether any formula among `cells` and in `areas`, as far as the used
+    /// area of each sheet, ran in the turn of the array ranked `turn` or in a
+    /// later one, while arrays come after that turn: one whose turn could
+    /// change. A formula that ran in an earlier array's turn stays there, and
+    /// in the last array's turn every array has run.
+    fn turns_move(&mut self, turn: usize, mut cells: Vec<CellKey>, areas: Vec<Area>) -> bool {
+        if turn + 1 >= self.evaluation.anchor_ranks.len() {
+            return false;
+        }
+        for area in areas {
+            let Ok((last_row, last_column)) = self.used_area(area.sheet) else {
+                return true;
+            };
+            let clipped = Area {
+                row2: area.row2.min(last_row),
+                column2: area.column2.min(last_column),
+                ..area
+            };
+            if clipped.row1 <= clipped.row2 && clipped.column1 <= clipped.column2 {
+                cells.extend(clipped.cells());
+            }
+        }
+        cells.into_iter().any(|cell| {
+            let is_formula = self
+                .fetch_cell(CellReferenceIndex {
+                    sheet: cell.0,
+                    row: cell.1,
+                    column: cell.2,
+                })
+                .as_deref()
+                .and_then(FormulaCell::of)
+                .is_some();
+            let ranks = &self.evaluation.anchor_ranks;
+            let ran_in = self
+                .evaluation
+                .reached_by
+                .get(&cell)
+                .or(Some(&cell))
+                .and_then(|array| ranks.get(array))
+                .copied()
+                .unwrap_or(usize::MAX);
+            is_formula && ran_in >= turn
+        })
     }
 
     /// The formula cells whose formula calls a function in `VOLATILE`.
@@ -1284,6 +1468,7 @@ impl<'a> Model<'a> {
     fn run_pass(&mut self, circular_anchors: &[CellKey]) -> Option<Restart> {
         self.evaluation.circular = circular_anchors.iter().copied().collect();
         self.evaluation.dependencies.clear();
+        self.evaluation.reached_by.clear();
         // dynamic links (HYPERLINK) are rebuilt on every evaluation
         self.links.clear();
         let anchors = self.evaluation.anchor_order.clone();
@@ -1421,6 +1606,17 @@ impl<'a> Model<'a> {
             self.record_seen(cell_reference, Seen::Empty);
             return CalcResult::EmptyCell;
         };
+        if matches!(kind, ArrayKind::Dynamic)
+            && self.evaluation.in_pass
+            && self.evaluation.only.is_some()
+        {
+            if let Some(root) = self.evaluation.root {
+                if root != anchor_reference && self.runs_before(key(root), key(anchor_reference)) {
+                    self.evaluation.restart = Some(Restart::PartialPass(anchor_reference));
+                    return CalcResult::EmptyCell;
+                }
+            }
+        }
         let anchor_state = self.evaluation.cells.get(&key(anchor_reference)).copied();
         match (kind, anchor_state) {
             // Written by the anchor in this pass.
@@ -1495,6 +1691,14 @@ impl<'a> Model<'a> {
             }
         }
         self.evaluation.cells.insert(key, CellState::Evaluating);
+        if self.evaluation.in_pass && self.evaluation.only.is_none() {
+            if let Some(root) = self.evaluation.root {
+                if root != cell_reference && self.evaluation.anchor_order.contains(&root) {
+                    let array = (root.sheet, root.row, root.column);
+                    self.evaluation.reached_by.insert(key, array);
+                }
+            }
+        }
         // Everything above this length is this cell and what it needs.
         let base = self.evaluation.stack.len();
         self.evaluation.stack.push(cell_reference);
@@ -1584,7 +1788,13 @@ impl<'a> Model<'a> {
             circular_reference(cell_reference)
         } else {
             if self.evaluation.in_pass {
-                self.evaluation.dependencies.forget(key);
+                let before = self.evaluation.dependencies.forget(key);
+                if self.evaluation.only.is_some() {
+                    self.evaluation
+                        .read_before
+                        .entry(key)
+                        .or_insert_with(|| before.unwrap_or_default());
+                }
             }
             self.compute_formula(cell_reference, cell.f)
         };
@@ -1598,6 +1808,9 @@ impl<'a> Model<'a> {
         } else {
             result
         };
+        if self.evaluation.restart.is_none() && self.reads_moved_under_an_array(key) {
+            self.evaluation.restart = Some(Restart::PartialPass(cell_reference));
+        }
         let stored = if self.evaluation.restart.is_some() {
             // Abandoned pass: store nothing.
             Ok(())
