@@ -593,6 +593,13 @@ impl SheetDataReader<'_, '_> {
             }
         }
         let anchor_cell = self.array_cell.get(&(r_index, column_index)).cloned();
+        // A cell with no value, formula or inline text is empty, whatever its
+        // type says. openpyxl writes styled empty cells as <c s="1" t="n"/>.
+        let holds_nothing = formula_index == -1
+            && cell.value.is_none()
+            && cell.rich_text.is_none()
+            && anchor_cell.is_none();
+        let cell_type = if holds_nothing { "empty" } else { cell_type };
         let cell_read = get_cell_from_excel(
             cell.value.as_deref(),
             cell.value_metadata.as_deref(),
