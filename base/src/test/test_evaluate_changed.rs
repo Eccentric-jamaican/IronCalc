@@ -1157,3 +1157,59 @@ fn an_array_that_reads_a_later_array_it_ran_first_stays_incremental() {
     assert_eq!(model._get_text("A1"), "10");
     assert_eq!(model._get_text("C4"), "4");
 }
+
+#[test]
+fn a_value_edit_that_most_formulas_read_runs_only_what_reads_it() {
+    let mut model = new_empty_model();
+    for row in 1..=1000 {
+        model._set(&format!("A{row}"), &row.to_string());
+        model._set(&format!("B{row}"), &format!("=A{row}*2"));
+        model._set(&format!("C{row}"), &format!("=VLOOKUP(A{row},A:B,2,FALSE)"));
+    }
+    model._set("E1", "=SUM(B:B)");
+    model.evaluate();
+    model._set("A1", "0.5");
+    assert!(
+        ran(&mut model, &["A1"]).is_some(),
+        "a value edit runs only what reads it"
+    );
+    assert_eq!(model._get_text("C1"), "1");
+    assert_eq!(model._get_text("E1"), "1000999");
+}
+
+#[test]
+fn a_structural_edit_counts_formulas_that_read_nothing_among_the_formulas() {
+    let mut model = new_empty_model();
+    for row in 1..=5 {
+        model._set(&format!("A{row}"), &row.to_string());
+    }
+    for row in 1..=1200 {
+        model._set(&format!("B{row}"), "=SUM(A$1:A$5)");
+    }
+    for row in 1..=1300 {
+        model._set(&format!("C{row}"), "=1");
+    }
+    model.evaluate();
+    model.insert_rows(0, 3, 1).unwrap();
+    assert!(
+        ran(&mut model, &[]).is_some(),
+        "1,200 of 2,500 formulas run again incrementally"
+    );
+    assert_eq!(model._get_formula("B7"), "=SUM(A$1:A$6)");
+    assert_eq!(model._get_text("B7"), "15");
+}
+
+#[test]
+fn a_structural_edit_that_most_formulas_read_evaluates_everything() {
+    let mut model = new_empty_model();
+    for row in 1..=5 {
+        model._set(&format!("A{row}"), &row.to_string());
+    }
+    for row in 1..=1200 {
+        model._set(&format!("B{row}"), "=SUM(A$1:A$5)");
+    }
+    model.evaluate();
+    model.insert_rows(0, 3, 1).unwrap();
+    assert_eq!(ran(&mut model, &[]), None);
+    assert_eq!(model._get_text("B7"), "15");
+}
