@@ -255,6 +255,55 @@ fn anchors_reading_each_others_areas_are_all_circular() {
     }
 }
 
+//         ║            A             |    B    |    C    |        D         |
+// ════════╬══════════════════════════╪═════════╪═════════╪══════════════════╪
+//    1    ║ =SEQUENCE(2)+0*D2+0*A2   |         |         | =SEQUENCE(2)+0*A2 |
+//
+// A1 reads A2, which it writes: it is circular in any order. D1 reads A2 too,
+// and A1 reads D1's spill. On a fresh sheet A1 is found circular on its own,
+// writes nothing, and D1 spills. Evaluated again, A1 first reads D1's spill
+// left from the time before, so D1 moves ahead of it; then D1 has read A2
+// before A1 writes it. A1 is still circular on its own, and D1 keeps its
+// spill: the second evaluation gives what the first gave.
+#[test]
+fn an_anchor_that_reads_its_own_area_is_circular_alone_when_another_read_it_first() {
+    let mut model = new_empty_model();
+    model._set("A1", "=SEQUENCE(2)+0*D2+0*A2");
+    model._set("D1", "=SEQUENCE(2)+0*A2");
+
+    for _ in 0..3 {
+        model.evaluate();
+        assert_eq!(model._get_text("A1"), "#CIRC!");
+        assert_eq!(model._get_text("A2"), "");
+        assert_eq!(model._get_text("D1"), "1");
+        assert_eq!(model._get_text("D2"), "2");
+    }
+}
+
+//         ║    A    |               B              |               C                   |
+// ════════╬═════════╪══════════════════════════════╪═══════════════════════════════════╪
+//    1    ║         |                              | =SEQUENCE(2,MAX(1,MIN(2,C2)))     |
+//    2    ║         | =SEQUENCE(1,2)               |                                   |
+//
+// C1 reads C2, a cell of the area it wants, and B2 spills into C2. C1 comes
+// first in the sheet, but it reads B2's spill, so B2 runs first and gets the
+// cell: C1 is blocked, not circular. On a fresh sheet C1 runs first and finds
+// C2 empty, which looks like a loop until B2 writes C2. Evaluated again, B2's
+// spill is already there. Both evaluations give the same answer.
+#[test]
+fn an_array_that_reads_its_area_before_another_array_spills_there_is_blocked() {
+    let mut model = new_empty_model();
+    model._set("C1", "=SEQUENCE(2,MAX(1,MIN(2,C2)))");
+    model._set("B2", "=SEQUENCE(1,2)");
+
+    for _ in 0..2 {
+        model.evaluate();
+        assert_eq!(model._get_text("C1"), "#SPILL!");
+        assert_eq!(model._get_text("B2"), "1");
+        assert_eq!(model._get_text("C2"), "2");
+    }
+}
+
 // A three-anchor loop, with a fourth anchor that merely reads one of them and
 // must not be blamed.
 #[test]
