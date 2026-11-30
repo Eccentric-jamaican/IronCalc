@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
+use crate::evaluation::{Axis, Shift};
 use crate::expressions::parser::stringify::{
     to_localized_string, to_string_displaced, DisplaceData,
 };
@@ -12,7 +13,6 @@ use crate::expressions::types::CellReferenceRC;
 use crate::expressions::utils;
 use crate::language::get_default_language;
 use crate::locale::get_default_locale;
-use crate::evaluation::{Axis, Shift};
 use crate::model::{CellStructure, Model};
 use crate::structural::Rewritten;
 use crate::types::{ArrayKind, Cell, Link, MergedCell, TableColumn, Worksheet};

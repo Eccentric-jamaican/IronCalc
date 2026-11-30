@@ -460,7 +460,10 @@ impl Dependencies {
             }
             self.reads.insert(moved, kept);
         }
-        for (kept, old_areas) in [(&mut self.outputs, old.outputs), (&mut self.needs, old.needs)] {
+        for (kept, old_areas) in [
+            (&mut self.outputs, old.outputs),
+            (&mut self.needs, old.needs),
+        ] {
             for (anchor, area) in old_areas {
                 let Some(moved) = shift.place(anchor) else {
                     continue;
@@ -637,7 +640,11 @@ impl Shift {
                 } else if first > last_deleted {
                     Some((first + self.delta, last + self.delta, true))
                 } else {
-                    let kept_first = if first < first_deleted { first } else { first_deleted };
+                    let kept_first = if first < first_deleted {
+                        first
+                    } else {
+                        first_deleted
+                    };
                     let kept_last = if last > last_deleted {
                         last + self.delta
                     } else {
@@ -1179,7 +1186,11 @@ impl<'a> Model<'a> {
                 .place(key(cell))
                 .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
         };
-        evaluation.anchor_order = evaluation.anchor_order.iter().filter_map(|anchor| at(*anchor)).collect();
+        evaluation.anchor_order = evaluation
+            .anchor_order
+            .iter()
+            .filter_map(|anchor| at(*anchor))
+            .collect();
         evaluation.reached_by = std::mem::take(&mut evaluation.reached_by)
             .into_iter()
             .filter_map(|(formula, root)| Some((shift.place(formula)?, shift.place(root)?)))
@@ -1314,7 +1325,8 @@ impl<'a> Model<'a> {
         &mut self,
         changed: &[CellReferenceIndex],
     ) -> Option<Vec<CellReferenceIndex>> {
-        let mut listed: HashSet<CellKey, KeyBuild> = changed.iter().map(|cell| key(*cell)).collect();
+        let mut listed: HashSet<CellKey, KeyBuild> =
+            changed.iter().map(|cell| key(*cell)).collect();
         let mut journal: Vec<CellKey> = std::mem::take(&mut self.evaluation.journal)
             .into_iter()
             .filter(|cell| listed.insert(*cell))
@@ -1323,11 +1335,11 @@ impl<'a> Model<'a> {
         let changed: Vec<CellReferenceIndex> = changed
             .iter()
             .copied()
-            .chain(journal.into_iter().map(|(sheet, row, column)| CellReferenceIndex {
-                sheet,
-                row,
-                column,
-            }))
+            .chain(
+                journal
+                    .into_iter()
+                    .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column }),
+            )
             .collect();
         let changed = changed.as_slice();
         let natural = self.dynamic_anchors_in_natural_order();
@@ -1354,11 +1366,12 @@ impl<'a> Model<'a> {
         let mut again = self.evaluation.dependencies.dependents(seeds, None);
         again.extend(changed.iter().map(|cell| key(*cell)));
         again.extend(volatile);
-        let formulas =
-            self.evaluation.dependencies.reads.len() + self.evaluation.read_before.len();
+        let formulas = self.evaluation.dependencies.reads.len() + self.evaluation.read_before.len();
         let to_run = again
             .iter()
-            .filter(|cell| !listed.contains(*cell) || self.evaluation.read_before.contains_key(*cell))
+            .filter(|cell| {
+                !listed.contains(*cell) || self.evaluation.read_before.contains_key(*cell)
+            })
             .count();
         if to_run >= MOST_TO_RUN_AGAIN_ALWAYS && to_run * 2 > formulas {
             self.evaluate_from(natural, Start::Kept);
@@ -2076,6 +2089,7 @@ impl<'a> Model<'a> {
             && self.evaluation.in_pass
             && self.evaluation.only.is_some()
             && anchor_state != Some(CellState::Evaluated)
+            && !self.evaluation.unwinding
         {
             if let Some(root) = self.evaluation.root {
                 if root != anchor_reference && self.runs_before(key(root), key(anchor_reference)) {

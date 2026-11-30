@@ -117,12 +117,13 @@ pub(crate) struct Before {
 impl Before {
     /// Adds the formula cells the edit wrote again, as they were.
     pub(crate) fn with(mut self, rewritten: Vec<Rewritten>) -> Self {
-        self.formulas.extend(rewritten.into_iter().map(|cell| SavedFormula {
-            sheet: cell.sheet,
-            row: cell.row,
-            column: cell.column,
-            cell: cell.cell,
-        }));
+        self.formulas
+            .extend(rewritten.into_iter().map(|cell| SavedFormula {
+                sheet: cell.sheet,
+                row: cell.row,
+                column: cell.column,
+                cell: cell.cell,
+            }));
         self
     }
 }
@@ -211,7 +212,12 @@ impl UserModel<'_> {
     /// Puts on the journal every cell of `rows` rows from `row` on and of
     /// `columns` columns from `column` on of `sheet` that holds something:
     /// what undoing a deletion brought back.
-    pub(crate) fn journal_lines(&mut self, sheet: u32, rows: Option<(i32, i32)>, columns: Option<(i32, i32)>) {
+    pub(crate) fn journal_lines(
+        &mut self,
+        sheet: u32,
+        rows: Option<(i32, i32)>,
+        columns: Option<(i32, i32)>,
+    ) {
         let Ok(worksheet) = self.model.workbook.worksheet(sheet) else {
             return;
         };
@@ -225,7 +231,8 @@ impl UserModel<'_> {
             .map(|(row, column, _)| (row, column))
             .collect();
         for (row, column) in cells {
-            self.model.note_changed(CellReferenceIndex { sheet, row, column });
+            self.model
+                .note_changed(CellReferenceIndex { sheet, row, column });
         }
     }
 
@@ -373,23 +380,25 @@ impl UserModel<'_> {
         if self.model.workbook.tables != anchors.tables {
             self.model.evaluation.dependencies.clear();
         }
-        let changed: HashSet<String> = self
-            .model
-            .workbook
-            .defined_names
-            .iter()
-            .chain(&anchors.defined_names)
-            .filter(|name| {
-                let before = self.model.workbook.defined_names.iter().find(|other| {
-                    other.name == name.name && other.sheet_id == name.sheet_id
-                });
-                let after = anchors.defined_names.iter().find(|other| {
-                    other.name == name.name && other.sheet_id == name.sheet_id
-                });
-                before != after
-            })
-            .map(|name| name.name.to_uppercase())
-            .collect();
+        let changed: HashSet<String> =
+            self.model
+                .workbook
+                .defined_names
+                .iter()
+                .chain(&anchors.defined_names)
+                .filter(|name| {
+                    let before =
+                        self.model.workbook.defined_names.iter().find(|other| {
+                            other.name == name.name && other.sheet_id == name.sheet_id
+                        });
+                    let after = anchors
+                        .defined_names
+                        .iter()
+                        .find(|other| other.name == name.name && other.sheet_id == name.sheet_id);
+                    before != after
+                })
+                .map(|name| name.name.to_uppercase())
+                .collect();
         self.model.workbook.defined_names = anchors.defined_names.clone();
         self.model.workbook.tables = anchors.tables.clone();
         self.model.refresh_names_and_tables();
@@ -413,9 +422,12 @@ impl UserModel<'_> {
                     .as_deref(),
                 &saved.cell,
             ) {
-                (Some(Cell::CellFormula { f, s, .. }), Cell::CellFormula { f: was, s: style, .. }) => {
-                    f == was && s == style
-                }
+                (
+                    Some(Cell::CellFormula { f, s, .. }),
+                    Cell::CellFormula {
+                        f: was, s: style, ..
+                    },
+                ) => f == was && s == style,
                 (
                     Some(Cell::ArrayFormula { f, s, kind, .. }),
                     Cell::ArrayFormula {
@@ -430,7 +442,10 @@ impl UserModel<'_> {
             if same_formula {
                 continue;
             }
-            for (row, column) in self.model.clear_own_spill(saved.sheet, saved.row, saved.column)? {
+            for (row, column) in self
+                .model
+                .clear_own_spill(saved.sheet, saved.row, saved.column)?
+            {
                 self.model.note_changed(CellReferenceIndex {
                     sheet: saved.sheet,
                     row,

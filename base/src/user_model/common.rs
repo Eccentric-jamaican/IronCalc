@@ -1183,7 +1183,9 @@ impl<'a> UserModel<'a> {
             delta: column_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        let rewritten = self.model.insert_columns_saving(sheet, column, column_count)?;
+        let rewritten = self
+            .model
+            .insert_columns_saving(sheet, column, column_count)?;
 
         let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);
@@ -1340,7 +1342,9 @@ impl<'a> UserModel<'a> {
             delta: -column_count,
         })?;
         let old_merged_cells = self.model.get_merged_cells(sheet)?.to_vec();
-        let rewritten = self.model.delete_columns_saving(sheet, column, column_count)?;
+        let rewritten = self
+            .model
+            .delete_columns_saving(sheet, column, column_count)?;
 
         let mut diff_list = self.restore_diffs(before.with(rewritten))?;
         diff_list.extend(self.merged_cells_snapshot_diffs(sheet, old_merged_cells)?);

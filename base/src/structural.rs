@@ -186,8 +186,10 @@ impl Walk<'_> {
             } => {
                 let whole_rows =
                     *absolute_row1 && *absolute_row2 && *row1 == 1 && *row2 == LAST_ROW;
-                let whole_columns =
-                    *absolute_column1 && *absolute_column2 && *column1 == 1 && *column2 == LAST_COLUMN;
+                let whole_columns = *absolute_column1
+                    && *absolute_column2
+                    && *column1 == 1
+                    && *column2 == LAST_COLUMN;
                 if *sheet_index == self.shift.sheet {
                     let rows = (
                         target(*absolute_row1, *row1, self.old.0),
@@ -425,7 +427,9 @@ fn uses_names(node: &Node, names: &HashSet<String>) -> bool {
         LambdaCallKind { lambda, args } => {
             uses_names(lambda, names) || args.iter().any(|arg| uses_names(arg, names))
         }
-        ImplicitIntersection { child, .. } | SpillRangeOperator { child } => uses_names(child, names),
+        ImplicitIntersection { child, .. } | SpillRangeOperator { child } => {
+            uses_names(child, names)
+        }
         _ => false,
     }
 }
@@ -455,7 +459,10 @@ impl Model<'_> {
             let Some(parsed) = self.parsed_formulas.get(sheet) else {
                 continue;
             };
-            let uses: Vec<bool> = parsed.iter().map(|(node, _)| uses_names(node, names)).collect();
+            let uses: Vec<bool> = parsed
+                .iter()
+                .map(|(node, _)| uses_names(node, names))
+                .collect();
             if !uses.contains(&true) {
                 continue;
             }
@@ -478,7 +485,12 @@ impl Model<'_> {
 
     /// Clears the spill cells the dynamic array anchored at the cell holds,
     /// if it is one, and gives where they were.
-    pub(crate) fn clear_own_spill(&mut self, sheet: u32, row: i32, column: i32) -> Result<Vec<(i32, i32)>, String> {
+    pub(crate) fn clear_own_spill(
+        &mut self,
+        sheet: u32,
+        row: i32,
+        column: i32,
+    ) -> Result<Vec<(i32, i32)>, String> {
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         let Some(Cell::ArrayFormula {
             r: (width, height),
@@ -649,7 +661,10 @@ impl Model<'_> {
             };
             let moved = walk.node(&node);
             let formula = if walk.by_text {
-                let Ok(name) = self.workbook.worksheet(sheet).map(|worksheet| worksheet.get_name())
+                let Ok(name) = self
+                    .workbook
+                    .worksheet(sheet)
+                    .map(|worksheet| worksheet.get_name())
                 else {
                     continue;
                 };
