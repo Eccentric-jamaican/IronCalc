@@ -870,7 +870,7 @@ fn get_sheet_view(ws: &XmlNode) -> SheetView {
     let Some(sheet_view) = first_window.copied() else {
         return SheetView::default();
     };
-    let show_grid_lines = sheet_view.attribute("showGridLines").unwrap_or("1") == "1";
+    let show_grid_lines = !matches!(sheet_view.attribute("showGridLines"), Some("0" | "false"));
 
     let pane = sheet_view
         .children()
