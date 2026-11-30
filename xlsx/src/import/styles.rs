@@ -12,6 +12,10 @@ use crate::error::XlsxError;
 
 use super::util::{get_attribute, get_bool, get_bool_false, get_color_indexed, get_number};
 
+fn switched_on(flag: &XmlNode) -> bool {
+    !matches!(flag.attribute("val"), Some("0" | "false" | "none"))
+}
+
 /// Reads the workbook's `<colors><indexedColors>` palette override (OOXML §18.8.27) from the
 /// styleSheet root as `#RRGGBB` strings positioned by index. Returns `None` when the file
 /// supplies no override (the common case), so callers keep the legacy default indexed palette.
@@ -151,16 +155,16 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                     color = get_color_indexed(feature, theme, indexed)?;
                 }
                 "u" => {
-                    u = true;
+                    u = switched_on(feature);
                 }
                 "b" => {
-                    b = true;
+                    b = switched_on(feature);
                 }
                 "i" => {
-                    i = true;
+                    i = switched_on(feature);
                 }
                 "strike" => {
-                    strike = true;
+                    strike = switched_on(feature);
                 }
                 // ECMA-376 §18.8.29 (`name`): the `val` attribute is the font's typeface.
                 "name" => {
@@ -469,16 +473,16 @@ pub(super) fn parse_dxf(
                             f.color = get_color_indexed(feat, theme, indexed)?;
                         }
                         "b" => {
-                            f.b = Some(true);
+                            f.b = Some(switched_on(feat));
                         }
                         "i" => {
-                            f.i = Some(true);
+                            f.i = Some(switched_on(feat));
                         }
                         "u" => {
-                            f.u = Some(true);
+                            f.u = Some(switched_on(feat));
                         }
                         "strike" => {
-                            f.strike = Some(true);
+                            f.strike = Some(switched_on(feat));
                         }
                         "sz" => {
                             f.sz = Some(
