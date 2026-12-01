@@ -387,3 +387,16 @@ fn a_border_in_the_system_background_colour_stays_white() {
         ironcalc_base::types::Color::Rgb("#000000".to_string())
     );
 }
+
+#[test]
+fn deleting_the_sheet_a_pivot_table_reads_names_the_pivot_table_once_and_not_the_sheets_own_chart()
+{
+    let mut model = UserModel::from_model(opened(CARRY));
+    model.delete_sheet(0).unwrap();
+    let dropped = model.get_model().workbook.carried.text.dropped.clone();
+    let whats: Vec<&str> = dropped.iter().map(|d| d.what.as_str()).collect();
+    assert_eq!(whats, ["the pivot table SalesPivot"], "{dropped:?}");
+    let download = written(model.get_model());
+    no_dangling_relationships(&download);
+    assert!(part(&download, "xl/pivotTables/pivotTable1.xml").is_none());
+}

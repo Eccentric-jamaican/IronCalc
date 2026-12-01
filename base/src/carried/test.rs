@@ -598,12 +598,11 @@ fn deleting_the_source_sheet_drops_the_cache_and_the_pivot_tables_that_read_it()
         &names(),
     );
     let whats: Vec<&str> = dropped.iter().map(|d| d.what.as_str()).collect();
-    assert!(whats.contains(&"the data of a pivot table"), "{dropped:?}");
-    assert!(
-        whats.contains(&"the pivot table PivotTable1"),
+    assert_eq!(
+        whats,
+        ["a chart", "the pivot table PivotTable1"],
         "{dropped:?}"
     );
-    assert!(whats.contains(&"a chart"), "{dropped:?}");
     assert!(xml_of(&carried, "xl/pivotCache/pivotCacheDefinition1.xml").is_none());
     assert!(xml_of(&carried, "xl/pivotTables/pivotTable1.xml").is_none());
     assert!(
