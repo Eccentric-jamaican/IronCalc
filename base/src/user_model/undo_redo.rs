@@ -683,6 +683,7 @@ impl<'a> UserModel<'a> {
                         *first_column,
                         *last_column,
                         &Self::unsorted(*first_row, order),
+                        true,
                     )?;
                 }
             }
@@ -1179,7 +1180,14 @@ impl<'a> UserModel<'a> {
                     order,
                 } => {
                     needs_evaluation = true;
-                    self.permute_rows(*sheet, *first_row, *first_column, *last_column, order)?;
+                    self.permute_rows(
+                        *sheet,
+                        *first_row,
+                        *first_column,
+                        *last_column,
+                        order,
+                        true,
+                    )?;
                 }
             }
             self.journal_written(diff);

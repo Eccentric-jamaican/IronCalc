@@ -396,7 +396,7 @@ impl UserModel<'_> {
         last_column: i32,
         order: &[i32],
     ) -> Result<(), String> {
-        self.permute_rows(sheet, first_row, first_column, last_column, order)?;
+        self.permute_rows(sheet, first_row, first_column, last_column, order, false)?;
         self.push_diff_list(vec![Diff::SortRows {
             sheet,
             first_row,
@@ -420,7 +420,10 @@ impl UserModel<'_> {
     }
 
     /// Moves the cells of a sort of rows (`UserModel::sort_rows`) without
-    /// recording it.
+    /// recording it. When undo or redo `replay` a sort, an array may have
+    /// spilled into the rows since: its spill cells count as empty, so a row
+    /// moved onto one takes its place, and the array runs again in the next
+    /// evaluation, as it does when undo writes a cell back over its spill.
     pub(crate) fn permute_rows(
         &mut self,
         sheet: u32,
@@ -428,6 +431,7 @@ impl UserModel<'_> {
         first_column: i32,
         last_column: i32,
         order: &[i32],
+        replay: bool,
     ) -> Result<(), String> {
         let last_row = first_row + order.len() as i32 - 1;
         let mut listed = order.to_vec();
@@ -445,22 +449,28 @@ impl UserModel<'_> {
             let mut line = Vec::new();
             for column in first_column..=last_column {
                 let cell = worksheet.cell(*from, column).map(|cell| cell.into_owned());
-                let in_array = matches!(
-                    cell,
-                    Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. })
-                );
-                if in_array || worksheet.merged_cell_containing(*from, column).is_some() {
+                let spilled = matches!(cell, Some(Cell::SpillCell { .. }));
+                let anchor = matches!(cell, Some(Cell::ArrayFormula { .. }));
+                if (spilled && !replay)
+                    || anchor
+                    || worksheet.merged_cell_containing(*from, column).is_some()
+                {
                     return Err("The rows hold part of an array or of merged cells".to_string());
                 }
-                line.push(cell);
+                line.push(cell.filter(|_| !spilled));
             }
             old.push(line);
         }
         let worksheet = self.model.workbook.worksheet_mut(sheet)?;
         for (row, line) in (first_row..=last_row).zip(old) {
             for (column, cell) in (first_column..=last_column).zip(line) {
+                let spilled = matches!(
+                    worksheet.cell(row, column).as_deref(),
+                    Some(Cell::SpillCell { .. })
+                );
                 match cell {
                     Some(cell) => worksheet.update_cell(row, column, cell)?,
+                    None if spilled => {}
                     None => worksheet.remove_cell(row, column)?,
                 }
             }
