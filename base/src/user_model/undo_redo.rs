@@ -691,7 +691,7 @@ impl<'a> UserModel<'a> {
                     old_value,
                     new_value: _,
                 } => {
-                    self.model.workbook.carried.text = old_value.as_ref().clone();
+                    self.model.workbook.carried.text = old_value.clone();
                 }
             }
             match diff {
@@ -1201,7 +1201,7 @@ impl<'a> UserModel<'a> {
                     old_value: _,
                     new_value,
                 } => {
-                    self.model.workbook.carried.text = new_value.as_ref().clone();
+                    self.model.workbook.carried.text = new_value.clone();
                 }
             }
             self.journal_written(diff);

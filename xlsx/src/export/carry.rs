@@ -325,7 +325,7 @@ pub(crate) fn rels_document(rels: &[String]) -> String {
 /// The carried text as it is written: tables follow IronCalc's tables, and
 /// what depends on a part that is gone goes too.
 pub(crate) fn prepared(workbook: &Workbook) -> CarriedText {
-    let mut text = workbook.carried.text.clone();
+    let mut text = workbook.carried.text.as_ref().clone();
     if text == CarriedText::default() {
         return text;
     }
