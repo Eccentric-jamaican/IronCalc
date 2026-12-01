@@ -13,6 +13,7 @@
 //! longer be moved, because the cells it points at were deleted, is dropped
 //! and recorded in `dropped`, so the app can say what was dropped.
 
+pub mod left_out;
 pub mod moves;
 pub mod refs;
 pub mod xml;
