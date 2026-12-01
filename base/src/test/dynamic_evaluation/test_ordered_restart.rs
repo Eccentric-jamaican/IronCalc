@@ -37,11 +37,11 @@ impl Model<'_> {
 //    1    ║ =B2:B3         | =C2:C3         | =SEQUENCE(3)   |
 //
 // A chain in the wrong natural order: A1 reads B's spill area without touching
-// B1, and B1 reads C's area likewise. The first evaluation needs one restart
-// per link; they leave the anchors in dependency order, so the second
-// evaluation needs none.
+// B1, and B1 reads C's area likewise. A full evaluation starts from natural
+// order and needs one restart per link, every time; they leave the anchors in
+// dependency order for the evaluations of changed cells that follow.
 #[test]
-fn a_reversed_chain_restarts_once_per_link_then_never_again() {
+fn a_reversed_chain_restarts_once_per_link_in_every_full_evaluation() {
     let mut model = new_empty_model();
     model._set("A1", "=B2:B3");
     model._set("B1", "=C2:C3");
@@ -56,7 +56,7 @@ fn a_reversed_chain_restarts_once_per_link_then_never_again() {
 
     model.evaluate();
     assert_eq!(model._get_text("A1"), "3");
-    assert_eq!(restarts(&model), 0);
+    assert_eq!(restarts(&model), 2);
     assert_eq!(anchor_order(&model), ["C1", "B1", "A1"]);
 }
 
@@ -89,8 +89,9 @@ fn reading_the_anchor_evaluates_it_on_demand_without_a_restart() {
     assert_eq!(anchor_order(&model), ["A1", "B1", "C1"]);
 }
 
-// The remembered order survives edits: a new anchor is appended, a removed one
-// is dropped, the others keep their order.
+// The order a full evaluation arrives at follows edits: a new anchor takes
+// its natural place, a removed one is dropped, and the restarts repair the
+// rest again.
 #[test]
 fn the_anchor_order_follows_edits() {
     let mut model = new_empty_model();
@@ -102,7 +103,7 @@ fn the_anchor_order_follows_edits() {
     model._set("D1", "=SEQUENCE(2)");
     model.evaluate();
     assert_eq!(anchor_order(&model), ["B1", "A1", "D1"]);
-    assert_eq!(restarts(&model), 0);
+    assert_eq!(restarts(&model), 1);
 
     model._set("B1", "");
     model.evaluate();
@@ -359,16 +360,9 @@ fn evaluating_outside_a_pass_reads_spill_cells_through_their_anchor() {
 // behalf). With a single record per position the scan was lost and C1 stayed
 // #SPILL! over a free area.
 //
-// The removal contradicts only the scan, and the scan was blocked by cells
-// B2 no longer wants: those cells are history, not an input of B2. They are
-// dropped for the rest of the evaluation and the pass restarts. B2 then reads
-// C2 and C3 as empty while C1, evaluated on demand, spills into them: a
-// conflict that moves C1 first. The third pass is the fresh sheet's: C1
-// spills, B2 = 7. Before this rule B2 was marked circular, and the same sheet
-// gave 7 on the next evaluation, once the leftovers were gone. Dropping the
-// leftovers decided the outcome, so the evaluation starts again from natural
-// order on the sheet it found (`Model::evaluate_from`), one more restart, and
-// ends on the same sheet.
+// A full evaluation starts without B2's leftover cells, from natural order:
+// C1 runs first and spills, and B2 finds C2 and C3 taken and gives 7, what a
+// fresh sheet gives, with no restart.
 #[test]
 fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
     let mut model = new_empty_model();
@@ -389,7 +383,7 @@ fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
     assert_eq!(model._get_text("B2"), "7");
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("C3"), "3");
-    assert_eq!(restarts(&model), 3);
+    assert_eq!(restarts(&model), 0);
     assert_eq!(anchor_order(&model), ["C1", "B2"]);
 
     // The verdict is a fact about the sheet: the next evaluation agrees, and
@@ -417,15 +411,10 @@ fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
 //
 // The same history, but once C1 spills B2 wants its old area back. There is
 // no sheet in which B2 keeps it: with B2 spilled, C1 is blocked and B2 is the
-// scalar 5. B2's leftovers go when B2 shrinks, C1 takes the cells, and B2 is
-// blocked by C1's spill, which is what a fresh sheet gives. Nothing is
-// circular: B2's inputs never depend on B2's output, only on its history.
-// Neither anchor holds the cells once B2's leftovers go, so the evaluation
-// treats them as contested and starts again from natural order: one restart
-// from the kept order, the contest, and one from natural order, where B2's
-// leftovers blocked C1 and go when B2 shrinks. The contest decided the
-// outcome, so the evaluation starts once more from natural order on the sheet
-// it found, one more restart, and ends on the same sheet.
+// scalar 5. A full evaluation starts without B2's leftover cells, from
+// natural order: C1 runs first and takes C1:C3, and B2 is blocked by its
+// spill, which is what a fresh sheet gives, with no restart. Nothing is
+// circular: B2's inputs never depend on B2's output.
 #[test]
 fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     let formula = "=IF(A1=1,SEQUENCE(2,2),IF(ISERROR(C1),5,SEQUENCE(2,2)))";
@@ -444,7 +433,7 @@ fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("C3"), "3");
     assert_eq!(model._get_text("B3"), "");
-    assert_eq!(restarts(&model), 4);
+    assert_eq!(restarts(&model), 0);
 
     let mut fresh = new_empty_model();
     fresh._set("A1", "0");

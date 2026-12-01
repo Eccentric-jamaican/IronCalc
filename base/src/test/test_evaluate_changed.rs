@@ -465,23 +465,86 @@ fn contested_cells_go_to_the_array_first_in_the_sheet_however_the_arrays_were_en
 }
 
 #[test]
-fn an_array_keeps_the_cells_it_holds_when_an_earlier_one_grows_into_them() {
-    let mut model = new_empty_model();
-    model._set("D1", "1");
-    model._set("E1", "1");
-    model._set("A2", "=SEQUENCE(1,E1,100)");
-    model._set("B1", "=SEQUENCE(D1,1,200)");
-    model.evaluate();
-    model._set("E1", "2");
-    model.evaluate();
-    assert_eq!(model._get_text("B2"), "101");
-    model._set("D1", "2");
-    assert!(ran(&mut model, &["D1"]).is_some());
-    let mut cold = reloaded(&model);
+fn a_cell_an_array_holds_goes_to_the_array_first_in_the_sheet_once_both_want_it() {
+    let mut changed_only = new_empty_model();
+    changed_only._set("D1", "1");
+    changed_only._set("E1", "1");
+    changed_only._set("A2", "=SEQUENCE(1,E1,100)");
+    changed_only._set("B1", "=SEQUENCE(D1,1,200)");
+    changed_only.evaluate();
+    changed_only._set("E1", "2");
+    changed_only.evaluate();
+    assert_eq!(changed_only._get_text("B2"), "101");
+    let mut everything = reloaded(&changed_only);
+    everything.evaluate();
+    for model in [&mut changed_only, &mut everything] {
+        model._set("D1", "2");
+    }
+    assert_eq!(ran(&mut changed_only, &["D1"]), None);
+    everything.evaluate();
+    let mut cold = reloaded(&changed_only);
     cold.evaluate();
-    for model in [&model, &cold] {
-        assert_eq!(model._get_text("B2"), "101");
-        assert_eq!(model._get_text("B1"), "#SPILL!");
+    let mut fresh = new_empty_model();
+    for (cell, input) in [
+        ("D1", "2"),
+        ("E1", "2"),
+        ("A2", "=SEQUENCE(1,E1,100)"),
+        ("B1", "=SEQUENCE(D1,1,200)"),
+    ] {
+        fresh._set(cell, input);
+    }
+    fresh.evaluate();
+    for model in [&changed_only, &everything, &cold, &fresh] {
+        assert_eq!(model._get_text("B2"), "201");
+        assert_eq!(model._get_text("A2"), "#SPILL!");
+    }
+}
+
+#[test]
+fn a_full_evaluation_gives_the_same_whatever_spill_cells_an_earlier_one_left() {
+    let inputs = [
+        ("D1", "2"),
+        ("A2", "=SEQUENCE(1,D1,100)"),
+        ("B1", "=SEQUENCE(D1,1,200)"),
+        ("E1", "=SEQUENCE(2,1,SUM(F2)+1)"),
+        ("F1", "=SEQUENCE(2,1,SUM(E2)+1)"),
+    ];
+    let mut fresh = new_empty_model();
+    for (cell, input) in inputs {
+        fresh._set(cell, input);
+    }
+    fresh.evaluate();
+    let expected = contents(&fresh);
+    assert_eq!(fresh._get_text("B2"), "201");
+    assert_eq!(fresh._get_text("A2"), "#SPILL!");
+    let leftovers = [
+        ((2, 2), (2, 1), 101.0),
+        ((3, 2), (1, 2), 5.0),
+        ((2, 5), (1, 5), 7.0),
+        ((2, 6), (1, 6), 8.0),
+    ];
+    for take in 1..=leftovers.len() {
+        let mut model = reloaded(&fresh);
+        for &((row, column), anchor, value) in &leftovers[..take] {
+            model
+                .workbook
+                .worksheet_mut(0)
+                .unwrap()
+                .update_cell(
+                    row,
+                    column,
+                    crate::types::Cell::SpillCell {
+                        a: anchor,
+                        s: 0,
+                        v: crate::types::SpillValue::Number(value),
+                    },
+                )
+                .unwrap();
+        }
+        model.evaluate();
+        assert_eq!(contents(&model), expected, "with {take} leftover cells");
+        model.evaluate();
+        assert_eq!(contents(&model), expected, "evaluated again");
     }
 }
 
@@ -666,7 +729,6 @@ struct ValueCounts {
     runs: usize,
     array_runs: usize,
     contested_runs: usize,
-    most_settling_runs: usize,
 }
 
 /// Runs the history of `seed`: a workbook of two sheets, then twenty-five
@@ -744,15 +806,29 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
         history.push(format!("step {step}: {changed:?} ran {partial:?}"));
         everything_model.evaluate();
         cold.evaluate();
-        counts.most_settling_runs = counts
-            .most_settling_runs
-            .max(cold.evaluation.runs_in_last_evaluation);
         let found = everything(&changed_only);
         let expected = everything(&everything_model);
         let from_storage = everything(&cold);
+        let width = (COLUMNS + ROWS + 1) as usize;
+        let per_sheet = (ROWS + 6) as usize * width;
+        let place = |at: usize| {
+            let sheet = at / per_sheet;
+            let row = (at % per_sheet) / width + 1;
+            let column = (at % per_sheet) % width + 1;
+            format!("sheet {sheet} R{row}C{column}")
+        };
+        cold.evaluate();
+        let again = everything(&cold);
+        let changes: Vec<String> = from_storage
+            .iter()
+            .zip(&again)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(at, (a, b))| format!("{} {a:?} then {b:?}", place(at)))
+            .collect();
         assert!(
-            settles(&mut cold, &from_storage, everything),
-            "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it, the first time {from_storage:?}\ncells {cells:?}\n{}",
+            changes.is_empty(),
+            "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it: {changes:?}\ncells {cells:?}\n{}",
             history.join("\n")
         );
         if from_storage != expected {
@@ -810,12 +886,7 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         runs: incremental_runs,
         array_runs: incremental_array_runs,
         contested_runs: incremental_contested_runs,
-        most_settling_runs,
     } = counts;
-    assert!(
-        most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
-        "a full evaluation took {most_settling_runs} runs to settle"
-    );
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
@@ -1048,9 +1119,75 @@ fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
     rows.into_iter().map(|(_, row)| row).collect()
 }
 
-/// What the app writes for `sort` when it cannot move the rows: every cell
-/// of the rows in their new order, a formula copied from its old row to its
-/// new one.
+/// `formula` with each reference to one of the `missing` sheets, outside
+/// text in quotes, turned into `#REF!`, and each range with one end `#REF!`
+/// turned into `#REF!:#REF!`: what copying a formula to another row does to
+/// them, where moving it keeps the reference as Excel does.
+fn references_to_missing_sheets_cut(formula: &str, missing: &[&str]) -> String {
+    let cut = missing_sheets_cut(formula, missing);
+    let reference = |c: char| c.is_ascii_alphanumeric() || c == '$';
+    let mut out = String::new();
+    let mut rest = cut.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(":#REF!") {
+            let start = out.trim_end_matches(reference).len();
+            if start < out.len()
+                && !out[..start].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                out.truncate(start);
+                out.push_str("#REF!");
+            }
+            out.push_str(":#REF!");
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("#REF!:") {
+            let end = after.find(|c: char| !reference(c)).unwrap_or(after.len());
+            out.push_str("#REF!:");
+            if end > 0 {
+                out.push_str("#REF!");
+            }
+            rest = &after[end..];
+            continue;
+        }
+        let next = rest.chars().next().unwrap_or_default();
+        out.push(next);
+        rest = &rest[next.len_utf8()..];
+    }
+    out
+}
+
+fn missing_sheets_cut(formula: &str, missing: &[&str]) -> String {
+    let mut cut = String::new();
+    let mut rest = formula;
+    let mut quoted = false;
+    'scan: while let Some(next) = rest.chars().next() {
+        if next == '"' {
+            quoted = !quoted;
+        }
+        if !quoted {
+            for name in missing {
+                let named = format!("{name}!");
+                let boundary = !cut.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+                if boundary && rest.starts_with(&named) {
+                    let reference = rest[named.len()..]
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '$' || c == ':'))
+                        .unwrap_or(rest.len() - named.len());
+                    cut.push_str("#REF!");
+                    rest = &rest[named.len() + reference..];
+                    continue 'scan;
+                }
+            }
+        }
+        cut.push(next);
+        rest = &rest[next.len_utf8()..];
+    }
+    cut
+}
+
+/// Every cell of the rows of `sort` in their new order, a formula copied
+/// from its old row to its new one: what moving the rows must give, but for
+/// references to missing sheets (`references_to_missing_sheets_cut`).
 fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, String)> {
     let order = sorted_order(model, sort);
     let mut writes = Vec::new();
@@ -1100,7 +1237,7 @@ struct StructuralCounts {
     sheet_steps_with_record: usize,
     sorts: usize,
     rows_moved: usize,
-    most_settling_runs: usize,
+    sorts_refused: usize,
 }
 
 /// Runs the history of `seed`: a workbook of two sheets, then thirty
@@ -1271,50 +1408,81 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             Step::Sort(sort) => {
                 let order = sorted_order(&changed_only, sort);
                 let writes = sorted_writes(&mut changed_only, sort);
-                let mut undos = [writes.len(), writes.len()];
-                for (model, undos) in [&mut changed_only, &mut everything_model]
-                    .into_iter()
-                    .zip(&mut undos)
-                {
-                    if model
-                        .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
-                        .is_ok()
-                    {
-                        *undos = 1;
-                    } else {
-                        for (row, column, input) in &writes {
-                            model
-                                .set_user_input(sort.sheet, *row, *column, input)
-                                .unwrap();
-                        }
-                    }
-                }
-                if undos[0] == 1 {
-                    counts.rows_moved += 1;
-                    for (row, column, input) in &writes {
-                        let now = changed_only
+                let before_sort: Vec<(i32, i32, String)> = order
+                    .iter()
+                    .flat_map(|from| (sort.left..=sort.right).map(move |column| (*from, column)))
+                    .map(|(from, column)| {
+                        let input = changed_only
                             .get_model()
-                            .get_cell_input(sort.sheet, *row, *column)
-                            .unwrap();
-                        let kept_a_missing_sheet =
-                            input.contains("#REF!") && !now.contains("#REF!");
+                            .get_cell_input(sort.sheet, from, column)
+                            .unwrap_or_default();
+                        (from, column, input)
+                    })
+                    .collect();
+                let results: Vec<Result<(), String>> = [&mut changed_only, &mut everything_model]
+                    .into_iter()
+                    .map(|model| {
+                        model.sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
+                    })
+                    .collect();
+                assert_eq!(
+                    results[0],
+                    results[1],
+                    "seed {seed}: the two models sort {sort:?} differently\n{}",
+                    history.join("\n")
+                );
+                counts.sorts += 1;
+                match &results[0] {
+                    Err(message) => {
                         assert!(
-                            now == *input || kept_a_missing_sheet,
-                            "seed {seed}: moving rows gives {now:?} and writing them {input:?} at sheet {} R{row}C{column}\n{}",
-                            sort.sheet,
+                            [
+                                crate::user_model::PART_OF_AN_ARRAY,
+                                crate::user_model::MERGED_CELLS_OF_ONE_SIZE
+                            ]
+                            .contains(&message.as_str()),
+                            "seed {seed}: sorting {sort:?} fails with {message:?}\n{}",
                             history.join("\n")
                         );
+                        assert_eq!(
+                            inputs_of(changed_only.get_model()),
+                            before_inputs,
+                            "seed {seed}: a refused sort changed the sheet\n{}",
+                            history.join("\n")
+                        );
+                        counts.sorts_refused += 1;
                     }
-                } else {
-                    cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
-                        sheet: sort.sheet,
-                        row: *row,
-                        column: *column,
-                    }));
+                    Ok(()) => {
+                        counts.rows_moved += 1;
+                        let missing: Vec<&str> = SHEET_NAMES
+                            .iter()
+                            .copied()
+                            .filter(|name| {
+                                changed_only
+                                    .get_model()
+                                    .get_sheet_index_by_name(name)
+                                    .is_none()
+                            })
+                            .collect();
+                        for ((row, column, input), (from, _, old_input)) in
+                            writes.iter().zip(&before_sort)
+                        {
+                            let now = changed_only
+                                .get_model()
+                                .get_cell_input(sort.sheet, *row, *column)
+                                .unwrap();
+                            let copied = references_to_missing_sheets_cut(&now, &missing);
+                            let fell_off = old_input.contains("#REF!") && input.contains("#REF!");
+                            assert!(
+                                now == *input || (copied != now && copied == *input) || fell_off,
+                                "seed {seed}: moving rows gives {now:?} and writing them {input:?} at sheet {} R{row}C{column}, from row {from} where it read {old_input:?}\n{}",
+                                sort.sheet,
+                                history.join("\n")
+                            );
+                        }
+                        undo_stack.push((before_inputs.clone(), 1, 1));
+                        redo_stack.clear();
+                    }
                 }
-                counts.sorts += 1;
-                undo_stack.push((before_inputs.clone(), undos[0], undos[1]));
-                redo_stack.clear();
             }
             Step::Undo => {
                 let (inputs, mine, theirs) = undo_stack.pop().unwrap();
@@ -1386,9 +1554,6 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
         }
         everything_model.evaluate();
         cold.evaluate();
-        counts.most_settling_runs = counts
-            .most_settling_runs
-            .max(cold.evaluation.runs_in_last_evaluation);
         let found = contents(changed_only.get_model());
         let expected = contents(everything_model.get_model());
         let from_storage = contents(&cold);
@@ -1455,14 +1620,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         sheet_steps_with_record,
         sorts,
         rows_moved,
-        most_settling_runs,
+        sorts_refused,
     } = counts;
-    assert!(
-        most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
-        "a full evaluation took {most_settling_runs} runs to settle"
-    );
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts, {rows_moved} of them by moving rows; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts, {rows_moved} of them by moving rows, {sorts_refused} refused for holding part of an array; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
     assert!(
@@ -1470,7 +1631,9 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         "{counts}"
     );
     assert!(sorts > seeds as usize, "{counts}");
+    assert_eq!(rows_moved + sorts_refused, sorts, "{counts}");
     assert!(rows_moved * 2 > sorts, "{counts}");
+    assert!(sorts_refused * 50 > sorts, "{counts}");
     assert!(structural > seeds as usize * 5, "{counts}");
     assert!(complete_before_structural > seeds as usize * 2, "{counts}");
     assert!(
@@ -1672,7 +1835,7 @@ fn undoing_a_rename_brings_back_each_formula_as_it_was() {
     user.evaluate_changed(&[]);
     assert_eq!(inputs_and_names(user.get_model()), before);
     assert_eq!(user.get_model()._get_text("A1"), "#REF!");
-    assert_eq!(user.get_model()._get_text("A3"), model._get_text("A3"));
+    assert_eq!(user.get_model()._get_text("A3"), "#REF!");
     assert_eq!(user.get_model()._get_text("A2"), "#REF!");
     assert_eq!(user.get_model()._get_text("A4"), "5");
     user.redo().unwrap();
@@ -1831,8 +1994,156 @@ fn sorting_rows_by_moving_them_gives_what_writing_them_again_gives() {
     assert_eq!(inputs_of(other.get_model()), before);
 
     assert!(moved.sort_rows(0, 2, 1, 3, &[2, 2, 3, 4, 5]).is_err());
-    assert!(moved.sort_rows(0, 4, 5, 6, &[5, 4]).is_err());
+    assert_eq!(
+        moved.sort_rows(0, 4, 5, 5, &[5, 4]),
+        Err(crate::user_model::PART_OF_AN_ARRAY.to_string())
+    );
     assert_eq!(inputs_of(moved.get_model()), sorted);
+}
+
+fn spill_owner(model: &Model, sheet: u32, row: i32, column: i32) -> Option<(i32, i32)> {
+    match model
+        .workbook
+        .worksheet(sheet)
+        .ok()?
+        .cell(row, column)?
+        .as_ref()
+    {
+        crate::types::Cell::SpillCell { a, .. } => Some(*a),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_sort_moves_an_array_that_lies_in_its_row_whole_and_refuses_part_of_one() {
+    use crate::UserModel;
+    let mut start = new_empty_model();
+    for (cell, input) in [
+        ("A1", "3"),
+        ("B1", "=SEQUENCE(1,2,A1*10)"),
+        ("A2", "1"),
+        ("B2", "5"),
+        ("A3", "2"),
+        ("B3", "=A3*2"),
+        ("E1", "2"),
+        ("F1", "=SEQUENCE(2)"),
+        ("E2", "1"),
+        ("H1", "=SUM(C1:C3)"),
+    ] {
+        start._set(cell, input);
+    }
+    start.evaluate();
+    let mut user = UserModel::from_model(reloaded(&start));
+    user.pause_evaluation();
+    user.evaluate();
+    let before = inputs_of(user.get_model());
+    user.sort_rows(0, 1, 1, 3, &[2, 3, 1]).unwrap();
+    user.evaluate_changed(&[]);
+    let model = user.get_model();
+    assert_eq!(
+        model.get_cell_formula(0, 3, 2).unwrap().unwrap(),
+        "=SEQUENCE(1,2,A3*10)"
+    );
+    assert_eq!(model.get_cell_formula(0, 2, 2).unwrap().unwrap(), "=A2*2");
+    assert_eq!(spill_owner(model, 0, 3, 3), Some((3, 2)));
+    assert_eq!(spill_owner(model, 0, 1, 3), None);
+    assert_eq!(model._get_text("C3"), "31");
+    assert_eq!(model._get_text("C1"), "");
+    assert_eq!(model._get_text("H1"), "31");
+    let mut cold = reloaded(model);
+    cold.evaluate();
+    assert_eq!(contents(model), contents(&cold));
+    let sorted = inputs_of(model);
+    user.undo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(inputs_of(user.get_model()), before);
+    assert_eq!(spill_owner(user.get_model(), 0, 1, 3), Some((1, 2)));
+    user.redo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(inputs_of(user.get_model()), sorted);
+    assert_eq!(spill_owner(user.get_model(), 0, 3, 3), Some((3, 2)));
+
+    for (first_row, first_column, last_column, order) in
+        [(1, 5, 6, [2, 1]), (2, 1, 2, [3, 2]), (2, 6, 6, [3, 2])]
+    {
+        assert_eq!(
+            user.sort_rows(0, first_row, first_column, last_column, &order),
+            Err(crate::user_model::PART_OF_AN_ARRAY.to_string()),
+            "rows from {first_row}, columns {first_column} to {last_column}"
+        );
+    }
+    assert_eq!(inputs_of(user.get_model()), sorted);
+    assert_eq!(spill_owner(user.get_model(), 0, 2, 6), Some((1, 6)));
+}
+
+#[test]
+fn a_sort_moves_merged_cells_of_one_size_together_and_refuses_merged_cells_of_two() {
+    use crate::types::MergedCell;
+    use crate::UserModel;
+    let mut start = new_empty_model();
+    let merged = |row, column, width, height| MergedCell {
+        row,
+        column,
+        width,
+        height,
+    };
+    start.workbook.worksheets[0].merged_cells = vec![
+        merged(1, 1, 2, 1),
+        merged(2, 1, 2, 1),
+        merged(3, 1, 2, 1),
+        merged(1, 5, 1, 2),
+        merged(1, 6, 1, 2),
+        merged(3, 5, 1, 2),
+        merged(3, 6, 1, 2),
+        merged(10, 1, 2, 1),
+    ];
+    for (cell, input) in [
+        ("A1", "Rent"),
+        ("A2", "Fuel"),
+        ("A3", "Food"),
+        ("E1", "9"),
+        ("F1", "nine"),
+        ("E3", "4"),
+        ("F3", "four"),
+        ("A10", "Tax"),
+        ("A11", "Fee"),
+        ("C10", "5"),
+    ] {
+        start._set(cell, input);
+    }
+    start.evaluate();
+    let mut user = UserModel::from_model(reloaded(&start));
+    let layout = start.workbook.worksheets[0].merged_cells.clone();
+    assert_eq!(user.sort_unit(0, 1, 3, 1, 2), Ok(1));
+    user.sort_rows(0, 1, 1, 2, &[3, 2, 1]).unwrap();
+    assert_eq!(user.get_model()._get_text("A1"), "Food");
+    assert_eq!(user.get_model()._get_text("A3"), "Rent");
+    assert_eq!(user.sort_unit(0, 1, 4, 5, 6), Ok(2));
+    assert_eq!(
+        user.sort_rows(0, 1, 5, 6, &[2, 1, 4, 3]),
+        Err(crate::user_model::MERGED_CELLS_OF_ONE_SIZE.to_string())
+    );
+    user.sort_rows(0, 1, 5, 6, &[3, 4, 1, 2]).unwrap();
+    assert_eq!(user.get_model()._get_text("E1"), "4");
+    assert_eq!(user.get_model()._get_text("F1"), "four");
+    assert_eq!(user.get_model()._get_text("E3"), "9");
+    assert_eq!(user.get_model().workbook.worksheets[0].merged_cells, layout);
+    for (first_row, last_row, first_column, last_column) in
+        [(10, 11, 1, 3), (1, 3, 1, 3), (1, 3, 2, 3), (2, 4, 5, 6)]
+    {
+        assert_eq!(
+            user.sort_unit(0, first_row, last_row, first_column, last_column),
+            Err(crate::user_model::MERGED_CELLS_OF_ONE_SIZE.to_string()),
+            "rows {first_row} to {last_row}, columns {first_column} to {last_column}"
+        );
+    }
+    let sorted = inputs_of(user.get_model());
+    user.undo().unwrap();
+    user.undo().unwrap();
+    assert_eq!(inputs_of(user.get_model()), inputs_of(&start));
+    user.redo().unwrap();
+    user.redo().unwrap();
+    assert_eq!(inputs_of(user.get_model()), sorted);
 }
 
 #[test]
@@ -1891,13 +2202,16 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
 /// Histories of the value comparison in which a loop verdict let go of cells
 /// another array took, so that evaluating the stored workbook again changed
 /// it, or in which a reload gave other values than a full evaluation in
-/// memory.
-const VALUE_HISTORIES: [u64; 12] = [
-    2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714,
+/// memory: 22794 gave a contested cell to another array after a reload, and
+/// in 23708, 25132 and 31336 an array typed since the last full evaluation
+/// ran later than a full evaluation runs it.
+const VALUE_HISTORIES: [u64; 16] = [
+    2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714, 22794, 23708,
+    25132, 31336,
 ];
 
 #[test]
-fn value_histories_with_a_loop_verdict_settle_in_one_evaluation() {
+fn value_histories_with_a_contest_or_a_loop_give_one_answer() {
     for seed in VALUE_HISTORIES {
         value_history(seed, &mut ValueCounts::default());
     }
@@ -2019,4 +2333,249 @@ fn moving_a_sheet_after_deleting_one_before_the_selected_sheet_is_one_undo_step(
     assert_eq!(order(&user), ["Sheet2", "Sheet3"]);
     user.undo().unwrap();
     assert_eq!(order(&user), ["Sheet1", "Sheet2", "Sheet3"]);
+}
+
+#[test]
+fn a_defined_name_for_a_scalar_formula_has_its_value_through_every_sheet_step_and_undo() {
+    use crate::UserModel;
+    let mut model = new_empty_model();
+    model.add_sheet("Loans").unwrap();
+    model._set("Loans!B2", "7");
+    define(&mut model, "LoanTab", "SHEET(\"Loans\")");
+    define(&mut model, "LoanCell", "INDIRECT(\"Loans!B2\")");
+    define(&mut model, "LoanTabAgain", "LoanTab");
+    define(&mut model, "Rate", "0.05");
+    model._set("A1", "=LoanTab");
+    model._set("A2", "=LoanCell");
+    model._set("A3", "=LoanTabAgain");
+    model._set("A4", "=Rate*100");
+    model._set("A5", "=LoanCell+LoanTabAgain");
+    model._set("A6", "=SHEET(LoanCell)");
+    model.evaluate();
+    let mut user = UserModel::from_model(reloaded(&model));
+    user.pause_evaluation();
+    user.evaluate();
+    let shown = |model: &Model| -> Vec<String> {
+        let sheet = model.get_sheet_index_by_name("Sheet1").unwrap();
+        (1..=6)
+            .map(|row| model._get_text_at(sheet, row, 1))
+            .collect()
+    };
+    let check = |user: &mut UserModel, what: &str, expected: [&str; 6]| {
+        let partial = user.evaluate_changed(&[]);
+        let mut cold = reloaded(user.get_model());
+        cold.evaluate();
+        let from_storage = shown(&cold);
+        assert_eq!(
+            shown(user.get_model()),
+            expected,
+            "after {what} ({partial:?})"
+        );
+        assert_eq!(from_storage, expected, "after {what}, reloaded");
+    };
+    let start = ["2", "7", "2", "5", "9", "2"];
+    check(&mut user, "opening", start);
+    user.add_sheet("Notes").unwrap();
+    check(&mut user, "adding Notes", start);
+    user.move_sheet(2, 0).unwrap();
+    check(
+        &mut user,
+        "moving Notes first",
+        ["3", "7", "3", "5", "10", "3"],
+    );
+    user.undo().unwrap();
+    check(&mut user, "undoing the move", start);
+    user.undo().unwrap();
+    check(&mut user, "undoing the add", start);
+    user.move_sheet(1, 0).unwrap();
+    check(
+        &mut user,
+        "moving Loans first",
+        ["1", "7", "1", "5", "8", "1"],
+    );
+    user.undo().unwrap();
+    check(&mut user, "undoing that move", start);
+    let gone = ["#N/A", "#REF!", "#N/A", "5", "#REF!", "#REF!"];
+    user.rename_sheet(1, "Book").unwrap();
+    check(&mut user, "renaming Loans", gone);
+    user.undo().unwrap();
+    check(&mut user, "undoing the rename", start);
+    user.redo().unwrap();
+    check(&mut user, "redoing the rename", gone);
+    user.undo().unwrap();
+    user.delete_sheet(1).unwrap();
+    check(&mut user, "deleting Loans", gone);
+    user.undo().unwrap();
+    check(&mut user, "undoing the delete", start);
+}
+
+#[test]
+fn a_name_whose_formula_uses_itself_is_a_loop() {
+    let mut model = new_empty_model();
+    define(&mut model, "Ping", "Pong+1");
+    define(&mut model, "Pong", "Ping+1");
+    model._set("A1", "=Ping");
+    model.evaluate();
+    assert_eq!(model._get_text("A1"), "#CIRC!");
+}
+
+#[test]
+fn an_omitted_lookup_value_looks_for_an_empty_cell() {
+    let mut model = new_empty_model();
+    model._set("F3", "30");
+    model._set("F4", "40");
+    model._set("F10", "100");
+    for (row, value) in [(1, "first"), (2, "second"), (9, "ninth"), (10, "tenth")] {
+        model._set(&format!("G{row}"), value);
+    }
+    model._set("A1", "=XLOOKUP(,F:F,G:G,\"fallback\")");
+    model._set("A2", "=XLOOKUP(,F:F,G:G,\"fallback\",0,-1)");
+    model._set("A3", "=XLOOKUP(,F1:F10,G1:G10,\"fallback\",0,-1)");
+    model._set("A4", "=XMATCH(,F:F)");
+    model._set("A5", "=XMATCH(,F:F,0,-1)");
+    model._set("A6", "=XLOOKUP(,F3:F4,G3:G4,\"fallback\")");
+    model._set("A7", "=XLOOKUP(,F1:F10,G1:G10)");
+    model.evaluate();
+    let found: Vec<String> = (1..=7).map(|row| model._get_text_at(0, row, 1)).collect();
+    assert_eq!(
+        found,
+        ["first", "0", "ninth", "1", "1048576", "fallback", "first"]
+    );
+}
+
+/// A workbook of rows that each filter the same columns of `Data` by their
+/// own key, the shape of a ledger's per-row summaries.
+fn rows_filtering_shared_columns() -> Model<'static> {
+    let mut model = new_empty_model();
+    model.add_sheet("Data").unwrap();
+    for row in 2..=80 {
+        model._set(&format!("Data!A{row}"), &format!("k{}", row % 7));
+        model._set(&format!("Data!B{row}"), &format!("item {row}"));
+        model._set(&format!("Data!C{row}"), &(row * 3).to_string());
+    }
+    model._set("Data!B90", "=SEQUENCE(1,1,5)");
+    for row in 1..=7 {
+        model._set(&format!("A{row}"), &format!("k{}", row - 1));
+        model._set(
+            &format!("B{row}"),
+            &"=LET(rows,Data!$A$2:$A$80=$A1,label,LAMBDA(x,y,x&\":\"&TRIM(LEFT(y,20))),wide,LEFT(Data!$B$2:$B$80,6)=\"item 1\",TRANSPOSE(VSTACK(FILTER(label(Data!$B$2:$B$80,Data!$C$2:$C$80),rows,\"none\"),FILTER(IF(wide,\"w\",\"n\"),rows,\"none\"))))".replace("$A1", &format!("$A{row}")),
+        );
+        model._set(
+            &format!("AE{row}"),
+            &format!("=SUM(FILTER(Data!C2:C80,Data!A2:A80=A{row},0))"),
+        );
+    }
+    model.evaluate();
+    model
+}
+
+#[test]
+fn rows_that_filter_the_same_columns_share_the_work_and_each_keep_their_reads() {
+    let model = rows_filtering_shared_columns();
+    assert!(
+        model.evaluation.shared.taken >= 12,
+        "taken {}",
+        model.evaluation.shared.taken
+    );
+    let row_of = |model: &Model, row: i32| -> String {
+        (2..=23)
+            .map(|column| model._get_text_at(0, row, column))
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    assert_eq!(
+        row_of(&model, 1),
+        "item 7:21|item 14:42|item 21:63|item 28:84|item 35:105|item 42:126|item 49:147|item 56:168|item 63:189|item 70:210|item 77:231|n|w|n|n|n|n|n|n|n|n|n"
+    );
+    assert_eq!(
+        model._get_text("AE2"),
+        (8..=80)
+            .filter(|row| row % 7 == 1)
+            .map(|row| row * 3)
+            .sum::<i32>()
+            .to_string()
+    );
+    let mut changed_only = reloaded(&model);
+    changed_only.evaluate();
+    for (cell, input) in [
+        ("Data!C9", "1000"),
+        ("Data!B16", "  short  "),
+        ("Data!A23", "k1"),
+        ("Data!B30", "=Data!B90#*2"),
+    ] {
+        changed_only._set(cell, input);
+        let ran = ran(&mut changed_only, &[cell]);
+        let mut cold = reloaded(&changed_only);
+        cold.evaluate();
+        assert_eq!(
+            contents(&changed_only),
+            contents(&cold),
+            "after {cell} ({ran:?})"
+        );
+    }
+    let second = row_of(&changed_only, 2);
+    assert!(second.starts_with("item 8:24|"), "{second}");
+    let third = row_of(&changed_only, 3);
+    assert!(
+        third.starts_with("item 2:6|item 9:1000|  short  :48|"),
+        "{third}"
+    );
+}
+
+#[test]
+fn an_array_spilling_into_columns_read_through_shared_work_restarts_every_reader() {
+    let mut model = new_empty_model();
+    for row in 1..=3 {
+        model._set(
+            &format!("A{row}"),
+            "=LET(cells,LEFT($E$1:$E$80,3)&\"\",SUM(--(FILTER(cells,cells<>\"\",\"\")<>\"\")))",
+        );
+    }
+    model._set("D1", "=SEQUENCE(70)");
+    model._set("E1", "=D1:D70*1");
+    model.evaluate();
+    let mut cold = reloaded(&model);
+    cold.evaluate();
+    assert_eq!(contents(&model), contents(&cold));
+    for row in 1..=3 {
+        assert_eq!(model._get_text(&format!("A{row}")), "70");
+    }
+}
+
+#[test]
+fn an_expression_that_names_cells_relative_to_its_formula_is_not_shared() {
+    let mut model = new_empty_model();
+    for row in 1..=100 {
+        model._set(&format!("A{row}"), &row.to_string());
+    }
+    for row in 1..=5 {
+        model._set(
+            &format!("B{row}"),
+            &format!("=SUM(FILTER(A{row}:A100*2,A{row}:A100>0))"),
+        );
+        model._set(
+            &format!("C{row}"),
+            "=SUM(FILTER(ROW($A$1:$A$100)*0+$A$1:$A$100,$A$1:$A$100>ROW()))",
+        );
+    }
+    model.evaluate();
+    assert_eq!(model.evaluation.shared.taken, 0);
+    assert_eq!(model._get_text("B1"), "10100");
+    assert_eq!(model._get_text("B5"), "10080");
+    assert_eq!(model._get_text("C1"), "5049");
+    assert_eq!(model._get_text("C5"), "5035");
+}
+
+/// Histories of the structural comparison with sheet moves: a sort moved a
+/// formula whose relative reference had fallen off the sheet, reading
+/// `#REF!`, to a row where it reaches a cell again, and the undo of such a
+/// sort (12011, 12191, 13845, 16907, 17027, 17057); and an undo brought back
+/// an array that read a formula another array's turn ran (29068).
+const HISTORIES_WITH_MOVES: [u64; 7] = [12011, 12191, 13845, 16907, 17027, 17057, 29068];
+
+#[test]
+fn structural_histories_with_moves_give_one_answer() {
+    for seed in HISTORIES_WITH_MOVES {
+        structural_history(seed, true, &mut StructuralCounts::default());
+    }
 }

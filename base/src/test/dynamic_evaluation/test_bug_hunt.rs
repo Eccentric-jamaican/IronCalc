@@ -448,8 +448,8 @@ fn earlier_reader_of_contended_cell_sees_winner() {
 //    2    ║ =SEQUENCE(1,2)      |              |
 //
 // A1 pulls A2 in first, so A2 spills into B2 and A1 reads it. B1, which
-// runs later, finds B2 occupied: the existing spill keeps its cells and B1
-// gets #SPILL!, even though B1 comes first in the sheet.
+// runs later, finds B2 taken and gets #SPILL!, even though B1 comes first
+// in the sheet: an array runs before every formula that reads its spill.
 #[test]
 fn existing_spill_blocks_an_anchor_earlier_in_the_sheet() {
     let mut model = new_empty_model();
@@ -466,13 +466,12 @@ fn existing_spill_blocks_an_anchor_earlier_in_the_sheet() {
     }
 }
 
-// Contention appears as an input changes between passes. The spill that
-// exists (A2:C2) keeps its cells: C1, which now wants C1:C3, gets #SPILL!
-// and A2 is untouched, even though C1 comes first in the sheet. A fresh
-// model with the same contents resolves the other way, since C1 evaluates
-// before A2 there: history is kept on purpose.
+// Contention appears as an input changes between passes. A full evaluation
+// starts with no array holding a cell, so the spill that exists (A2:C2) has
+// no claim on them: C1, first in the sheet, takes C1:C3 and A2 gets #SPILL!,
+// as in a fresh model with the same contents.
 #[test]
-fn contention_toggled_by_input_keeps_the_existing_spill() {
+fn contention_toggled_by_input_resolves_as_a_fresh_sheet_does() {
     let build = |a5: &str| {
         let mut model = new_empty_model();
         model._set("A5", a5);
@@ -481,6 +480,7 @@ fn contention_toggled_by_input_keeps_the_existing_spill() {
         model._set("D1", "=SUM(A2:C2)");
         model
     };
+    let cells = ["C1", "C2", "C3", "A2", "B2", "D1"];
 
     let mut model = build("1");
     model.evaluate();
@@ -488,22 +488,21 @@ fn contention_toggled_by_input_keeps_the_existing_spill() {
     assert_eq!(model._get_text("D1"), "6");
 
     model._set("A5", "3");
+    let mut fresh = build("3");
+    fresh.evaluate();
+    assert_eq!(
+        snapshot(&fresh, &cells),
+        ["1", "2", "3", "#SPILL!", "", "#SPILL!"]
+    );
     for _ in 0..2 {
         model.evaluate();
-        assert_eq!(model._get_text("C1"), "#SPILL!");
-        assert_eq!(model._get_text("C2"), "3");
-        assert_eq!(model._get_text("D1"), "6");
+        assert_eq!(snapshot(&model, &cells), snapshot(&fresh, &cells));
     }
 
     model._set("A5", "1");
     model.evaluate();
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("D1"), "6");
-
-    let mut fresh = build("3");
-    fresh.evaluate();
-    assert_eq!(fresh._get_text("C2"), "2");
-    assert_eq!(fresh._get_text("A2"), "#SPILL!");
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -787,13 +786,11 @@ fn snapshot(model: &Model, cells: &[&str]) -> Vec<String> {
 //    4    ║ =SEQUENCE(1,3) |         |         |
 //
 // C3 and B4 contend for C4, and C3 reads D3, which reads B4's spill cell D4.
-// With a takeover rule this was a cycle that only existed if B4 had spilled
-// first. With the existing-spill rule there is no takeover: entering B4 first,
-// B4 keeps C4 and C3 simply gets #SPILL!; on a fresh sheet C3 runs first and
-// B4 is the one blocked. Both are fixed points, and which one holds is the
-// sheet's history, as in Excel.
+// Entered one at a time, B4 spilled first; on a fresh sheet C3 runs first.
+// A full evaluation starts with no array holding a cell, so both give what
+// the fresh sheet gives: C3 takes C4 and B4 is blocked.
 #[test]
-fn contention_with_a_dependency_keeps_history() {
+fn contention_with_a_dependency_resolves_as_a_fresh_sheet_does() {
     let cells = ["B4", "C4", "D4", "C3", "C5", "D3"];
 
     let mut history = new_empty_model();
@@ -806,7 +803,6 @@ fn contention_with_a_dependency_keeps_history() {
     let after_history = snapshot(&history, &cells);
     history.evaluate();
     assert_eq!(after_history, snapshot(&history, &cells));
-    assert_eq!(after_history, ["1", "2", "3", "#SPILL!", "", "4"]);
 
     let mut fresh = new_empty_model();
     fresh._set("B4", "=SEQUENCE(1,3)");
@@ -817,6 +813,7 @@ fn contention_with_a_dependency_keeps_history() {
     fresh.evaluate();
     assert_eq!(after_fresh, snapshot(&fresh, &cells));
     assert_eq!(after_fresh, ["#SPILL!", "1", "", "0", "0", "1"]);
+    assert_eq!(after_history, after_fresh);
 }
 
 //         ║       C        |    D    |
