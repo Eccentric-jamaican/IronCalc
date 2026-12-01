@@ -656,6 +656,45 @@ pub fn formula(shift: &Shift, owner: Option<&str>, text: &str) -> Moved {
     Moved { text: out, lost }
 }
 
+/// True if the whole of `text`, with or without a leading `=`, is one
+/// reference to cells on a named sheet: `Sales!$B$2:$B$4`, `'Q1 plan'!A1`.
+/// Text that only holds such a reference among other words is not.
+pub fn is_sheet_reference(text: &str) -> bool {
+    let text = text.trim();
+    let text = text.strip_prefix('=').unwrap_or(text);
+    let reference = if let Some(quoted) = text.strip_prefix('\'') {
+        let chars: Vec<char> = quoted.chars().collect();
+        let mut at = 0;
+        let mut name_length = 0;
+        loop {
+            match chars.get(at) {
+                None => return false,
+                Some('\'') if chars.get(at + 1) == Some(&'\'') => {
+                    at += 2;
+                    name_length += 1;
+                }
+                Some('\'') => break,
+                Some(_) => {
+                    at += 1;
+                    name_length += 1;
+                }
+            }
+        }
+        if name_length == 0 || chars.get(at + 1) != Some(&'!') {
+            return false;
+        }
+        chars[at + 2..].iter().collect::<String>()
+    } else {
+        match text.split_once('!') {
+            Some((name, reference)) if !name.is_empty() && name.chars().all(is_word_char) => {
+                reference.to_string()
+            }
+            _ => return false,
+        }
+    };
+    parse_reference(&reference).is_some()
+}
+
 /// A sheet name written alone, as in `worksheetSource sheet="Data"`, after
 /// the edit: renamed, or `None` when the sheet was deleted.
 pub fn sheet_name(shift: &Shift, name: &str) -> Option<String> {

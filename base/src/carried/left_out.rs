@@ -55,9 +55,16 @@ pub fn note_text(dropped: &[Dropped]) -> Option<String> {
     Some(text)
 }
 
-/// The value of the property, when something was dropped: the lines joined,
-/// cut to what Excel keeps.
-pub fn property_value(dropped: &[Dropped]) -> Option<String> {
+/// Where the note is, as a person types it: `Sales!A1`, `'Q1 plan'!B1`.
+pub fn note_place(sheet: &str, cell: &str) -> String {
+    format!("{}!{cell}", super::refs::quoted_sheet(sheet))
+}
+
+/// The value of the property, when something was dropped: the lines joined.
+/// When they are longer than Excel keeps, the property keeps the lines that
+/// fit and says how many it left out and where the note with all of them is
+/// (`note_at`).
+pub fn property_value(dropped: &[Dropped], note_at: Option<&str>) -> Option<String> {
     let lines = lines(dropped);
     if lines.is_empty() {
         return None;
@@ -65,6 +72,21 @@ pub fn property_value(dropped: &[Dropped]) -> Option<String> {
     let all = lines.join("; ");
     if all.chars().count() <= PROPERTY_CHARACTERS {
         return Some(all);
+    }
+    for kept in (0..lines.len()).rev() {
+        let rest = lines.len() - kept;
+        let pointer = match note_at {
+            Some(place) => format!("… and {rest} more: see the note on {place}"),
+            None => format!("… and {rest} more"),
+        };
+        let value = if kept == 0 {
+            pointer
+        } else {
+            format!("{}; {pointer}", lines[..kept].join("; "))
+        };
+        if value.chars().count() <= PROPERTY_CHARACTERS {
+            return Some(value);
+        }
     }
     let mut cut: String = all.chars().take(PROPERTY_CHARACTERS - 1).collect();
     cut.push('…');
