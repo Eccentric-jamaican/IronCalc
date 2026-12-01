@@ -119,7 +119,11 @@ pub(crate) fn get_workbook_xml(
         let name = escape_xml(name);
         let local_sheet_id = if let Some(sheet_id) = defined_name.sheet_id {
             // In Excel the localSheetId is actually the index of the sheet.
-            let excel_local_sheet_id = sheet_id_to_sheet_index.get(&sheet_id).unwrap();
+            // A name that belongs to a sheet the workbook no longer has is
+            // left out: no formula can reach it.
+            let Some(excel_local_sheet_id) = sheet_id_to_sheet_index.get(&sheet_id) else {
+                continue;
+            };
             format!(" localSheetId=\"{excel_local_sheet_id}\"")
         } else {
             "".to_string()

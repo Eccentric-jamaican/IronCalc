@@ -32,20 +32,19 @@ impl Workbook {
     pub fn get_defined_names_with_scope(&self) -> Vec<DefinedNameS> {
         let sheet_id_index: Vec<u32> = self.worksheets.iter().map(|s| s.sheet_id).collect();
 
+        // A name that belongs to a sheet the workbook no longer has is left
+        // out: it is not a workbook-wide name.
         let defined_names = self
             .defined_names
             .iter()
-            .map(|dn| {
-                let index = dn
-                    .sheet_id
-                    .and_then(|sheet_id| {
-                        // returns an Option<usize>
-                        sheet_id_index.iter().position(|&x| x == sheet_id)
-                    })
-                    // convert Option<usize> to Option<u32>
-                    .map(|pos| pos as u32);
-
-                (dn.name.clone(), index, dn.formula.clone())
+            .filter_map(|dn| {
+                let index = match dn.sheet_id {
+                    Some(sheet_id) => {
+                        Some(sheet_id_index.iter().position(|&x| x == sheet_id)? as u32)
+                    }
+                    None => None,
+                };
+                Some((dn.name.clone(), index, dn.formula.clone()))
             })
             .collect::<Vec<_>>();
         defined_names

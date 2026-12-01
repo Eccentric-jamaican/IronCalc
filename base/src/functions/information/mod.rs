@@ -297,6 +297,7 @@ impl<'a> Model<'a> {
                             };
                         }
                         ParsedDefinedName::InvalidDefinedNameFormula
+                        | ParsedDefinedName::ErrorValue(_)
                         | ParsedDefinedName::LambdaDefinition(..) => {
                             return CalcResult::Error {
                                 error: Error::ERROR,
