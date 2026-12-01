@@ -1038,7 +1038,6 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let mut sheet_steps_incremental = 0;
     let mut sheet_steps_with_record = 0;
     let mut sorts = 0;
-    let mut inputs_unchecked = 0;
     for seed in range {
         let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mode = match seed % 4 {
@@ -1071,11 +1070,6 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 .filter(|text| !text.ends_with('='))
                 .collect::<Vec<_>>()
         )];
-        // A rename onto a name that a formula already used makes that formula
-        // read the renamed sheet, and undoing the rename writes the old name
-        // into it, since the stored text is rewritten in place. Undo then no
-        // longer brings back every input, for the rest of the history.
-        let mut renamed_onto_a_named_sheet = false;
         let mut undo_stack: Vec<(Vec<String>, usize)> = Vec::new();
         let mut redo_stack: Vec<(Vec<String>, usize)> = Vec::new();
         for step_number in 0..30 {
@@ -1187,15 +1181,6 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     let done = apply(&mut changed_only);
                     let mirrored = apply(&mut everything_model);
                     assert_eq!(done, mirrored, "seed {seed}: {step:?}");
-                    if let (SheetStep::Rename(_, name), Ok(1)) = (sheet_step, &done) {
-                        let named = format!("{}!", name.to_uppercase());
-                        if before_inputs
-                            .iter()
-                            .any(|input| input.to_uppercase().contains(&named))
-                        {
-                            renamed_onto_a_named_sheet = true;
-                        }
-                    }
                     if let Ok(undos @ 1..) = done {
                         sheet_done = true;
                         sheet_steps += 1;
@@ -1249,7 +1234,6 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     everything_model.pause_evaluation();
                     undo_stack.clear();
                     redo_stack.clear();
-                    renamed_onto_a_named_sheet = false;
                 }
             }
             history.push(format!("step {step_number}: {step:?}"));
@@ -1316,10 +1300,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 "seed {seed}, step {step_number}: spill cells no array covers: {orphans:?}\n{}",
                 history.join("\n")
             );
-            if renamed_onto_a_named_sheet && expected_inputs.is_some() {
-                inputs_unchecked += 1;
-            }
-            if let Some(expected_inputs) = expected_inputs.filter(|_| !renamed_onto_a_named_sheet) {
+            if let Some(expected_inputs) = expected_inputs {
                 let now = inputs_of(changed_only.get_model());
                 assert!(
                     now == expected_inputs,
@@ -1331,7 +1312,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         }
     }
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {inputs_unchecked} undos and redos not checked for inputs after a rename onto a name a formula used; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
     assert!(
