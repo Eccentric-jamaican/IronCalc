@@ -1818,3 +1818,16 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
         assert_eq!(user.get_model()._get_text("C1"), "6");
     }
 }
+
+/// Histories of the value comparison in which a loop verdict let go of cells
+/// another array took, so that evaluating the stored workbook again changed
+/// it, or in which a reload gave other values than a full evaluation in
+/// memory.
+const VALUE_HISTORIES: [u64; 10] = [2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19658];
+
+#[test]
+fn value_histories_with_a_loop_verdict_settle_in_one_evaluation() {
+    for seed in VALUE_HISTORIES {
+        value_history(seed, &mut ValueCounts::default());
+    }
+}
