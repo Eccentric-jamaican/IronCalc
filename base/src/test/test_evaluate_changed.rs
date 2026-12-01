@@ -1494,3 +1494,56 @@ fn a_name_or_lambda_that_asks_about_the_sheets_runs_again_after_every_sheet_chan
         true,
     );
 }
+
+/// The inputs of every sheet and the formulas of every defined name.
+fn inputs_and_names(model: &Model) -> (Vec<String>, Vec<(String, Option<u32>, String)>) {
+    (inputs_of(model), model.get_defined_name_list())
+}
+
+#[test]
+fn undoing_a_rename_brings_back_each_formula_as_it_was() {
+    use crate::UserModel;
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model._set("Sheet2!A1", "5");
+    model._set("Sheet2!B1", "7");
+    model._set("A1", "=Three!A1");
+    model._set("A2", "=SUM(Three!A1:B1)+Sheet2!B1");
+    model._set("A3", "=Later");
+    model._set("A4", "=Sheet2!A1");
+    model
+        .new_defined_name("Later", None, "=Three!$B$1")
+        .unwrap();
+    model.evaluate();
+    let before = inputs_and_names(&model);
+    let mut user = UserModel::from_model(reloaded(&model));
+    user.pause_evaluation();
+    user.evaluate();
+    user.rename_sheet(1, "Three").unwrap();
+    let queue = user.flush_send_queue();
+    user.evaluate_changed(&[]);
+    assert_eq!(user.get_model()._get_text("A1"), "5");
+    assert_eq!(user.get_model()._get_text("A3"), "7");
+    let renamed = inputs_and_names(user.get_model());
+    user.undo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(inputs_and_names(user.get_model()), before);
+    for cell in ["A1", "A3"] {
+        assert_eq!(user.get_model()._get_text(cell), "#REF!", "{cell}");
+    }
+    assert_eq!(user.get_model()._get_text("A2"), "#REF!");
+    assert_eq!(user.get_model()._get_text("A4"), "5");
+    user.redo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(inputs_and_names(user.get_model()), renamed);
+    assert_eq!(user.get_model()._get_text("A1"), "5");
+
+    let mut other = UserModel::from_model(reloaded(&model));
+    other.apply_external_diffs(&queue).unwrap();
+    assert_eq!(inputs_and_names(other.get_model()), renamed);
+    other
+        .apply_external_diffs(&UserModel::invert_diffs(&queue).unwrap())
+        .unwrap();
+    assert_eq!(inputs_and_names(other.get_model()), before);
+    assert_eq!(other.get_model()._get_text("A1"), "#REF!");
+}
