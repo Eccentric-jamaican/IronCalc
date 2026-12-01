@@ -269,8 +269,15 @@ impl<'a> Model<'a> {
                 },
                 _ => arg,
             };
+            let value = match self.named_cell(arg) {
+                Some(reference) => CalcResult::Range {
+                    left: reference,
+                    right: reference,
+                },
+                None => self.evaluate_node_in_context(arg, cell),
+            };
 
-            match self.evaluate_node_in_context(arg, cell) {
+            match value {
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return CalcResult::new_error(
@@ -468,7 +475,13 @@ impl<'a> Model<'a> {
                 },
                 _ => arg,
             };
-            let cell_value = self.evaluate_node_in_context(arg, cell);
+            let cell_value = match self.named_cell(arg) {
+                Some(reference) => CalcResult::Range {
+                    left: reference,
+                    right: reference,
+                },
+                None => self.evaluate_node_in_context(arg, cell),
+            };
 
             match cell_value {
                 CalcResult::Range { left, right } => {
