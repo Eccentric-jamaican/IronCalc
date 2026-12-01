@@ -1422,3 +1422,75 @@ fn a_structural_edit_that_most_formulas_read_evaluates_everything() {
     assert_eq!(ran(&mut model, &[]), None);
     assert_eq!(model._get_text("B7"), "15");
 }
+
+/// Applies each of `steps` to `model`, then undoes them all and redoes them
+/// all, and after every one compares an evaluation of changed cells with a
+/// full evaluation of the stored workbook. `incremental` says whether each
+/// step must be evaluated without falling back to a full evaluation.
+fn sheet_steps_evaluate_as_everything_does(
+    model: &Model,
+    steps: &[(&str, fn(&mut crate::UserModel) -> Result<(), String>)],
+    incremental: bool,
+) {
+    use crate::UserModel;
+    let mut user = UserModel::from_model(reloaded(model));
+    user.pause_evaluation();
+    user.evaluate();
+    let check = |user: &mut UserModel, what: &str| {
+        let partial = user.evaluate_changed(&[]);
+        let mut cold = reloaded(user.get_model());
+        cold.evaluate();
+        assert_eq!(
+            contents(user.get_model()),
+            contents(&cold),
+            "after {what}, evaluating changed cells ({partial:?}) differs from evaluating everything"
+        );
+        if incremental {
+            assert!(partial.is_some(), "{what} evaluated everything");
+        }
+    };
+    for (name, step) in steps {
+        step(&mut user).unwrap();
+        check(&mut user, name);
+    }
+    for (name, _) in steps.iter().rev() {
+        user.undo().unwrap();
+        check(&mut user, &format!("undoing {name}"));
+    }
+    for (name, _) in steps {
+        user.redo().unwrap();
+        check(&mut user, &format!("redoing {name}"));
+    }
+}
+
+#[test]
+fn a_name_or_lambda_that_asks_about_the_sheets_runs_again_after_every_sheet_change() {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model
+        .new_defined_name("TabCount", None, "=LAMBDA(x,SHEETS()+x)")
+        .unwrap();
+    model.new_defined_name("Tabs", None, "=TabCount(0)").unwrap();
+    model
+        .new_defined_name("Place", None, "=SHEET(Sheet2!A1)")
+        .unwrap();
+    model
+        .new_defined_name("Spot", None, "=INDIRECT(\"Data!A1\")")
+        .unwrap();
+    model._set("A1", "=TabCount(0)");
+    model._set("A2", "=SHEETS()");
+    model._set("A3", "=Tabs");
+    model._set("A4", "=Place");
+    model._set("A5", "=Spot");
+    model._set("A6", "=Tabs*10+Place");
+    model.evaluate();
+    sheet_steps_evaluate_as_everything_does(
+        &model,
+        &[
+            ("adding Data", |user| user.add_sheet("Data")),
+            ("renaming Sheet2", |user| user.rename_sheet(1, "Other")),
+            ("deleting Data", |user| user.delete_sheet(2)),
+        ],
+        true,
+    );
+}
