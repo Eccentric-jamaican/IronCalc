@@ -93,6 +93,20 @@ pub struct CarriedText {
     pub dropped: Vec<Dropped>,
 }
 
+impl CarriedText {
+    /// As JSON, the form a [crate::user_model::history::Diff] holds it in.
+    pub(crate) fn to_diff_text(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| format!("carried pieces as JSON: {error}"))
+    }
+
+    /// Back from the form a [crate::user_model::history::Diff] holds it in.
+    pub(crate) fn from_diff_text(text: &str) -> Result<Box<CarriedText>, String> {
+        serde_json::from_str(text)
+            .map(Box::new)
+            .map_err(|error| format!("carried pieces from JSON: {error}"))
+    }
+}
+
 /// An XML part, by its path in the package without a leading slash.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct TextPart {

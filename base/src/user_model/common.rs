@@ -763,9 +763,10 @@ impl<'a> UserModel<'a> {
         let named = [new_name.to_uppercase()];
         let mut diffs = Vec::new();
         if *self.model.workbook.carried.text != carried {
+            let text = carried.to_diff_text()?;
             diffs.push(Diff::SetCarried {
-                old_value: Box::new(carried.clone()),
-                new_value: Box::new(carried),
+                old_value: text.clone(),
+                new_value: text,
             });
         }
         let names_kept = anchors_before.defined_names == self.model.workbook.defined_names

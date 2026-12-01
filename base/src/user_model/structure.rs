@@ -341,9 +341,10 @@ impl UserModel<'_> {
             });
         }
         if *self.model.workbook.carried.text != carried {
+            let text = carried.to_diff_text()?;
             diffs.push(Diff::SetCarried {
-                old_value: Box::new(carried.clone()),
-                new_value: Box::new(carried),
+                old_value: text.clone(),
+                new_value: text,
             });
         }
         Ok(diffs)

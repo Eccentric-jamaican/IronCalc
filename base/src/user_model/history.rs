@@ -3,7 +3,6 @@ use std::collections::HashMap;
 use bitcode::{Decode, Encode};
 
 use crate::{
-    carried::CarriedText,
     cf_types::{CfRule, ConditionalFormatting},
     types::{
         Cell, Col, Color, Comment, DefinedName, Link, MergedCell, Row, SheetState, Style,
@@ -398,9 +397,13 @@ pub(crate) enum Diff {
     /// Structural edits push it with `old_value == new_value`, as they do
     /// `SetWorkbookAnchors`, so that undo brings back what they moved or
     /// dropped exactly.
+    ///
+    /// The values are [crate::carried::CarriedText] as JSON. Held as structs, they made the
+    /// bitcode decoder of every list of diffs build a column for each
+    /// carried field, and decoding a queue needed more than 1.5 MB of stack.
     SetCarried {
-        old_value: Box<CarriedText>,
-        new_value: Box<CarriedText>,
+        old_value: String,
+        new_value: String,
     },
 }
 
