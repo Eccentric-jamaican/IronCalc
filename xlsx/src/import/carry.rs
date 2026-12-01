@@ -622,6 +622,9 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
                         sheet.vml_shapes = shapes;
                         sheet.vml_attributes = attributes;
                     }
+                    if !sheet.vml_shapes.is_empty() {
+                        sheet.vml_rels = read_rels(archive, &rel.target);
+                    }
                 }
                 _ => {
                     let new_id = format!("cr{}", renamed_here.len() + 1);

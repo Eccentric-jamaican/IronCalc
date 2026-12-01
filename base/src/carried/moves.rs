@@ -598,10 +598,6 @@ impl CarriedText {
     /// be moved, and records what it dropped. `names` gives the name of each
     /// worksheet by `sheet_id` as it was before the edit.
     pub fn shift(&mut self, shift: &Shift, names: &BTreeMap<u32, String>) -> Vec<Dropped> {
-        if self.is_bare() {
-            return Vec::new();
-        }
-        let mut dropped = Vec::new();
         if let Shift::DeleteSheet { name } = shift {
             let gone: Vec<u32> = names
                 .iter()
@@ -610,6 +606,10 @@ impl CarriedText {
                 .collect();
             self.sheets.retain(|sheet| !gone.contains(&sheet.sheet_id));
         }
+        if self.is_bare() {
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
         let owners = owners(self, names);
         for sheet in &mut self.sheets {
             let Some(owner) = names.get(&sheet.sheet_id) else {
