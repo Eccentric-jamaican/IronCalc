@@ -722,10 +722,41 @@ impl<'a> UserModel<'a> {
         let old_data = Box::new(worksheet.clone());
         let before = self.before_structural(Structural::DeleteSheet { index: sheet })?;
         let sheet_count = self.model.workbook.worksheets.len() as u32;
+        let texts_before: Vec<(u32, Vec<String>)> = self
+            .model
+            .workbook
+            .worksheets
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index as u32 != sheet)
+            .map(|(index, worksheet)| (index as u32, worksheet.shared_formulas.clone()))
+            .collect();
 
         self.model.delete_sheet_unevaluated(sheet)?;
 
         let mut diff_list = self.restore_diffs(before)?;
+        let mut texts = Vec::new();
+        for ((index, before), worksheet) in texts_before
+            .into_iter()
+            .zip(&self.model.workbook.worksheets)
+        {
+            for (position, (was, now)) in before
+                .into_iter()
+                .zip(&worksheet.shared_formulas)
+                .enumerate()
+            {
+                if was != *now {
+                    texts.push(SavedText {
+                        sheet: index,
+                        index: position as i32,
+                        text: was,
+                    });
+                }
+            }
+        }
+        if !texts.is_empty() {
+            diff_list.push(Diff::RestoreFormulaTexts { texts });
+        }
         diff_list.push(Diff::DeleteSheet { sheet, old_data });
         self.push_diff_list(diff_list);
 

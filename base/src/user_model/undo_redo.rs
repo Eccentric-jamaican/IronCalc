@@ -319,7 +319,7 @@ impl<'a> UserModel<'a> {
                 } => self.model.set_frozen_columns(*sheet, *old_value)?,
                 Diff::NewSheet { index, name: _ } => {
                     needs_evaluation = true;
-                    self.model.delete_sheet_unevaluated(*index)?;
+                    self.model.remove_added_sheet_unevaluated(*index)?;
                     if *index > 0 {
                         self.set_selected_sheet(*index - 1)?;
                     }
@@ -337,7 +337,7 @@ impl<'a> UserModel<'a> {
                         .workbook
                         .defined_names
                         .retain(|dn| dn.sheet_id != Some(new_sheet_id));
-                    self.model.delete_sheet(*new_index)?;
+                    self.model.remove_added_sheet_unevaluated(*new_index)?;
                     self.set_selected_sheet(*source_index)?;
                 }
                 Diff::RenameSheet {

@@ -1292,6 +1292,71 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
     }
 }
 
+/// Replaces every reference to the missing sheet `name` (a reference the
+/// parser could not tie to a sheet because that sheet was just deleted) with
+/// `#REF!`, as Excel does when a sheet is deleted. Says whether it replaced
+/// any.
+pub(crate) fn cut_sheet_in_node(node: &mut Node, name: &str) -> bool {
+    let to_missing = match node {
+        Node::WrongReferenceKind {
+            sheet_name: Some(sheet),
+            ..
+        }
+        | Node::WrongRangeKind {
+            sheet_name: Some(sheet),
+            ..
+        } => sheet.to_uppercase() == name.to_uppercase(),
+        _ => false,
+    };
+    if to_missing {
+        *node = Node::ErrorKind(crate::expressions::token::Error::REF);
+        return true;
+    }
+    let mut cut = false;
+    match node {
+        Node::OpRangeKind { left, right }
+        | Node::OpConcatenateKind { left, right }
+        | Node::OpSumKind { left, right, .. }
+        | Node::OpProductKind { left, right, .. }
+        | Node::OpPowerKind { left, right }
+        | Node::CompareKind { left, right, .. } => {
+            cut |= cut_sheet_in_node(left, name);
+            cut |= cut_sheet_in_node(right, name);
+        }
+        Node::FunctionKind { args, .. } | Node::NamedFunctionKind { args, .. } => {
+            for arg in args {
+                cut |= cut_sheet_in_node(arg, name);
+            }
+        }
+        Node::UnaryKind { right, .. } => cut |= cut_sheet_in_node(right, name),
+        Node::ImplicitIntersection { child, .. } | Node::SpillRangeOperator { child } => {
+            cut |= cut_sheet_in_node(child, name)
+        }
+        Node::LambdaDefKind { body, .. } => cut |= cut_sheet_in_node(body, name),
+        Node::LambdaCallKind { lambda, args } => {
+            cut |= cut_sheet_in_node(lambda, name);
+            for arg in args {
+                cut |= cut_sheet_in_node(arg, name);
+            }
+        }
+        Node::BooleanKind(_)
+        | Node::NumberKind(_)
+        | Node::StringKind(_)
+        | Node::ErrorKind(_)
+        | Node::ParseErrorKind { .. }
+        | Node::ArrayKind(_)
+        | Node::DefinedNameKind(_)
+        | Node::TableNameKind(_)
+        | Node::NamedVariableKind { .. }
+        | Node::EmptyArgKind
+        | Node::ReferenceKind { .. }
+        | Node::RangeKind { .. }
+        | Node::WrongReferenceKind { .. }
+        | Node::WrongRangeKind { .. } => {}
+    }
+    cut
+}
+
 pub(crate) fn rename_defined_name_in_node(
     node: &mut Node,
     name: &str,
