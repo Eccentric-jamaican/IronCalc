@@ -608,6 +608,7 @@ impl CarriedText {
     /// be moved, and records what it dropped. `names` gives the name of each
     /// worksheet by `sheet_id` as it was before the edit.
     pub fn shift(&mut self, shift: &Shift, names: &BTreeMap<u32, String>) -> Vec<Dropped> {
+        let owned_before = owners(self, names);
         if let Shift::DeleteSheet { name } = shift {
             let gone: Vec<u32> = names
                 .iter()
@@ -740,6 +741,15 @@ impl CarriedText {
             if !targeted.contains(&part.path) {
                 continue;
             }
+            let on_deleted_sheet = match shift {
+                Shift::DeleteSheet { name } => owned_before
+                    .get(&part.path)
+                    .is_some_and(|owner| same_sheet(owner, name)),
+                _ => false,
+            };
+            if on_deleted_sheet {
+                continue;
+            }
             let owner = owners.get(&part.path).map(String::as_str);
             let Ok(mut document) = xml::parse_document(&part.xml) else {
                 continue;
@@ -776,7 +786,6 @@ impl CarriedText {
                 }
                 PIVOT_CACHE => {
                     let mut lost = false;
-                    let mut source_sheet = None;
                     document.root.walk_mut(&mut |element| {
                         if element.local() != "worksheetSource" {
                             return;
@@ -784,7 +793,6 @@ impl CarriedText {
                         let Some(sheet) = element.get("sheet").map(str::to_string) else {
                             return;
                         };
-                        source_sheet = Some(sheet.clone());
                         match refs::sheet_name(shift, &sheet) {
                             None => lost = true,
                             Some(renamed) => {
@@ -802,11 +810,6 @@ impl CarriedText {
                     });
                     if lost {
                         gone_parts.insert(part.path.clone());
-                        dropped.push(Dropped {
-                            sheet: source_sheet,
-                            what: "the data of a pivot table".to_string(),
-                            why: "the cells it summed were deleted".to_string(),
-                        });
                         continue;
                     }
                 }
