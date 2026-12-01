@@ -448,6 +448,15 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
             props("2A3B4C5D-6E7F-4081-9A2B-3C4D5E6F7A8B"),
         ),
         (
+            "customXml/item4.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><owner region=\"Sales\"><department>Sales</department><memo>Totals are on Sales!B2 and below</memo></owner>".to_string(),
+        ),
+        ("customXml/_rels/item4.xml.rels", item_rels("itemProps4.xml")),
+        (
+            "customXml/itemProps4.xml",
+            props("3B4C5D6E-7F80-4192-8B3C-4D5E6F7A8B9C"),
+        ),
+        (
             "xl/tables/tableSingleCells1.xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <singleXmlCells xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
@@ -472,7 +481,8 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
                     "</Relationships>",
                     "<Relationship Id=\"rId91\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item1.xml\"/>\
 <Relationship Id=\"rId92\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item2.xml\"/>\
-<Relationship Id=\"rId93\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item3.xml\"/></Relationships>",
+<Relationship Id=\"rId93\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item3.xml\"/>\
+<Relationship Id=\"rId94\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item4.xml\"/></Relationships>",
                 )
                 .into_bytes(),
             "xl/worksheets/_rels/sheet1.xml.rels" => text
@@ -487,6 +497,7 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
                     "<Override PartName=\"/customXml/itemProps1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/customXml/itemProps2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/customXml/itemProps3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/customXml/itemProps4.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/xl/tables/tableSingleCells1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml\"/></Types>",
                 )
                 .into_bytes(),
@@ -520,7 +531,8 @@ fn custom_xml_naming_moved_cells_is_dropped_with_a_notice_and_xml_mapped_cells_m
         [
             "customXml/item1.xml",
             "customXml/item2.xml",
-            "customXml/item3.xml"
+            "customXml/item3.xml",
+            "customXml/item4.xml"
         ]
     );
     no_dangling_relationships(&untouched);
@@ -529,7 +541,15 @@ fn custom_xml_naming_moved_cells_is_dropped_with_a_notice_and_xml_mapped_cells_m
     let moved = written(model.get_model());
     assert_eq!(
         custom_items(&moved),
-        ["customXml/item2.xml", "customXml/item3.xml"]
+        [
+            "customXml/item2.xml",
+            "customXml/item3.xml",
+            "customXml/item4.xml"
+        ]
+    );
+    assert_eq!(
+        part(&moved, "customXml/item4.xml"),
+        part(&untouched, "customXml/item4.xml")
     );
     assert!(part(&moved, "customXml/itemProps1.xml").is_none());
     let cells = part(&moved, "xl/tables/tableSingleCells1.xml").unwrap();
@@ -580,7 +600,14 @@ fn custom_xml_naming_moved_cells_is_dropped_with_a_notice_and_xml_mapped_cells_m
 
     model.rename_sheet(0, "Revenue").unwrap();
     let renamed = written(model.get_model());
-    assert_eq!(custom_items(&renamed), ["customXml/item2.xml"]);
+    assert_eq!(
+        custom_items(&renamed),
+        ["customXml/item2.xml", "customXml/item4.xml"]
+    );
+    assert_eq!(
+        part(&renamed, "customXml/item4.xml"),
+        part(&untouched, "customXml/item4.xml")
+    );
     no_dangling_relationships(&renamed);
 }
 
@@ -706,4 +733,42 @@ fn the_dropped_property_keeps_the_prefixes_and_properties_a_file_already_has() {
     let custom = part(&again, "docProps/custom.xml").unwrap();
     assert!(custom.contains("name=\"Region\""), "{custom}");
     assert!(!custom.contains("Left out by Standard Store"), "{custom}");
+}
+
+fn custom_property(custom: &str) -> String {
+    let start = custom.find("name=\"Left out by Standard Store\"").unwrap();
+    let value = &custom[start..];
+    let open = value.find("lpwstr>").unwrap() + "lpwstr>".len();
+    let close = value[open..].find("</").unwrap();
+    value[open..open + close].to_string()
+}
+
+#[test]
+fn a_cut_property_says_where_the_note_with_every_drop_is() {
+    let mut model = opened(CARRY);
+    model.workbook.carried.text.dropped = (1..=12)
+        .map(|index| ironcalc_base::carried::Dropped {
+            sheet: Some("Sales".to_string()),
+            what: format!("data validation rule number {index} on B{index}"),
+            why: "the cells it checked were deleted".to_string(),
+        })
+        .collect();
+    let download = written(&model);
+    let custom = part(&download, "docProps/custom.xml").unwrap();
+    let property = custom_property(&custom);
+    assert!(property.chars().count() <= 255, "{property}");
+    assert!(
+        property.ends_with("… and 10 more: see the note on Sales!A1"),
+        "{property}"
+    );
+    let notes = report_notes(&download);
+    assert_eq!(notes.len(), 1);
+    for index in 1..=12 {
+        assert!(
+            notes[0].contains(&format!(
+                "- data validation rule number {index} on B{index} on Sales: the cells it checked were deleted"
+            )),
+            "{index} {notes:?}"
+        );
+    }
 }
