@@ -1754,3 +1754,53 @@ fn sorting_rows_by_moving_them_gives_what_writing_them_again_gives() {
     assert!(moved.sort_rows(0, 4, 5, 6, &[5, 4]).is_err());
     assert_eq!(inputs_of(moved.get_model()), sorted);
 }
+
+#[test]
+fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanwhile() {
+    use crate::UserModel;
+    let mut start = new_empty_model();
+    start.add_sheet("Data").unwrap();
+    for row in 1..=20 {
+        start._set(&format!("Data!A{row}"), &row.to_string());
+        start._set(&format!("Data!B{row}"), &format!("=A{row}*2"));
+    }
+    start._set("Data!C1", "=Sheet1!A1+1");
+    start._set("Data!C2", "=SEQUENCE(3)");
+    start._set("Data!D1", "=SUM(C2#)+Sheet1!B1");
+    start._set("A1", "5");
+    start._set("B1", "1");
+    start._set("C1", "=Data!B3");
+    start.evaluate();
+    for edit in ["", "A1", "B1"] {
+        let mut user = UserModel::from_model(reloaded(&start));
+        user.pause_evaluation();
+        user.evaluate();
+        user.delete_sheet(1).unwrap();
+        user.evaluate_changed(&[]);
+        assert_eq!(user.get_model()._get_text("C1"), "#REF!");
+        let mut cells = Vec::new();
+        if !edit.is_empty() {
+            user.set_user_input(0, 1, if edit == "A1" { 1 } else { 2 }, "9")
+                .unwrap();
+            cells.push(user.get_model()._parse_reference(edit));
+        }
+        user.evaluate_changed(&cells);
+        user.undo().unwrap();
+        let ran = user.evaluate_changed(&[]).unwrap();
+        let ran_on_data: Vec<(i32, i32)> = ran
+            .iter()
+            .filter(|cell| cell.sheet == 1)
+            .map(|cell| (cell.row, cell.column))
+            .collect();
+        assert!(
+            !ran_on_data.iter().any(|(_, column)| *column == 2),
+            "after an edit of {edit:?} the formulas reading only their own sheet ran again: {ran_on_data:?}"
+        );
+        assert_eq!(ran_on_data.contains(&(1, 3)), edit == "A1", "{edit:?}");
+        assert_eq!(ran_on_data.contains(&(1, 4)), edit == "B1", "{edit:?}");
+        let mut cold = reloaded(user.get_model());
+        cold.evaluate();
+        assert_eq!(contents(user.get_model()), contents(&cold), "{edit:?}");
+        assert_eq!(user.get_model()._get_text("C1"), "6");
+    }
+}
