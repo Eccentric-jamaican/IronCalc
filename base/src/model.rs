@@ -105,7 +105,10 @@ pub(crate) enum ParsedDefinedName {
     RangeReference(Range),
     /// `=LAMBDA(params..., body)`
     LambdaDefinition(Vec<NamedVariable>, Node),
-    /// `=SomethingElse`
+    /// Any other formula, such as `=SHEET("Loans")`, `=INDIRECT("Loans!B2")`,
+    /// another name or a constant: a use of the name evaluates it there.
+    Formula(Node),
+    /// A formula that does not parse
     InvalidDefinedNameFormula,
 }
 
@@ -1308,13 +1311,14 @@ impl<'a> Model<'a> {
         }
         self.note_spill_area(anchor, width, height);
 
-        // Is the area free? Another array's spill cell blocks, whichever anchor
-        // came first in the sheet: the spill that exists keeps its cells, as in
-        // Excel, and the newcomer gets #SPILL! until it goes away. Such cells
-        // are recorded as seen occupied, since removing them later in the pass
-        // would change this outcome. Between two arrays that newly want the
-        // same cell, the one that runs first gets it: natural order, as a full
-        // evaluation learns it.
+        // Is the area free? A full evaluation starts with no dynamic array
+        // holding any cell, so another dynamic array's spill cell here was
+        // taken earlier in this pass. From natural order the array that ran
+        // first keeps it and this one gets #SPILL! (`Model::contests_a_cell`
+        // says when the pass cannot decide that). Such cells are recorded as
+        // seen occupied, since removing them later in the pass would change
+        // this outcome. The cells of a CSE array never move: they block for
+        // good, as values do.
         let mut blocked_for_good = false;
         let mut occupied_by_other_spills = Vec::new();
         {
@@ -1331,7 +1335,15 @@ impl<'a> Model<'a> {
                     match worksheet.cell(r, c).as_deref() {
                         None | Some(Cell::EmptyCell { .. }) => {}
                         Some(Cell::SpillCell { a, .. }) if *a == (row, column) => {}
-                        Some(Cell::SpillCell { .. }) => {
+                        Some(Cell::SpillCell { a, .. })
+                            if matches!(
+                                worksheet.cell(a.0, a.1).as_deref(),
+                                Some(Cell::ArrayFormula {
+                                    kind: ArrayKind::Dynamic,
+                                    ..
+                                })
+                            ) =>
+                        {
                             occupied_by_other_spills.push(CellReferenceIndex {
                                 sheet,
                                 row: r,
@@ -1349,8 +1361,8 @@ impl<'a> Model<'a> {
             .collect();
         // An array whose area covers a cell it read is on a loop, whether or
         // not another array's spill blocks it: which arrays hold cells depends
-        // on what an earlier evaluation left. Cells no array can give up
-        // block it for good, and then it never writes what it read.
+        // on the order they ran in. Cells no array can give up block it for
+        // good, and then it never writes what it read.
         if !blocked_for_good
             && self.spill_feeds_its_anchor(anchor, &writes, !occupied_by_other_spills.is_empty())
         {
@@ -1360,7 +1372,7 @@ impl<'a> Model<'a> {
             return Ok(Some(circular_reference(anchor)));
         }
         let blocked = blocked_for_good || !occupied_by_other_spills.is_empty();
-        if self.gives_up_on_a_cell_taken_in_this_pass(anchor, &occupied_by_other_spills) {
+        if self.contests_a_cell(anchor, &occupied_by_other_spills) {
             return Ok(None);
         }
         for position in occupied_by_other_spills {

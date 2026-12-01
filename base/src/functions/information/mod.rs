@@ -262,6 +262,7 @@ impl<'a> Model<'a> {
                 if let Some(defined_name) = self
                     .parsed_defined_names
                     .get(&(*scope, name.to_lowercase()))
+                    .cloned()
                 {
                     match defined_name {
                         ParsedDefinedName::CellReference(reference) => {

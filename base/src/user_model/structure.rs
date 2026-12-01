@@ -423,7 +423,9 @@ impl UserModel<'_> {
     /// recording it. When undo or redo `replay` a sort, an array may have
     /// spilled into the rows since: its spill cells count as empty, so a row
     /// moved onto one takes its place, and the array runs again in the next
-    /// evaluation, as it does when undo writes a cell back over its spill.
+    /// evaluation, as it does when undo writes a cell back over its spill. So
+    /// does a dynamic array in the rows whose spill reaches out of its row
+    /// since: its spill cells go, and it spills again where its row lands.
     pub(crate) fn permute_rows(
         &mut self,
         sheet: u32,

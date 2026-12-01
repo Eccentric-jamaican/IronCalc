@@ -19,13 +19,12 @@
 //!   cycle among the facts. An anchor whose own inputs read its area is
 //!   circular for the rest of the pass, and stores `#CIRC!` instead of
 //!   spilling; an array that later writes what it read restarts the pass.
-//! * Spill cells left by a previous evaluation are never read as values
-//!   before their anchor has run in the current pass; they still block other
-//!   arrays, which is how the array that spilled first keeps its cells. The
-//!   one thing they cannot do is stand in for the anchor's output: when an
-//!   anchor gives them up and only its own inputs were blocked by them, they
-//!   were history, not a dependency. They are dropped for the rest of the
-//!   evaluation and the pass starts again without them.
+//! * A full evaluation first removes every dynamic array's spill cells, so it
+//!   starts from the formulas and values alone. Which array gets a cell two
+//!   of them want, and which cells of a loop store `#CIRC!`, is decided from
+//!   there by natural order, whatever an earlier evaluation left. An
+//!   evaluation of changed cells that meets such a decision leaves it to a
+//!   full evaluation.
 //!
 //! * The recursion is bounded, in formulas and in stack. When it would go
 //!   deeper it **unwinds**: the formulas in progress end without storing
@@ -34,8 +33,8 @@
 //!   as it takes. A long chain of formulas therefore costs memory and about
 //!   one extra run per cell instead of overflowing the stack of the thread.
 //!
-//! The order of the anchors survives across evaluations, so a sheet that
-//! needed restarts once evaluates in a single pass afterwards.
+//! A full evaluation always starts from natural order. The order its restarts
+//! arrive at survives for the evaluations of changed cells that follow.
 //!
 //! Nothing here depends on the order in which cells are visited, only the
 //! amount of work does.
@@ -379,8 +378,14 @@ pub(crate) struct KeptSheet {
 /// branch of an `IF` that ran.
 #[derive(Default, Debug)]
 pub(crate) struct Dependencies {
-    /// Whether every formula's reads are on record: set by a full evaluation,
-    /// cleared by anything that moves cells or changes names.
+    /// Whether every formula's reads are on record: set by a full evaluation
+    /// that met no loop and no contest, cleared by anything that moves cells
+    /// or changes names. Which cells of a loop store `#CIRC!`, and which array
+    /// gets a cell two of them want, depend on the order a full evaluation
+    /// runs formulas in, and an edit anywhere can change that order: a
+    /// formula earlier in the sheet that starts reading one of the arrays
+    /// makes it run sooner. So while either is on the sheet, every evaluation
+    /// is a full one.
     pub(crate) complete: bool,
     reads: HashMap<CellKey, Reads, KeyBuild>,
     cell_readers: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
@@ -926,18 +931,12 @@ pub(crate) enum Restart {
         anchor: CellReferenceIndex,
         readers: Vec<CellReferenceIndex>,
     },
-    /// The spill cells this anchor is giving up, left by a previous
-    /// evaluation, blocked an array, and no write of the anchor contradicts a
-    /// read. Whoever they blocked depended on the anchor's history, not on its
-    /// output: an evaluation that started without them would not have been
-    /// blocked, so the cells are dropped for the rest of the evaluation.
-    /// An example will be:
-    ///   A1 = 1
-    ///   B2 = IF(A1=1, SEQUENCE(2,2), IF(ISERROR(C1), 5, 7))
-    ///   C1 = SEQUENCE(3)
-    /// The evaluation order in A1, B2, C1, no restarts. C1 is #SPILL!
-    /// Now we set A1 = 0. A2 will read C1 and force it's evaluation that will still be blocked by the stale spill from the previous C1 evaluation.
-    /// The evaluation of B2 will want to delete C2 and C3 which are the stale cells.
+    /// In an evaluation of changed cells, the spill cells this anchor gives
+    /// up, held since an earlier evaluation, were read as occupied earlier in
+    /// the pass, and no write of the anchor contradicts a read. What read them
+    /// depended on cells a full evaluation, which starts without them, never
+    /// has: the whole workbook is evaluated instead. A full evaluation never
+    /// meets this, since no array holds a cell before it runs.
     StaleCells(CellReferenceIndex, Vec<CellKey>),
     /// In an evaluation of changed cells, this formula met something only a
     /// full evaluation decides the same way: it is on a loop, whose verdict
@@ -946,26 +945,10 @@ pub(crate) enum Restart {
     /// have read through a formula that did not run. The whole workbook is
     /// evaluated instead.
     PartialPass(CellReferenceIndex),
-    /// This anchor found a cell it wants held by an array that took it in
-    /// this pass: neither held it when the evaluation started, so which of
-    /// the two gets it depends on the order they run in. The evaluation
-    /// starts again from natural order (`Start::Natural`), which decides it
-    /// the same way whatever order an earlier evaluation kept.
+    /// In an evaluation of changed cells, this anchor found a cell it wants
+    /// held by another dynamic array (`Model::contests_a_cell`): which of the
+    /// two gets it is left to a full evaluation.
     Contest(CellReferenceIndex),
-}
-
-/// The order a full evaluation starts from.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Start {
-    /// The order the last evaluation kept, `anchor_order`, which needs no
-    /// restart when nothing moved. The result is then the one natural order
-    /// gives, unless two arrays contest a cell (`Restart::Contest`) or a cell
-    /// is found on a loop: which cells of a loop store `#CIRC!` depends on
-    /// where the recursion entered it. The evaluation then starts again from
-    /// natural order.
-    Kept,
-    /// Natural `(sheet, row, column)` order.
-    Natural,
 }
 
 impl Restart {
@@ -1002,11 +985,6 @@ struct RestartLog {
     /// `(a, r)`: `a` runs before `r`. Learned from restarts; never broken by
     /// the order; acyclic.
     facts: Vec<(CellReferenceIndex, CellReferenceIndex)>,
-    /// `(a, c)`: a spill cell `c` that anchor `a` left in a previous
-    /// evaluation was read before `a` ran (`Restart::StaleRead`). The fact
-    /// learned from it holds only if `a` spills over `c` again
-    /// (`Model::leftovers_not_borne_out`).
-    leftovers: Vec<(CellReferenceIndex, CellReferenceIndex)>,
     /// Every restart of this evaluation.
     restarts: u32,
 }
@@ -1016,7 +994,6 @@ impl RestartLog {
         RestartLog {
             circular: Vec::new(),
             facts: Vec::new(),
-            leftovers: Vec::new(),
             restarts: 0,
         }
     }
@@ -1032,10 +1009,7 @@ impl RestartLog {
         self.restarts += 1;
         let anchor = restart.anchor();
         let readers: Vec<CellReferenceIndex> = match restart {
-            Restart::StaleRead { reader, cell, .. } => {
-                self.leftovers.push((anchor, *cell));
-                vec![*reader]
-            }
+            Restart::StaleRead { reader, .. } => vec![*reader],
             Restart::Conflict { readers, .. } => readers.clone(),
             Restart::StaleCells(..) | Restart::PartialPass(_) | Restart::Contest(_) => {
                 return Vec::new()
@@ -1225,9 +1199,6 @@ pub(crate) struct Evaluation {
     pub(crate) in_pass: bool,
     /// Number of restarts the last `evaluate()` needed. For tests and tuning.
     pub(crate) restarts_in_last_evaluation: u32,
-    /// Number of runs the last full evaluation took to settle
-    /// (`Model::evaluate_from`). For tests and tuning.
-    pub(crate) runs_in_last_evaluation: usize,
     /// Number of formulas running right now, that is the depth of the
     /// recursion. It can be smaller than `stack.len()`: see `unwinding`.
     pub(crate) depth: usize,
@@ -1254,11 +1225,6 @@ pub(crate) struct Evaluation {
 /// what the smallest common stacks hold (1 MB in WebAssembly, 2 MB for a
 /// thread) and cost nothing to workbooks that never reach them.
 const DEFAULT_MAX_DEPTH: usize = 64;
-
-/// The most runs a full evaluation takes to settle (`Model::evaluate_from`).
-/// The seeded comparisons fail if any evaluation reaches it; the cap only
-/// keeps a workbook that never settles from hanging.
-pub(crate) const MOST_SETTLING_RUNS: usize = 8;
 
 /// The most cells the lookup vectors of one pass may hold together. Lookups
 /// over the same few ranges stay well below it. Many ranges that each differ
@@ -1329,7 +1295,6 @@ impl Default for Evaluation {
             formulas_in_last_pass: 0,
             in_pass: false,
             restarts_in_last_evaluation: 0,
-            runs_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
             max_stack: DEFAULT_MAX_STACK,
@@ -1483,6 +1448,10 @@ impl<'a> Model<'a> {
             .iter()
             .filter_map(|anchor| at(*anchor))
             .collect();
+        evaluation.fully_listed = std::mem::take(&mut evaluation.fully_listed)
+            .into_iter()
+            .filter_map(|anchor| shift.place(anchor))
+            .collect();
         evaluation.reached_by = std::mem::take(&mut evaluation.reached_by)
             .into_iter()
             .filter_map(|(formula, root)| Some((shift.place(formula)?, shift.place(root)?)))
@@ -1502,234 +1471,70 @@ impl<'a> Model<'a> {
 
     /// Evaluates every formula in the workbook.
     ///
-    /// Runs passes until one completes without a restart. `RestartLog` learns
-    /// from each restart, reorders the anchors and marks what it proves
-    /// circular; see there for why the loop ends. A marked anchor stores
-    /// `#CIRC!` and keeps no spill cells: its stale cells are dropped when it
-    /// is marked, so there is nothing of it to read or to contradict.
+    /// Every dynamic array's spill cells are removed first, so every
+    /// evaluation starts from the same sheet: the formulas and values, with
+    /// no array holding any cell. Then passes run from natural
+    /// `(sheet, row, column)` order until one completes without a restart.
+    /// `RestartLog` learns from each restart, reorders the anchors and marks
+    /// what it proves circular; see there for why the loop ends. A marked
+    /// anchor stores `#CIRC!` and keeps no spill cells.
     ///
-    /// A spill cell left by an earlier evaluation and read before its anchor
-    /// ran teaches that the anchor runs first. When the anchor's spill does
-    /// not cover that cell once the passes are done, the evaluation starts
-    /// over without the anchor's leftover cells
-    /// (`Model::leftovers_not_borne_out`), at most once per anchor.
+    /// The arrays run first. A formula typed since the last evaluation is
+    /// not known as one until it has run and returned an array, so when a
+    /// run finds arrays the list did not hold, the evaluation runs again with
+    /// them in it, from the same sheet, as a model loaded from the workbook
+    /// would list them. The list only grows within an evaluation, so this
+    /// ends.
     ///
-    /// The result depends only on the workbook as it stands, not on the
-    /// order an earlier evaluation kept (`Start`, `Model::evaluate_from`),
-    /// and evaluating it again gives the same values.
+    /// Which array gets a cell two of them want, and which cells of a loop
+    /// store `#CIRC!`, depend on the order the arrays run in. Starting from
+    /// the same sheet and the same order makes both a function of the
+    /// workbook's formulas and values alone, whatever an earlier evaluation
+    /// left or learned, and evaluating it again gives the same values. The
+    /// order an earlier evaluation learned would save its restarts, but a
+    /// loop found from natural order need not be found from it.
     pub fn evaluate(&mut self) {
-        let natural = self.dynamic_anchors_in_natural_order();
-        self.sync_anchor_order(&natural);
-        self.evaluate_from(natural, Start::Kept);
-    }
-
-    /// `evaluate` with the anchors that `natural` lists in natural order, from
-    /// `start`: for an evaluation of changed cells that gives up, which listed
-    /// them from the sheet as the edit left it, before its own pass changed
-    /// which cells are anchors, and brought the kept order up to date.
-    ///
-    /// A run reads no spill cell an earlier evaluation left before its array
-    /// has run, but such cells still block other arrays, and an array that
-    /// gives them up, or a loop verdict that drops them, lets another array
-    /// take them. A run that changes which cells arrays hold can therefore
-    /// leave a sheet that evaluates differently, and how it gets there can
-    /// depend on the order the run started from. So:
-    ///
-    /// * a run in which nothing an earlier evaluation left decided anything
-    ///   (`Model::evaluate_once_from`) is the result, as is a first run that
-    ///   starts from the kept order and leaves every array and spill cell
-    ///   where it found them (`Model::spill_layout`): the sheet evaluates to
-    ///   itself;
-    /// * otherwise the sheet is put back as it was and runs from natural
-    ///   order, as a model just loaded from the workbook does;
-    /// * then, while such a run changes the layout, the evaluation runs again
-    ///   from natural order on the sheet the last run left.
-    ///
-    /// The result is a sheet that evaluates to itself, reached the same way
-    /// in a room and after a reload. A workbook whose arrays keep their cells
-    /// runs once.
-    ///
-    /// The runs are capped at `MOST_SETTLING_RUNS`: a workbook whose runs
-    /// never repeat a layout would otherwise never return.
-    fn evaluate_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
-        let first_spills = self.dynamic_spills();
-        let mut before = Self::layout_of(&first_spills);
-        let (kept, mut leftovers_mattered) = self.evaluate_once_from(natural.clone(), start);
-        let mut restarts = self.evaluation.restarts_in_last_evaluation;
-        let mut runs = 1;
-        if leftovers_mattered && kept && self.spill_layout() != before {
-            self.restore_dynamic_spills(&first_spills);
-            leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
-            restarts += self.evaluation.restarts_in_last_evaluation;
-            runs += 1;
-        }
-        loop {
-            let after = self.spill_layout();
-            if !leftovers_mattered || after == before || runs >= MOST_SETTLING_RUNS {
-                break;
-            }
-            before = after;
-            let natural = self.dynamic_anchors_in_natural_order();
-            self.sync_anchor_order(&natural);
-            leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
-            restarts += self.evaluation.restarts_in_last_evaluation;
-            runs += 1;
-        }
-        self.evaluation.runs_in_last_evaluation = runs;
-        self.evaluation.restarts_in_last_evaluation = restarts;
-    }
-
-    /// Where every dynamic array stands: each anchor with the area it holds,
-    /// and each spill cell with its anchor. Values are left out: a run reads
-    /// no spill cell before its array has run.
-    fn spill_layout(&self) -> Vec<(CellReferenceIndex, (i32, i32))> {
-        Self::layout_of(&self.dynamic_spills())
-    }
-
-    /// The layout (`Model::spill_layout`) of the cells `dynamic_spills` gave.
-    fn layout_of(spills: &[(CellReferenceIndex, Cell)]) -> Vec<(CellReferenceIndex, (i32, i32))> {
-        spills
-            .iter()
-            .filter_map(|(position, cell)| match cell {
-                Cell::ArrayFormula { r, .. } => Some((*position, *r)),
-                Cell::SpillCell { a, .. } => Some((*position, *a)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// One run of `evaluate_from`. Returns whether it started from the kept
-    /// order, and whether what an earlier evaluation left decided anything:
-    /// a loop verdict, leftover spill cells dropped (`Restart::StaleCells`)
-    /// or not borne out, or a contest between two arrays. Only then can the
-    /// sheet the run leaves evaluate differently.
-    fn evaluate_once_from(
-        &mut self,
-        natural: Vec<CellReferenceIndex>,
-        start: Start,
-    ) -> (bool, bool) {
-        // Every pass starts from the same sheet: what an abandoned pass wrote
-        // is undone. This is what makes a pass a function of the anchor order.
-        // The only changes to that sheet within an evaluation are the dropping
-        // of stale spill cells: an anchor's own when it gave them up, a marked
-        // anchor's when it is marked.
-        let first_spills = self.dynamic_spills();
-        let kept = self.evaluation.anchor_order.clone();
-        let mut start = match start {
-            Start::Kept if kept != natural => Start::Kept,
-            _ => Start::Natural,
-        };
-        let started_kept = start == Start::Kept;
-        let mut leftovers_mattered = false;
+        let mut listed = self.dynamic_anchors_in_natural_order();
         let mut restarts = 0;
-        // Anchors whose leftover spill cells taught a fact their spill did
-        // not bear out: the evaluation starts over without those cells.
-        let mut not_borne_out: Vec<CellReferenceIndex> = Vec::new();
-        let mut base = first_spills.clone();
         loop {
-            let mut spills_before = base.clone();
-            self.evaluation.held_before = match start {
-                Start::Kept => {
-                    self.evaluation.anchor_order = kept.clone();
-                    Some(
-                        first_spills
-                            .iter()
-                            .filter_map(|(position, cell)| match cell {
-                                Cell::SpillCell { a, .. } => Some((key(*position), *a)),
-                                _ => None,
-                            })
-                            .collect(),
-                    )
-                }
-                Start::Natural => {
-                    self.evaluation.anchor_order = natural.clone();
-                    None
-                }
-            };
+            let anchors: Vec<(CellReferenceIndex, Cell)> = self
+                .dynamic_spills()
+                .into_iter()
+                .filter(|(_, cell)| matches!(cell, Cell::ArrayFormula { .. }))
+                .collect();
+            self.restore_dynamic_spills(&anchors);
+            self.evaluation.anchor_order = listed.clone();
             let mut log = RestartLog::new();
-            let mut contested = false;
             while let Some(restart) = self.run_pass(&log.circular) {
-                if matches!(restart, Restart::StaleCells(..)) {
-                    leftovers_mattered = true;
-                }
-                if let Restart::Contest(_) = restart {
-                    leftovers_mattered = true;
-                    contested = true;
-                    log.restarts += 1;
-                    break;
-                }
-                let marked = log.record(&restart, &mut self.evaluation.anchor_order);
-                spills_before.retain(|(position, cell)| {
-                    let dropped = match &restart {
-                        Restart::StaleCells(_, cells) => cells.contains(&key(*position)),
-                        _ => false,
-                    };
-                    !dropped && !left_by(&marked, *position, cell)
-                });
-                self.restore_dynamic_spills(&spills_before);
+                log.record(&restart, &mut self.evaluation.anchor_order);
+                self.restore_dynamic_spills(&anchors);
             }
             restarts += log.restarts;
-            let not_borne_out_now = if contested {
-                Vec::new()
-            } else {
-                self.leftovers_not_borne_out(&log)
-            };
-            if !not_borne_out_now.is_empty() {
-                leftovers_mattered = true;
-                not_borne_out.extend(not_borne_out_now);
-                base = first_spills
-                    .iter()
-                    .filter(|(position, cell)| !left_by(&not_borne_out, *position, cell))
-                    .cloned()
-                    .collect();
-                restarts += 1;
-                self.restore_dynamic_spills(&base);
-                continue;
-            }
-            if start == Start::Natural {
+            let mut grown: Vec<CellReferenceIndex> = self
+                .dynamic_anchors_in_natural_order()
+                .into_iter()
+                .chain(listed.iter().copied())
+                .collect();
+            grown.sort_by_key(|cell| key(*cell));
+            grown.dedup();
+            if grown == listed {
                 break;
             }
-            if !contested {
-                if self.evaluation.circular.is_empty() {
-                    break;
-                }
-                restarts += 1;
-            }
-            start = Start::Natural;
-            self.restore_dynamic_spills(&base);
+            listed = grown;
         }
-        self.evaluation.held_before = None;
+        self.evaluation.fully_listed = self
+            .evaluation
+            .anchor_order
+            .iter()
+            .map(|anchor| key(*anchor))
+            .collect();
         self.evaluation.journal.clear();
         self.evaluation.kept_sheets.clear();
         self.evaluation.cells_moved = false;
         self.evaluation.restarts_in_last_evaluation = restarts;
-        self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
+        self.evaluation.dependencies.complete =
+            self.evaluation.circular.is_empty() && !self.evaluation.contested;
         self.evaluate_conditional_formatting();
-        (
-            started_kept,
-            leftovers_mattered || !self.evaluation.circular.is_empty(),
-        )
-    }
-
-    /// The anchors of `log.leftovers` that do not spill over the leftover cell
-    /// read before they ran, now that the pass is done: the fact that cell
-    /// taught, the anchor runs before its reader, is about the area the anchor
-    /// had in an earlier evaluation. An evaluation that starts without the
-    /// cell would not learn it, and the order it put the anchors in decides
-    /// which cells of a formula loop store `#CIRC!`.
-    fn leftovers_not_borne_out(&self, log: &RestartLog) -> Vec<CellReferenceIndex> {
-        let mut found: Vec<CellReferenceIndex> = Vec::new();
-        for (anchor, cell) in &log.leftovers {
-            let spills_over = self
-                .evaluation
-                .dependencies
-                .output(key(*anchor))
-                .is_some_and(|area| area.contains(key(*cell)));
-            if !spills_over && !found.contains(anchor) {
-                found.push(*anchor);
-            }
-        }
-        found
     }
 
     /// Evaluates the formulas that depend on `changed`, cells whose content
@@ -1749,8 +1554,8 @@ impl<'a> Model<'a> {
     /// grows or shrinks changes cells nobody marked: the formulas that read
     /// them join the pass, or, when one that already ran may have read them,
     /// the whole workbook is evaluated. So it is when an array finds a cell it
-    /// wants taken by another array in this pass: which of two arrays gets a
-    /// cell both newly want is decided from natural order (`Start::Natural`),
+    /// wants held by another array (`Model::contests_a_cell`): which of two
+    /// arrays gets a cell is decided by a full evaluation, from natural order,
     /// as a model loaded from the workbook decides it.
     pub fn evaluate_changed(
         &mut self,
@@ -1777,7 +1582,7 @@ impl<'a> Model<'a> {
         let natural = self.dynamic_anchors_in_natural_order();
         self.sync_anchor_order(&natural);
         if !self.evaluation.dependencies.complete {
-            self.evaluate_from(natural, Start::Kept);
+            self.evaluate();
             return None;
         }
         let mut seeds: Vec<Area> = Vec::new();
@@ -1808,7 +1613,7 @@ impl<'a> Model<'a> {
             && to_run >= MOST_TO_RUN_AGAIN_ALWAYS
             && to_run * 2 > self.evaluation.formulas_in_last_pass
         {
-            self.evaluate_from(natural, Start::Kept);
+            self.evaluate();
             return None;
         }
         self.evaluation.anchor_ranks = self
@@ -1831,7 +1636,7 @@ impl<'a> Model<'a> {
         }
         for (formula, was) in gone {
             if self.reads_gone_with(formula, was) {
-                self.evaluate_from(natural, Start::Kept);
+                self.evaluate();
                 return None;
             }
         }
@@ -1862,13 +1667,9 @@ impl<'a> Model<'a> {
         formulas.sort_by_key(|cell| key(*cell));
         let roots: Vec<CellReferenceIndex> = anchors.into_iter().chain(formulas).collect();
         self.evaluation.array_writes.clear();
-        if let Some(restart) = self.run_pass_over(roots, Some(again)) {
+        if self.run_pass_over(roots, Some(again)).is_some() {
             self.undo_array_writes();
-            let start = match restart {
-                Restart::Contest(_) => Start::Natural,
-                _ => Start::Kept,
-            };
-            self.evaluate_from(natural, start);
+            self.evaluate();
             return None;
         }
         let mut touched: Vec<CellKey> = self.evaluation.cells.keys().copied().collect();
@@ -1934,54 +1735,56 @@ impl<'a> Model<'a> {
             .push(((sheet, row, column), before));
     }
 
-    /// Abandons the pass on behalf of the dynamic anchor at `anchor`,
-    /// blocked by the spill cells `cells` of other arrays, when an array took
-    /// one of them in this pass and the cell was not that array's when the
-    /// pass started: the two arrays newly want the same cell, and which gets
-    /// it depends on the order they run in (`Restart::Contest`). A cell an
-    /// array already held stays with it in any order, so that blocks as it
-    /// is, and an evaluation from natural order decides contests by running
-    /// in that order.
-    pub(crate) fn gives_up_on_a_cell_taken_in_this_pass(
+    /// Abandons the pass on behalf of the dynamic anchor at `anchor`, which
+    /// finds the spill cells `cells` of other dynamic arrays in the area it
+    /// wants, when the pass cannot decide who gets them (`Restart::Contest`).
+    /// A full evaluation starts with no array holding any cell, so a cell is
+    /// held by an array that ran earlier in the pass, which keeps it: that is
+    /// the rule. It notes the contest, which leaves the record of reads
+    /// incomplete (`Dependencies::complete`). An evaluation of changed cells
+    /// finds cells held from before the edit, which says nothing about who a
+    /// full evaluation gives them to, so it leaves the decision to one.
+    pub(crate) fn contests_a_cell(
         &mut self,
         anchor: CellReferenceIndex,
         cells: &[CellReferenceIndex],
     ) -> bool {
-        if !self.evaluation.in_pass {
+        if !self.evaluation.in_pass || cells.is_empty() {
             return false;
         }
-        let incremental = self.evaluation.only.is_some();
-        if !incremental && self.evaluation.held_before.is_none() {
+        if self.evaluation.only.is_none() {
+            self.evaluation.contested = true;
             return false;
         }
-        let taken = cells.iter().any(|cell| {
-            let holder = match self.fetch_cell(*cell).as_deref() {
-                Some(Cell::SpillCell { a, .. }) => *a,
-                _ => return false,
-            };
-            let before = if incremental {
-                match self
-                    .evaluation
-                    .array_writes
-                    .iter()
-                    .find(|(written, _)| *written == key(*cell))
-                {
-                    None => return false,
-                    Some((_, Some(Cell::SpillCell { a, .. }))) => Some(*a),
-                    Some(_) => None,
-                }
-            } else {
-                self.evaluation
-                    .held_before
-                    .as_ref()
-                    .and_then(|held| held.get(&key(*cell)).copied())
-            };
-            before != Some(holder)
-        });
-        if taken {
-            self.evaluation.restart = Some(Restart::Contest(anchor));
+        self.evaluation.restart = Some(Restart::Contest(anchor));
+        true
+    }
+
+    /// In an evaluation of changed cells, abandons the pass on behalf of the
+    /// dynamic anchor at `anchor`, the root that just ran, whatever it
+    /// returned, when the last full evaluation did not list it, another
+    /// array comes after it in sheet order, and it read another formula or a
+    /// spill cell. This pass ran it after the arrays the last full evaluation
+    /// listed. A full evaluation runs it in its place in sheet order, before
+    /// the later array has spilled, and runs the formulas it reads in its
+    /// turn: what they read then can say that the later array reads its own
+    /// spill, a loop. The full evaluation decides.
+    pub(crate) fn new_array_takes_a_turn(&mut self, anchor: CellReferenceIndex) -> bool {
+        if self.evaluation.only.is_none()
+            || !self.evaluation.in_pass
+            || !self.evaluation.read_another_turn
+            || self.evaluation.root != Some(anchor)
+            || self.evaluation.fully_listed.contains(&key(anchor))
+            || !self
+                .evaluation
+                .anchor_order
+                .iter()
+                .any(|listed| key(*listed) > key(anchor))
+        {
+            return false;
         }
-        taken
+        self.evaluation.restart = Some(Restart::PartialPass(anchor));
+        true
     }
 
     /// Records, on behalf of the dynamic anchor at `anchor`, that its outcome
@@ -2366,6 +2169,16 @@ impl<'a> Model<'a> {
         order.extend(current.iter().copied().filter(|a| !known.contains(a)));
     }
 
+    fn is_dynamic_anchor(&self, cell: CellReferenceIndex) -> bool {
+        matches!(
+            self.fetch_cell(cell).as_deref(),
+            Some(Cell::ArrayFormula {
+                kind: ArrayKind::Dynamic,
+                ..
+            })
+        )
+    }
+
     fn dynamic_anchors_in_natural_order(&self) -> Vec<CellReferenceIndex> {
         let mut found = Vec::new();
         for (sheet, worksheet) in self.sheets_with_formulas() {
@@ -2388,6 +2201,7 @@ impl<'a> Model<'a> {
     /// the reason the pass had to be abandoned, if any.
     fn run_pass(&mut self, circular_anchors: &[CellKey]) -> Option<Restart> {
         self.evaluation.circular = circular_anchors.iter().copied().collect();
+        self.evaluation.contested = false;
         self.evaluation.dependencies.clear();
         self.evaluation.reached_by.clear();
         // dynamic links (HYPERLINK) are rebuilt on every evaluation
@@ -2432,8 +2246,15 @@ impl<'a> Model<'a> {
         let mut next = roots;
         while !next.is_empty() {
             for cell in next {
+                let was_an_array = self.evaluation.only.is_some() && self.is_dynamic_anchor(cell);
                 self.evaluation.root = Some(cell);
+                self.evaluation.read_another_turn = false;
                 self.evaluate_cell(cell);
+                if self.evaluation.restart.is_none()
+                    && (was_an_array || self.is_dynamic_anchor(cell))
+                {
+                    self.new_array_takes_a_turn(cell);
+                }
                 if self.evaluation.restart.is_some() {
                     restart = self.evaluation.restart.take();
                     break;
@@ -2474,6 +2295,9 @@ impl<'a> Model<'a> {
             self.evaluation
                 .dependencies
                 .add_cell(reader, key(cell_reference));
+            self.evaluation
+                .shared
+                .read_cell(reader, key(cell_reference));
         }
         // The cell is looked at, not cloned: what is needed of it is copied
         // out, and the sheet is free again before anything else is evaluated.
@@ -2879,7 +2703,7 @@ impl<'a> Model<'a> {
             return;
         }
         if let Some(root) = self.evaluation.root {
-            self.evaluation.seen_ranges.push(SeenRange {
+            let range = SeenRange {
                 root,
                 sheet,
                 row1,
@@ -3093,16 +2917,6 @@ impl<'a> Model<'a> {
             self.evaluation.circular.insert(key(anchor));
         }
         true
-    }
-}
-
-/// Whether `cell`, at `position`, is a spill cell of one of `anchors`.
-fn left_by(anchors: &[CellReferenceIndex], position: CellReferenceIndex, cell: &Cell) -> bool {
-    match cell {
-        Cell::SpillCell { a, .. } => anchors
-            .iter()
-            .any(|anchor| anchor.sheet == position.sheet && (anchor.row, anchor.column) == *a),
-        _ => false,
     }
 }
 
