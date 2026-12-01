@@ -414,6 +414,9 @@ impl<'a> Model<'a> {
                                 right: range.right,
                             };
                         }
+                        ParsedDefinedName::Formula(formula) => {
+                            return self.defined_formula(name, *scope, &formula, cell, true);
+                        }
                         ParsedDefinedName::LambdaDefinition(..)
                         | ParsedDefinedName::InvalidDefinedNameFormula => {}
                     }
@@ -834,6 +837,9 @@ impl<'a> Model<'a> {
                             let lambda_id = self.get_next_lambda_id();
                             self.lambdas.insert(lambda_id, (param_names, body));
                             CalcResult::Lambda(lambda_id)
+                        }
+                        ParsedDefinedName::Formula(formula) => {
+                            self.defined_formula(name, *scope, &formula, cell, false)
                         }
                         ParsedDefinedName::InvalidDefinedNameFormula => CalcResult::new_error(
                             Error::NAME,
@@ -3000,6 +3006,32 @@ impl<'a> Model<'a> {
         self.workbook
             .worksheet_mut(sheet)?
             .set_cell_with_number(row, column, value, style)
+    }
+
+    /// The value of the defined name `name` in `scope` whose formula is
+    /// `formula`, evaluated for `cell`, or the reference it stands for when
+    /// `as_reference`. A name whose formula uses itself, directly or through
+    /// other names, is a loop and gives `#CIRC!`.
+    pub(crate) fn defined_formula(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+        formula: &Node,
+        cell: CellReferenceIndex,
+        as_reference: bool,
+    ) -> CalcResult {
+        let running = (scope, name.to_lowercase());
+        if self.evaluation.names_running.contains(&running) {
+            return circular_reference(cell);
+        }
+        self.evaluation.names_running.push(running);
+        let value = if as_reference {
+            self.evaluate_node_with_reference(formula, cell)
+        } else {
+            self.evaluate_node_in_context(formula, cell)
+        };
+        self.evaluation.names_running.pop();
+        value
     }
 
     // Helper function that returns a defined name given the name and scope

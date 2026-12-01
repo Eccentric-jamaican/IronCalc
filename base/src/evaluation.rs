@@ -1107,17 +1107,25 @@ impl RestartLog {
 
 /// Everything the evaluation needs besides the workbook itself.
 pub(crate) struct Evaluation {
-    /// The dynamic anchors, in the order in which they are evaluated. Kept
-    /// across evaluations: the order the restarts arrived at stays, so the
-    /// next evaluation needs no restart. New anchors are appended in natural
-    /// `(sheet, row, column)` order. Which of two arrays gets a cell both
-    /// newly want never depends on it: that is decided from natural order
-    /// (`Start`), as in a model just loaded from the workbook.
+    /// The dynamic anchors, in the order in which they are evaluated. A full
+    /// evaluation starts from natural `(sheet, row, column)` order, and the
+    /// order its restarts arrive at stays for the evaluations of changed
+    /// cells that follow, with new anchors appended in natural order.
     pub(crate) anchor_order: Vec<CellReferenceIndex>,
-    /// In a full evaluation that starts from the kept order, the array each
-    /// spill cell belonged to when the evaluation started, to tell a contest
-    /// (`Restart::Contest`) from a cell an array keeps.
-    pub(crate) held_before: Option<HashMap<CellKey, (i32, i32), KeyBuild>>,
+    /// Whether the last full pass blocked an array with the spill of another
+    /// (`Model::contests_a_cell`).
+    pub(crate) contested: bool,
+    /// In an evaluation of changed cells, whether the root running now read
+    /// another formula or a spill cell (`Model::new_array_takes_a_turn`).
+    pub(crate) read_another_turn: bool,
+    /// The arrays the last full evaluation listed, at their places now.
+    pub(crate) fully_listed: HashSet<CellKey, KeyBuild>,
+    /// The defined names whose formulas are being evaluated, innermost
+    /// last, to find a name whose formula uses itself
+    /// (`Model::defined_formula`).
+    pub(crate) names_running: Vec<(Option<u32>, String)>,
+    /// The arrays formulas share within the pass (`crate::shared_work`).
+    pub(crate) shared: crate::shared_work::SharedWork,
     /// In an evaluation of changed cells, the place of each anchor in
     /// `anchor_order`.
     pub(crate) anchor_ranks: HashMap<CellKey, usize, KeyBuild>,
@@ -1270,7 +1278,11 @@ impl Default for Evaluation {
     fn default() -> Self {
         Evaluation {
             anchor_order: Vec::new(),
-            held_before: None,
+            contested: false,
+            read_another_turn: false,
+            fully_listed: HashSet::default(),
+            names_running: Vec::new(),
+            shared: crate::shared_work::SharedWork::default(),
             anchor_ranks: HashMap::default(),
             read_before: HashMap::default(),
             reached_by: HashMap::default(),

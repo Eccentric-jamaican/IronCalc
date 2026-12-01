@@ -271,6 +271,31 @@ impl<'a> Model<'a> {
                         ParsedDefinedName::RangeReference(range) => {
                             return CalcResult::Number(range.left.sheet as f64 + 1.0)
                         }
+                        ParsedDefinedName::Formula(formula) => {
+                            return match self.defined_formula(name, *scope, &formula, cell, true) {
+                                CalcResult::Range { left, .. } => {
+                                    CalcResult::Number(left.sheet as f64 + 1.0)
+                                }
+                                CalcResult::String(sheet_name) => {
+                                    match self.get_sheet_index_by_name(&sheet_name) {
+                                        Some(sheet_index) => {
+                                            CalcResult::Number(sheet_index as f64 + 1.0)
+                                        }
+                                        None => CalcResult::new_error(
+                                            Error::NA,
+                                            cell,
+                                            "Invalid name".to_string(),
+                                        ),
+                                    }
+                                }
+                                error @ CalcResult::Error { .. } => error,
+                                _ => CalcResult::new_error(
+                                    Error::NA,
+                                    cell,
+                                    "Invalid name".to_string(),
+                                ),
+                            };
+                        }
                         ParsedDefinedName::InvalidDefinedNameFormula
                         | ParsedDefinedName::LambdaDefinition(..) => {
                             return CalcResult::Error {
