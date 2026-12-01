@@ -6,10 +6,17 @@ use crate::{
     expressions::types::CellReferenceIndex,
     expressions::utils::{number_to_column, parse_reference_a1},
     structural::Rewritten,
-    types::{ArrayKind, Cell, FormulaValue},
+    types::{ArrayKind, Cell, FormulaValue, MergedCell},
     user_model::history::{Diff, SavedFormula, SavedText, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
 };
+
+/// What Excel says when an edit would change part of an array.
+pub(crate) const PART_OF_AN_ARRAY: &str = "You can't change part of an array.";
+
+/// What Excel says when a sort meets merged cells of different sizes.
+pub(crate) const MERGED_CELLS_OF_ONE_SIZE: &str =
+    "To do this, all the merged cells need to be the same size.";
 
 /// A structural edit, by what it does to the place of each cell.
 #[derive(Clone, Copy)]
@@ -381,13 +388,14 @@ impl UserModel<'_> {
     /// does: row `first_row + k` gets what row `order[k]` held, values,
     /// formulas and styles. A formula keeps its relative references, as a
     /// formula copied from its old row does, and a formula elsewhere that
-    /// reads these cells keeps reading the same places. The cells go on the
-    /// journal of the next evaluation of changed cells, and the sort is one
-    /// change in the undo history.
+    /// reads these cells keeps reading the same places. An array whose cells
+    /// all lie in one row of the block moves whole with its row. The cells go
+    /// on the journal of the next evaluation of changed cells, and the sort
+    /// is one change in the undo history.
     ///
     /// Fails, changing nothing, when `order` does not list each of those rows
-    /// once, or when a cell of the block is part of an array or a merged
-    /// range: such rows are sorted by writing each cell again.
+    /// once, when the block holds part of an array, or when its merged cells
+    /// differ in size (`UserModel::sort_unit`) or `order` splits one.
     pub fn sort_rows(
         &mut self,
         sheet: u32,
@@ -406,6 +414,76 @@ impl UserModel<'_> {
         }]);
         self.evaluate_if_not_paused();
         Ok(())
+    }
+
+    /// How many rows of the block `first_row..=last_row` by
+    /// `first_column..=last_column` a sort moves together, as Excel sorts:
+    /// one, or the height of its merged cells when every cell of the block
+    /// lies in a merged range of the same size. Fails with Excel's message
+    /// when the block holds part of an array, an array that does not lie in
+    /// one row of the block, or merged cells of different sizes, or cells
+    /// merged with cells outside it.
+    pub fn sort_unit(
+        &self,
+        sheet: u32,
+        first_row: i32,
+        last_row: i32,
+        first_column: i32,
+        last_column: i32,
+    ) -> Result<i32, String> {
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let inside = |row: i32, column: i32| {
+            (first_row..=last_row).contains(&row) && (first_column..=last_column).contains(&column)
+        };
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                let whole = match worksheet.cell(row, column).as_deref() {
+                    Some(Cell::ArrayFormula {
+                        r: (width, height), ..
+                    }) => *height == 1 && inside(row, column + width - 1),
+                    Some(Cell::SpillCell { a, .. }) => {
+                        a.0 == row
+                            && inside(a.0, a.1)
+                            && matches!(
+                                worksheet.cell(a.0, a.1).as_deref(),
+                                Some(Cell::ArrayFormula { r: (width, 1), .. })
+                                    if inside(a.0, a.1 + width - 1)
+                            )
+                    }
+                    _ => true,
+                };
+                if !whole {
+                    return Err(PART_OF_AN_ARRAY.to_string());
+                }
+            }
+        }
+        let merged: Vec<&MergedCell> = worksheet
+            .merged_cells
+            .iter()
+            .filter(|merged| {
+                merged.row <= last_row
+                    && merged.last_row() >= first_row
+                    && merged.column <= last_column
+                    && merged.last_column() >= first_column
+            })
+            .collect();
+        let Some(first) = merged.first() else {
+            return Ok(1);
+        };
+        let (width, height) = (first.width, first.height);
+        let tiled = merged.iter().all(|merged| {
+            merged.width == width
+                && merged.height == height
+                && inside(merged.row, merged.column)
+                && inside(merged.last_row(), merged.last_column())
+                && (merged.row - first_row) % height == 0
+                && (merged.column - first_column) % width == 0
+        }) && merged.len() as i64 * i64::from(width) * i64::from(height)
+            == i64::from(last_row - first_row + 1) * i64::from(last_column - first_column + 1);
+        if !tiled {
+            return Err(MERGED_CELLS_OF_ONE_SIZE.to_string());
+        }
+        Ok(height)
     }
 
     /// The order that undoes `order`, a sort of the rows from `first_row`.
@@ -445,30 +523,66 @@ impl UserModel<'_> {
         if order.is_empty() || !every_row_once || first_column > last_column {
             return Err("The order must list each row of the block once".to_string());
         }
-        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let mut cleared: Vec<(i32, i32)> = Vec::new();
+        if replay {
+            let worksheet = self.model.workbook.worksheet(sheet)?;
+            for row in first_row..=last_row {
+                for column in first_column..=last_column {
+                    if matches!(
+                        worksheet.cell(row, column).as_deref(),
+                        Some(Cell::ArrayFormula { kind: ArrayKind::Cse, r: (width, height), .. })
+                            if *height != 1 || column + width - 1 > last_column
+                    ) {
+                        return Err(PART_OF_AN_ARRAY.to_string());
+                    }
+                }
+            }
+            cleared = self.spills_leaving_their_row(
+                sheet,
+                first_row,
+                last_row,
+                first_column,
+                last_column,
+            )?;
+        } else {
+            let unit = self.sort_unit(sheet, first_row, last_row, first_column, last_column)?;
+            let whole_units = order.chunks(unit as usize).all(|rows| {
+                (rows[0] - first_row) % unit == 0
+                    && rows
+                        .iter()
+                        .enumerate()
+                        .all(|(step, row)| *row == rows[0] + step as i32)
+            });
+            if !whole_units {
+                return Err(MERGED_CELLS_OF_ONE_SIZE.to_string());
+            }
+        }
+        let worksheet = self.model.workbook.worksheet_mut(sheet)?;
+        for &(row, column) in &cleared {
+            worksheet.remove_cell(row, column)?;
+        }
         let mut old: Vec<Vec<Option<Cell>>> = Vec::with_capacity(order.len());
-        for from in order {
+        for (to, from) in (first_row..=last_row).zip(order) {
             let mut line = Vec::new();
             for column in first_column..=last_column {
-                let cell = worksheet.cell(*from, column).map(|cell| cell.into_owned());
-                let spilled = matches!(cell, Some(Cell::SpillCell { .. }));
-                let anchor = matches!(cell, Some(Cell::ArrayFormula { .. }));
-                if (spilled && !replay)
-                    || anchor
-                    || worksheet.merged_cell_containing(*from, column).is_some()
-                {
-                    return Err("The rows hold part of an array or of merged cells".to_string());
-                }
-                line.push(cell.filter(|_| !spilled));
+                let cell = match worksheet.cell(*from, column).map(|cell| cell.into_owned()) {
+                    Some(Cell::SpillCell { a, s, v })
+                        if a.0 == *from && (first_column..=last_column).contains(&a.1) =>
+                    {
+                        Some(Cell::SpillCell { a: (to, a.1), s, v })
+                    }
+                    Some(Cell::SpillCell { .. }) => None,
+                    cell => cell,
+                };
+                line.push(cell);
             }
             old.push(line);
         }
-        let worksheet = self.model.workbook.worksheet_mut(sheet)?;
         for (row, line) in (first_row..=last_row).zip(old) {
             for (column, cell) in (first_column..=last_column).zip(line) {
                 let spilled = matches!(
                     worksheet.cell(row, column).as_deref(),
-                    Some(Cell::SpillCell { .. })
+                    Some(Cell::SpillCell { a, .. }) if a.0 != row || !(first_column..=last_column).contains(&a.1)
                 );
                 match cell {
                     Some(cell) => worksheet.update_cell(row, column, cell)?,
@@ -483,7 +597,51 @@ impl UserModel<'_> {
                     .note_changed(CellReferenceIndex { sheet, row, column });
             }
         }
+        for (row, column) in cleared {
+            self.model
+                .note_changed(CellReferenceIndex { sheet, row, column });
+        }
         Ok(())
+    }
+
+    /// The spill cells of the dynamic arrays in the block whose spill no
+    /// longer lies in their row of it, which a replayed sort removes.
+    fn spills_leaving_their_row(
+        &self,
+        sheet: u32,
+        first_row: i32,
+        last_row: i32,
+        first_column: i32,
+        last_column: i32,
+    ) -> Result<Vec<(i32, i32)>, String> {
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let mut cells = Vec::new();
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                let Some(Cell::ArrayFormula {
+                    kind: ArrayKind::Dynamic,
+                    r: (width, height),
+                    ..
+                }) = worksheet.cell(row, column).as_deref().cloned()
+                else {
+                    continue;
+                };
+                if height == 1 && column + width - 1 <= last_column {
+                    continue;
+                }
+                for r in row..row + height {
+                    for c in column..column + width {
+                        if matches!(
+                            worksheet.cell(r, c).as_deref(),
+                            Some(Cell::SpillCell { a, .. }) if *a == (row, column)
+                        ) {
+                            cells.push((r, c));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(cells)
     }
 
     pub(crate) fn set_workbook_anchors(&mut self, anchors: &WorkbookAnchors) {
