@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use crate::carried::refs::Shift as CarriedShift;
+use crate::carried::Dropped;
 use crate::cf_types::{CfRule, Cfvo};
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::cut_paste::cf_sqref_anchor;
@@ -601,6 +603,19 @@ impl<'a> Model<'a> {
             .retain(|cf| !cf.range.is_empty());
     }
 
+    /// Moves the references of what the workbook carries from its file
+    /// (see [crate::carried]) for `shift`, dropping what can no longer be
+    /// moved.
+    pub(crate) fn shift_carried(&mut self, shift: &CarriedShift) {
+        let names = self
+            .workbook
+            .worksheets
+            .iter()
+            .map(|worksheet| (worksheet.sheet_id, worksheet.name.clone()))
+            .collect();
+        self.workbook.carried.text.shift(shift, &names);
+    }
+
     /// Moves what the workbook anchors to cells of `sheet` that formulas,
     /// links, merged cells and conditional formats don't cover: notes, frozen
     /// panes, defined names and tables. Notes on deleted cells are deleted,
@@ -608,6 +623,33 @@ impl<'a> Model<'a> {
     /// whose cells are all deleted is removed, and inserting or deleting
     /// columns inside a table adds or removes table columns.
     fn displace_anchors(&mut self, sheet: u32, data: &DisplaceData) -> Result<(), String> {
+        let edited = self.workbook.worksheet(sheet)?.get_name();
+        let shift = match *data {
+            DisplaceData::Row { row, delta, .. } => Some(CarriedShift::Rows {
+                sheet: &edited,
+                at: row,
+                delta,
+            }),
+            DisplaceData::Column { column, delta, .. } => Some(CarriedShift::Columns {
+                sheet: &edited,
+                at: column,
+                delta,
+            }),
+            DisplaceData::RowMove { row, delta, .. } => Some(CarriedShift::RowMove {
+                sheet: &edited,
+                row,
+                delta,
+            }),
+            DisplaceData::ColumnMove { column, delta, .. } => Some(CarriedShift::ColumnMove {
+                sheet: &edited,
+                column,
+                delta,
+            }),
+            _ => None,
+        };
+        if let Some(shift) = shift {
+            self.shift_carried(&shift);
+        }
         let worksheet = self.workbook.worksheet_mut(sheet)?;
         let comments = std::mem::take(&mut worksheet.comments);
         worksheet.comments = comments
@@ -691,6 +733,11 @@ impl<'a> Model<'a> {
             };
             let Some(moved) = displaced_area(data, sheet, area) else {
                 tables_moved = true;
+                self.workbook.carried.text.dropped.push(Dropped {
+                    sheet: Some(sheet_name.clone()),
+                    what: format!("the table {}", table.name),
+                    why: "all its cells were deleted".to_string(),
+                });
                 continue;
             };
             if let DisplaceData::Column {
