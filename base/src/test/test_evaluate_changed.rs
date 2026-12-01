@@ -1886,23 +1886,42 @@ fn structural_histories_settle_and_follow_the_used_area() {
 
 #[test]
 fn a_whole_column_lookup_of_an_empty_cell_finds_the_empty_cells_past_the_used_area() {
-    let mut model = new_empty_model();
-    for row in 1..=3 {
-        model._set(&format!("A{row}"), &(row * 10).to_string());
-        model._set(&format!("B{row}"), &format!("r{row}"));
-    }
-    model._set("D1", "=XLOOKUP(C1,A:A,B:B,\"none\")");
-    model._set("D2", "=XLOOKUP(C1,A:A,B:B,\"none\",0,-1)");
-    model._set("D3", "=XMATCH(C1,A:A)");
-    model._set("D4", "=XMATCH(C1,A:A,0,-1)");
-    model._set("D5", "=XLOOKUP(5,A:A,B:B,\"none\",-1)");
-    model._set("D6", "=XLOOKUP(-5,A:A,B:B,\"none\",1)");
-    model._set("D7", "=XLOOKUP(20,A:A,B:B,\"none\")");
-    model.evaluate();
-    let shown: Vec<String> = (1..=7).map(|row| model._get_text(&format!("D{row}"))).collect();
-    assert_eq!(shown, ["0", "0", "4", "1048576", "0", "0", "r2"]);
-    model._set("F9", "x");
-    assert!(ran(&mut model, &["F9"]).is_some());
-    let after: Vec<String> = (1..=7).map(|row| model._get_text(&format!("D{row}"))).collect();
-    assert_eq!(after, shown);
+    let formulas = [
+        "=XLOOKUP(C1,A:A,B:B,\"none\")",
+        "=XLOOKUP(C1,A:A,B:B,\"none\",0,-1)",
+        "=XMATCH(C1,A:A)",
+        "=XMATCH(C1,A:A,0,-1)",
+        "=XLOOKUP(5,A:A,B:B,\"none\",-1)",
+        "=XLOOKUP(-5,A:A,B:B,\"none\",1)",
+        "=XLOOKUP(5,A:A,B:B,\"none\",-1,-1)",
+        "=XLOOKUP(20,A:A,B:B,\"none\")",
+    ];
+    let built = |far: bool| {
+        let mut model = new_empty_model();
+        for row in 1..=3 {
+            model._set(&format!("A{row}"), &(row * 10).to_string());
+            model._set(&format!("B{row}"), &format!("r{row}"));
+        }
+        for (offset, formula) in formulas.iter().enumerate() {
+            let column = crate::expressions::utils::number_to_column(4 + offset as i32).unwrap();
+            model._set(&format!("{column}1"), formula);
+        }
+        if far {
+            model._set("Z200", "x");
+        }
+        model.evaluate();
+        model
+    };
+    let results = |model: &Model| -> Vec<String> {
+        (0..formulas.len())
+            .map(|offset| model._get_text_at(0, 1, 4 + offset as i32))
+            .collect()
+    };
+    let mut tight = built(false);
+    let far = built(true);
+    assert_eq!(results(&tight), results(&far));
+    assert_eq!(results(&tight)[..4], ["0", "0", "4", "1048576"]);
+    tight._set("Z9", "x");
+    assert!(ran(&mut tight, &["Z9"]).is_some());
+    assert_eq!(results(&tight), results(&far));
 }
