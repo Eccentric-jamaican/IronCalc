@@ -1007,6 +1007,8 @@ fn sheet_input(random: &mut Random, mode: Mode) -> String {
 }
 
 /// The rows of `sort` in their new order: the old row of each new one.
+/// Both models move the rows where they can; each moved cell must read as
+/// the input writing it again would give.
 fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
     let mut rows: Vec<(String, i32)> = (sort.top..=sort.bottom)
         .map(|row| (model.get_model()._get_text_at(sort.sheet, row, sort.key), row))
@@ -1234,21 +1236,32 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             Step::Sort(sort) => {
                 let order = sorted_order(&changed_only, sort);
                 let writes = sorted_writes(&mut changed_only, sort);
-                for (row, column, input) in &writes {
-                    everything_model
-                        .set_user_input(sort.sheet, *row, *column, input)
-                        .unwrap();
-                }
                 let moved = changed_only
                     .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
                     .is_ok();
                 if moved {
+                    everything_model
+                        .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
+                        .unwrap();
                     counts.rows_moved += 1;
-                } else {
                     for (row, column, input) in &writes {
-                        changed_only
-                            .set_user_input(sort.sheet, *row, *column, input)
+                        let now = changed_only
+                            .get_model()
+                            .get_cell_input(sort.sheet, *row, *column)
                             .unwrap();
+                        assert_eq!(
+                            &now,
+                            input,
+                            "seed {seed}: moving rows and writing them disagree at sheet {} R{row}C{column}\n{}",
+                            sort.sheet,
+                            history.join("\n")
+                        );
+                    }
+                } else {
+                    for model in [&mut changed_only, &mut everything_model] {
+                        for (row, column, input) in &writes {
+                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
+                        }
                     }
                     cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
                         sheet: sort.sheet,
@@ -1258,7 +1271,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 }
                 counts.sorts += 1;
                 let undos = if moved { 1 } else { writes.len() };
-                undo_stack.push((before_inputs.clone(), undos, writes.len()));
+                undo_stack.push((before_inputs.clone(), undos, undos));
                 redo_stack.clear();
             }
             Step::Undo => {
@@ -1484,6 +1497,17 @@ fn a_structural_edit_that_most_formulas_read_evaluates_everything() {
     assert_eq!(model._get_text("B7"), "15");
 }
 
+/// Adds the workbook-wide defined name `name` for `formula`, which may be
+/// any formula, as an imported workbook can hold.
+fn define(model: &mut Model, name: &str, formula: &str) {
+    model.workbook.defined_names.push(crate::types::DefinedName {
+        name: name.to_owned(),
+        formula: formula.to_owned(),
+        sheet_id: None,
+    });
+    model.refresh_names_and_tables();
+}
+
 /// Applies each of `steps` to `model`, then undoes them all and redoes them
 /// all, and after every one compares an evaluation of changed cells with a
 /// full evaluation of the stored workbook. `incremental` says whether each
@@ -1528,16 +1552,10 @@ fn sheet_steps_evaluate_as_everything_does(
 fn a_name_or_lambda_that_asks_about_the_sheets_runs_again_after_every_sheet_change() {
     let mut model = new_empty_model();
     model.new_sheet();
-    model
-        .new_defined_name("TabCount", None, "=LAMBDA(x,SHEETS()+x)")
-        .unwrap();
-    model.new_defined_name("Tabs", None, "=TabCount(0)").unwrap();
-    model
-        .new_defined_name("Place", None, "=SHEET(Sheet2!A1)")
-        .unwrap();
-    model
-        .new_defined_name("Spot", None, "=INDIRECT(\"Data!A1\")")
-        .unwrap();
+    define(&mut model, "TabCount", "LAMBDA(x,SHEETS()+x)");
+    define(&mut model, "Tabs", "TabCount(0)");
+    define(&mut model, "Place", "SHEET(Sheet2!A1)");
+    define(&mut model, "Spot", "INDIRECT(\"Data!A1\")");
     model._set("A1", "=TabCount(0)");
     model._set("A2", "=SHEETS()");
     model._set("A3", "=Tabs");
@@ -1572,9 +1590,7 @@ fn undoing_a_rename_brings_back_each_formula_as_it_was() {
     model._set("A2", "=SUM(Three!A1:B1)+Sheet2!B1");
     model._set("A3", "=Later");
     model._set("A4", "=Sheet2!A1");
-    model
-        .new_defined_name("Later", None, "=Three!$B$1")
-        .unwrap();
+    define(&mut model, "Later", "Three!$B$1");
     model.evaluate();
     let before = inputs_and_names(&model);
     let mut user = UserModel::from_model(reloaded(&model));
@@ -1614,12 +1630,8 @@ fn moving_a_sheet_runs_again_only_what_asks_where_sheets_are() {
     let mut model = new_empty_model();
     model.new_sheet();
     model.add_sheet("Data").unwrap();
-    model
-        .new_defined_name("Place", None, "=SHEET(Data!A1)")
-        .unwrap();
-    model
-        .new_defined_name("Count", None, "=LAMBDA(x,SHEETS()*x)")
-        .unwrap();
+    define(&mut model, "Place", "SHEET(Data!A1)");
+    define(&mut model, "Count", "LAMBDA(x,SHEETS()*x)");
     model._set("Data!A1", "4");
     model._set("Data!A2", "=SEQUENCE(3)");
     model._set("A1", "=Data!A1*2");
@@ -1775,7 +1787,9 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
         let mut user = UserModel::from_model(reloaded(&start));
         user.pause_evaluation();
         user.evaluate();
+        user.flush_send_queue();
         user.delete_sheet(1).unwrap();
+        let deleted = user.flush_send_queue();
         user.evaluate_changed(&[]);
         assert_eq!(user.get_model()._get_text("C1"), "#REF!");
         let mut cells = Vec::new();
@@ -1785,7 +1799,8 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
             cells.push(user.get_model()._parse_reference(edit));
         }
         user.evaluate_changed(&cells);
-        user.undo().unwrap();
+        user.apply_external_diffs(&UserModel::invert_diffs(&deleted).unwrap())
+            .unwrap();
         let ran = user.evaluate_changed(&[]).unwrap();
         let ran_on_data: Vec<(i32, i32)> = ran
             .iter()
