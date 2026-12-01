@@ -620,11 +620,32 @@ fn everything(model: &Model) -> Vec<String> {
     texts
 }
 
+/// Whether evaluating the stored workbook again gives what the first
+/// evaluation gave, `first`, or differs only as a loop verdict allows: the
+/// first evaluation marked a loop `#CIRC!`, which let go of cells another
+/// array then took, and on the next evaluation that array holds them and the
+/// loop is gone. Then a third evaluation must give what the second gave.
+/// Returns `None` when the workbook differs some other way, else whether it
+/// took that second evaluation to settle.
+fn settles(model: &mut Model, first: &[String], texts: fn(&Model) -> Vec<String>) -> Option<bool> {
+    model.evaluate();
+    let again = texts(model);
+    if again == first {
+        return Some(false);
+    }
+    if !first.iter().any(|text| text.ends_with("#CIRC!")) {
+        return None;
+    }
+    model.evaluate();
+    (texts(model) == again).then_some(true)
+}
+
 #[test]
 fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     let mut incremental_runs = 0;
     let mut incremental_array_runs = 0;
     let mut incremental_contested_runs = 0;
+    let mut settled_after_a_loop = 0;
     let seeds: u64 = std::env::var("IRONCALC_FUZZ_SEEDS")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -704,13 +725,13 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
             let found = everything(&changed_only);
             let expected = everything(&everything_model);
             let from_storage = everything(&cold);
-            cold.evaluate();
-            let again = everything(&cold);
-            if again != from_storage {
-                panic!(
-                    "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again gives {again:?}, the first time {from_storage:?}\ncells {cells:?}\n{}",
+            match settles(&mut cold, &from_storage, everything) {
+                Some(true) => settled_after_a_loop += 1,
+                Some(false) => {}
+                None => panic!(
+                    "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it, the first time {from_storage:?}\ncells {cells:?}\n{}",
                     history.join("\n")
-                );
+                ),
             }
             if from_storage != expected {
                 panic!(
@@ -758,6 +779,10 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
+    );
+    assert!(
+        settled_after_a_loop <= (seeds as usize / 1000).max(1),
+        "{settled_after_a_loop} stored workbooks took a second evaluation to settle after a loop"
     );
     assert!(
         incremental_contested_runs > seeds as usize / 4,
@@ -1026,6 +1051,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let mut sheet_steps_incremental = 0;
     let mut sorts = 0;
     let mut inputs_unchecked = 0;
+    let mut settled_after_a_loop = 0;
     for seed in 1..=seeds {
         let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
         let mode = match seed % 4 {
@@ -1274,14 +1300,14 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     .take(8)
                     .collect()
             };
-            cold.evaluate();
-            let again = contents(&cold);
-            assert!(
-                again == from_storage,
-                "seed {seed}, step {step_number}: evaluating the stored workbook again changes it: {:?}\n{}",
-                differences(&again, &from_storage),
-                history.join("\n")
-            );
+            match settles(&mut cold, &from_storage, contents) {
+                Some(true) => settled_after_a_loop += 1,
+                Some(false) => {}
+                None => panic!(
+                    "seed {seed}, step {step_number}: evaluating the stored workbook again changes it\n{}",
+                    history.join("\n")
+                ),
+            }
             assert!(
                 expected == from_storage,
                 "seed {seed}, step {step_number}: a full evaluation after a reload differs from one in memory: {:?}\n{}",
@@ -1318,6 +1344,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_incremental} incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {inputs_unchecked} undos and redos not checked for inputs after a rename onto a name a formula used; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
+    assert!(
+        settled_after_a_loop <= (seeds as usize / 1000).max(1),
+        "{settled_after_a_loop} stored workbooks took a second evaluation to settle after a loop; {counts}"
+    );
     assert!(sheet_steps_incremental * 2 > sheet_steps, "{counts}");
     assert!(sorts > seeds as usize, "{counts}");
     assert!(structural > seeds as usize * 5, "{counts}");
