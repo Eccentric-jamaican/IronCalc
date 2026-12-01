@@ -82,6 +82,11 @@ pub(super) fn get_color_indexed(
             // 64 is "transparent" in OOXML, but we don't have a good way to represent that, so we'll just ignore it
             return Ok(Color::None);
         }
+        if index == 65 {
+            // 65 is the system background, the window colour, which Excel
+            // draws white. Read as palette entry 0 it would be black.
+            return Ok(Color::Rgb("#FFFFFF".to_string()));
+        }
         if index < 0 {
             // A malformed `indexed="-1"` would underflow `index as usize` inside
             // `get_indexed_color` and panic; treat it like any other out-of-range index and
