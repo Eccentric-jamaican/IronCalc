@@ -1990,3 +1990,33 @@ fn undoing_a_sort_after_an_array_spilled_into_the_rows_puts_the_rows_back() {
     cold.evaluate();
     assert_eq!(contents(user.get_model()), contents(&cold));
 }
+
+#[test]
+fn moving_a_sheet_after_deleting_one_before_the_selected_sheet_is_one_undo_step() {
+    use crate::UserModel;
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model.new_sheet();
+    model._set("Sheet2!A1", "2");
+    model._set("Sheet3!A1", "3");
+    model.evaluate();
+    let mut user = UserModel::from_model(reloaded(&model));
+    user.set_selected_sheet(2).unwrap();
+    user.delete_sheet(0).unwrap();
+    assert_eq!(user.get_selected_sheet(), 1);
+    let order = |user: &UserModel| -> Vec<String> {
+        user.get_model()
+            .workbook
+            .worksheets
+            .iter()
+            .map(|worksheet| worksheet.name.clone())
+            .collect()
+    };
+    user.move_sheet(1, 0).unwrap();
+    assert_eq!(order(&user), ["Sheet3", "Sheet2"]);
+    assert_eq!(user.get_selected_sheet(), 0);
+    user.undo().unwrap();
+    assert_eq!(order(&user), ["Sheet2", "Sheet3"]);
+    user.undo().unwrap();
+    assert_eq!(order(&user), ["Sheet1", "Sheet2", "Sheet3"]);
+}
