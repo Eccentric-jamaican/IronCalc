@@ -125,6 +125,19 @@ impl Writes {
                     self.cell(saved.sheet, saved.row, saved.column);
                 }
             }
+            Diff::SortRows {
+                sheet,
+                first_row,
+                first_column,
+                last_column,
+                order,
+            } => self.area(
+                *sheet,
+                *first_row,
+                *first_column,
+                last_column - first_column + 1,
+                order.len() as i32,
+            ),
             Diff::SetColumnWidth { sheet, column, .. }
             | Diff::SetColumnHidden { sheet, column, .. }
             | Diff::SetColumnStyle { sheet, column, .. }

@@ -668,6 +668,22 @@ impl<'a> UserModel<'a> {
                     needs_evaluation = true;
                     self.restore_formula_texts(texts)?;
                 }
+                Diff::SortRows {
+                    sheet,
+                    first_row,
+                    first_column,
+                    last_column,
+                    order,
+                } => {
+                    needs_evaluation = true;
+                    self.permute_rows(
+                        *sheet,
+                        *first_row,
+                        *first_column,
+                        *last_column,
+                        &Self::unsorted(*first_row, order),
+                    )?;
+                }
             }
             match diff {
                 Diff::DeleteRows {
@@ -1154,6 +1170,16 @@ impl<'a> UserModel<'a> {
                     self.set_workbook_anchors(new_value);
                 }
                 Diff::RestoreFormulas { .. } | Diff::RestoreFormulaTexts { .. } => {}
+                Diff::SortRows {
+                    sheet,
+                    first_row,
+                    first_column,
+                    last_column,
+                    order,
+                } => {
+                    needs_evaluation = true;
+                    self.permute_rows(*sheet, *first_row, *first_column, *last_column, order)?;
+                }
             }
             self.journal_written(diff);
         }

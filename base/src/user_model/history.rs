@@ -383,6 +383,16 @@ pub(crate) enum Diff {
     RestoreFormulaTexts {
         texts: Vec<SavedText>,
     },
+    /// Rows `first_row..first_row + order.len()` of columns
+    /// `first_column..=last_column` put in a new order: row `first_row + k`
+    /// gets what row `order[k]` held. Undo puts each row back.
+    SortRows {
+        sheet: u32,
+        first_row: i32,
+        first_column: i32,
+        last_column: i32,
+        order: Vec<i32>,
+    },
 }
 
 pub(crate) type DiffList = Vec<Diff>;

@@ -376,6 +376,104 @@ impl UserModel<'_> {
         Ok(())
     }
 
+    /// Puts rows `first_row..first_row + order.len()` of columns
+    /// `first_column..=last_column` in a new order, the way sorting them
+    /// does: row `first_row + k` gets what row `order[k]` held, values,
+    /// formulas and styles. A formula keeps its relative references, as a
+    /// formula copied from its old row does, and a formula elsewhere that
+    /// reads these cells keeps reading the same places. The cells go on the
+    /// journal of the next evaluation of changed cells, and the sort is one
+    /// change in the undo history.
+    ///
+    /// Fails, changing nothing, when `order` does not list each of those rows
+    /// once, or when a cell of the block is part of an array or a merged
+    /// range: such rows are sorted by writing each cell again.
+    pub fn sort_rows(
+        &mut self,
+        sheet: u32,
+        first_row: i32,
+        first_column: i32,
+        last_column: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        self.permute_rows(sheet, first_row, first_column, last_column, order)?;
+        self.push_diff_list(vec![Diff::SortRows {
+            sheet,
+            first_row,
+            first_column,
+            last_column,
+            order: order.to_vec(),
+        }]);
+        self.evaluate_if_not_paused();
+        Ok(())
+    }
+
+    /// The order that undoes `order`, a sort of the rows from `first_row`.
+    pub(crate) fn unsorted(first_row: i32, order: &[i32]) -> Vec<i32> {
+        let mut back = vec![first_row; order.len()];
+        for (offset, from) in order.iter().enumerate() {
+            if let Some(slot) = back.get_mut((from - first_row) as usize) {
+                *slot = first_row + offset as i32;
+            }
+        }
+        back
+    }
+
+    /// Moves the cells of a sort of rows (`UserModel::sort_rows`) without
+    /// recording it.
+    pub(crate) fn permute_rows(
+        &mut self,
+        sheet: u32,
+        first_row: i32,
+        first_column: i32,
+        last_column: i32,
+        order: &[i32],
+    ) -> Result<(), String> {
+        let last_row = first_row + order.len() as i32 - 1;
+        let mut listed = order.to_vec();
+        listed.sort_unstable();
+        let every_row_once = listed
+            .iter()
+            .enumerate()
+            .all(|(offset, row)| *row == first_row + offset as i32);
+        if order.is_empty() || !every_row_once || first_column > last_column {
+            return Err("The order must list each row of the block once".to_string());
+        }
+        let worksheet = self.model.workbook.worksheet(sheet)?;
+        let mut old: Vec<Vec<Option<Cell>>> = Vec::with_capacity(order.len());
+        for from in order {
+            let mut line = Vec::new();
+            for column in first_column..=last_column {
+                let cell = worksheet.cell(*from, column).map(|cell| cell.into_owned());
+                let in_array = matches!(
+                    cell,
+                    Some(Cell::ArrayFormula { .. } | Cell::SpillCell { .. })
+                );
+                if in_array || worksheet.merged_cell_containing(*from, column).is_some() {
+                    return Err("The rows hold part of an array or of merged cells".to_string());
+                }
+                line.push(cell);
+            }
+            old.push(line);
+        }
+        let worksheet = self.model.workbook.worksheet_mut(sheet)?;
+        for (row, line) in (first_row..=last_row).zip(old) {
+            for (column, cell) in (first_column..=last_column).zip(line) {
+                match cell {
+                    Some(cell) => worksheet.update_cell(row, column, cell)?,
+                    None => worksheet.remove_cell(row, column)?,
+                }
+            }
+        }
+        for row in first_row..=last_row {
+            for column in first_column..=last_column {
+                self.model
+                    .note_changed(CellReferenceIndex { sheet, row, column });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_workbook_anchors(&mut self, anchors: &WorkbookAnchors) {
         if self.model.workbook.tables != anchors.tables {
             self.model.evaluation.dependencies.clear();
