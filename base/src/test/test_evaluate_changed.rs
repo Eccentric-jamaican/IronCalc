@@ -649,6 +649,7 @@ struct ValueCounts {
     runs: usize,
     array_runs: usize,
     contested_runs: usize,
+    most_settling_runs: usize,
 }
 
 /// Runs the history of `seed`: a workbook of two sheets, then twenty-five
@@ -727,6 +728,9 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
         history.push(format!("step {step}: {changed:?} ran {partial:?}"));
         everything_model.evaluate();
         cold.evaluate();
+        counts.most_settling_runs = counts
+            .most_settling_runs
+            .max(cold.evaluation.runs_in_last_evaluation);
         let found = everything(&changed_only);
         let expected = everything(&everything_model);
         let from_storage = everything(&cold);
@@ -790,7 +794,13 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         runs: incremental_runs,
         array_runs: incremental_array_runs,
         contested_runs: incremental_contested_runs,
+        most_settling_runs,
     } = counts;
+    assert!(
+        most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
+        "a full evaluation took {most_settling_runs} runs to settle"
+    );
+    println!("most runs to settle: {most_settling_runs}");
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
@@ -1069,6 +1079,7 @@ struct StructuralCounts {
     sheet_steps_with_record: usize,
     sorts: usize,
     rows_moved: usize,
+    most_settling_runs: usize,
 }
 
 /// Runs the history of `seed`: a workbook of two sheets, then thirty
@@ -1336,6 +1347,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
         }
         everything_model.evaluate();
         cold.evaluate();
+        counts.most_settling_runs = counts
+            .most_settling_runs
+            .max(cold.evaluation.runs_in_last_evaluation);
         let found = contents(changed_only.get_model());
         let expected = contents(everything_model.get_model());
         let from_storage = contents(&cold);
@@ -1402,7 +1416,13 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         sheet_steps_with_record,
         sorts,
         rows_moved,
+        most_settling_runs,
     } = counts;
+    assert!(
+        most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
+        "a full evaluation took {most_settling_runs} runs to settle"
+    );
+    println!("most runs to settle: {most_settling_runs}");
     let counts = format!(
         "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts, {rows_moved} of them by moving rows; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );

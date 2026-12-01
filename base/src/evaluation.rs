@@ -1221,6 +1221,9 @@ pub(crate) struct Evaluation {
     pub(crate) in_pass: bool,
     /// Number of restarts the last `evaluate()` needed. For tests and tuning.
     pub(crate) restarts_in_last_evaluation: u32,
+    /// Number of runs the last full evaluation took to settle
+    /// (`Model::evaluate_from`). For tests and tuning.
+    pub(crate) runs_in_last_evaluation: usize,
     /// Number of formulas running right now, that is the depth of the
     /// recursion. It can be smaller than `stack.len()`: see `unwinding`.
     pub(crate) depth: usize,
@@ -1247,6 +1250,11 @@ pub(crate) struct Evaluation {
 /// what the smallest common stacks hold (1 MB in WebAssembly, 2 MB for a
 /// thread) and cost nothing to workbooks that never reach them.
 const DEFAULT_MAX_DEPTH: usize = 64;
+
+/// The most runs a full evaluation takes to settle after a loop verdict
+/// (`Model::evaluate_from`). In 40,000 seeded histories the most it took was
+/// two; the cap only keeps a workbook that never settles from hanging.
+pub(crate) const MOST_SETTLING_RUNS: usize = 8;
 
 /// The most cells the lookup vectors of one pass may hold together. Lookups
 /// over the same few ranges stay well below it. Many ranges that each differ
@@ -1317,6 +1325,7 @@ impl Default for Evaluation {
             formulas_in_last_pass: 0,
             in_pass: false,
             restarts_in_last_evaluation: 0,
+            runs_in_last_evaluation: 0,
             depth: 0,
             max_depth: default_max_depth(),
             max_stack: DEFAULT_MAX_STACK,
@@ -1502,7 +1511,8 @@ impl<'a> Model<'a> {
     /// (`Model::leftovers_not_borne_out`), at most once per anchor.
     ///
     /// The result depends only on the workbook as it stands, not on the
-    /// order an earlier evaluation kept (`Start`).
+    /// order an earlier evaluation kept (`Start`), and evaluating it again
+    /// gives the same values (`Model::evaluate_from`).
     pub fn evaluate(&mut self) {
         let natural = self.dynamic_anchors_in_natural_order();
         self.sync_anchor_order(&natural);
@@ -1513,7 +1523,36 @@ impl<'a> Model<'a> {
     /// `start`: for an evaluation of changed cells that gives up, which listed
     /// them from the sheet as the edit left it, before its own pass changed
     /// which cells are anchors, and brought the kept order up to date.
+    ///
+    /// A loop verdict drops the spill cells of the arrays it marks, and
+    /// another array can take those cells. The next evaluation starts from
+    /// that sheet: the cells block the marked array, and the loop is gone.
+    /// So when a run ends with anything circular, the evaluation runs again
+    /// from the sheet the run left, until a run leaves the arrays and their
+    /// spills as it found them. The result is then what evaluating the
+    /// stored workbook again gives, so a room, a full evaluation in memory
+    /// and one after a reload agree. A workbook without a loop runs once.
+    ///
+    /// The runs are capped at `MOST_SETTLING_RUNS`: a workbook whose runs
+    /// never repeat a sheet would otherwise never return.
     fn evaluate_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
+        self.evaluate_once_from(natural, start);
+        let mut runs = 1;
+        while !self.evaluation.circular.is_empty() && runs < MOST_SETTLING_RUNS {
+            let before = self.dynamic_spills();
+            let natural = self.dynamic_anchors_in_natural_order();
+            self.sync_anchor_order(&natural);
+            self.evaluate_once_from(natural, Start::Kept);
+            runs += 1;
+            if self.dynamic_spills() == before {
+                break;
+            }
+        }
+        self.evaluation.runs_in_last_evaluation = runs;
+    }
+
+    /// One run of `evaluate_from`.
+    fn evaluate_once_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
         // The only changes to that sheet within an evaluation are the dropping
