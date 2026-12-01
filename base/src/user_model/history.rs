@@ -37,6 +37,15 @@ pub(crate) struct SavedFormula {
     pub(crate) cell: Cell,
 }
 
+/// A shared formula of a sheet as a sheet rename found it: `text` was at
+/// `index` of the shared formulas of `sheet`.
+#[derive(Clone, Encode, Decode)]
+pub(crate) struct SavedText {
+    pub(crate) sheet: u32,
+    pub(crate) index: i32,
+    pub(crate) text: String,
+}
+
 #[derive(Clone, Encode, Decode)]
 pub(crate) struct RowData {
     pub(crate) row: Option<Row>,
@@ -365,6 +374,14 @@ pub(crate) enum Diff {
     /// these values.
     RestoreFormulas {
         cells: Vec<SavedFormula>,
+    },
+    /// Shared formulas a sheet rename rewrote, or left naming the new name,
+    /// as they were before it. Renaming the sheet back rewrites every
+    /// reference to the sheet, also one that named a missing sheet until the
+    /// rename gave it that name, so undo writes these back after it. Apply
+    /// leaves them as they are: it runs before the rename.
+    RestoreFormulaTexts {
+        texts: Vec<SavedText>,
     },
 }
 

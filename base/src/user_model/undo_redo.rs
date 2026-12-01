@@ -664,6 +664,10 @@ impl<'a> UserModel<'a> {
                     needs_evaluation = true;
                     self.restore_formulas(cells)?;
                 }
+                Diff::RestoreFormulaTexts { texts } => {
+                    needs_evaluation = true;
+                    self.restore_formula_texts(texts)?;
+                }
             }
             match diff {
                 Diff::DeleteRows {
@@ -1148,7 +1152,7 @@ impl<'a> UserModel<'a> {
                     needs_evaluation = true;
                     self.set_workbook_anchors(new_value);
                 }
-                Diff::RestoreFormulas { .. } => {}
+                Diff::RestoreFormulas { .. } | Diff::RestoreFormulaTexts { .. } => {}
             }
             self.journal_written(diff);
         }

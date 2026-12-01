@@ -160,6 +160,7 @@ impl Writes {
             | Diff::NewSheet { .. }
             | Diff::DuplicateSheet { .. }
             | Diff::RenameSheet { .. }
+            | Diff::RestoreFormulaTexts { .. }
             | Diff::MoveSheet { .. }
             | Diff::SetSheetColor { .. }
             | Diff::SetSheetState { .. }

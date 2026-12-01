@@ -20,12 +20,13 @@ use crate::{
     },
 };
 
+use crate::structural::names_a_sheet;
 use crate::user_model::history::{
-    ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData,
+    ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData, SavedText,
 };
 
 use super::border_utils::is_max_border;
-use super::structure::Structural;
+use super::structure::{workbook_anchors, Structural};
 use super::ui::WorkbookView;
 
 #[derive(Serialize, Deserialize)]
@@ -746,12 +747,53 @@ impl<'a> UserModel<'a> {
         if old_value == new_name {
             return Ok(());
         }
+        let texts_before: Vec<Vec<String>> = self
+            .model
+            .workbook
+            .worksheets
+            .iter()
+            .map(|worksheet| worksheet.shared_formulas.clone())
+            .collect();
+        let anchors_before = workbook_anchors(&self.model);
         self.model.rename_sheet_unevaluated(sheet, new_name)?;
-        self.push_diff_list(vec![Diff::RenameSheet {
+        let named = [new_name.to_uppercase()];
+        let mut diffs = Vec::new();
+        let names_kept = anchors_before.defined_names == self.model.workbook.defined_names
+            && !anchors_before
+                .defined_names
+                .iter()
+                .any(|defined| names_a_sheet(&defined.formula.to_uppercase(), &named));
+        if !names_kept {
+            diffs.push(Diff::SetWorkbookAnchors {
+                old_value: Box::new(anchors_before.clone()),
+                new_value: Box::new(anchors_before),
+            });
+        }
+        let mut texts = Vec::new();
+        for (index, (before, worksheet)) in texts_before
+            .into_iter()
+            .zip(&self.model.workbook.worksheets)
+            .enumerate()
+        {
+            for (position, (was, now)) in before.into_iter().zip(&worksheet.shared_formulas).enumerate() {
+                if was != *now || names_a_sheet(&was.to_uppercase(), &named) {
+                    texts.push(SavedText {
+                        sheet: index as u32,
+                        index: position as i32,
+                        text: was,
+                    });
+                }
+            }
+        }
+        if !texts.is_empty() {
+            diffs.push(Diff::RestoreFormulaTexts { texts });
+        }
+        diffs.push(Diff::RenameSheet {
             index: sheet,
             old_value,
             new_value: new_name.to_string(),
-        }]);
+        });
+        self.push_diff_list(diffs);
         self.evaluate_if_not_paused();
         Ok(())
     }

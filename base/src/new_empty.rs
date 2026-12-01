@@ -193,7 +193,7 @@ impl<'a> Model<'a> {
 
     /// Parses every formula and defined name again, for the sheets as they
     /// are now, and leaves every value as it is.
-    fn parse_again(&mut self) {
+    pub(crate) fn parse_again(&mut self) {
         let defined_names = self.workbook.get_defined_names_with_scope();
         self.parser
             .set_worksheets_and_names(self.workbook.get_worksheet_names(), defined_names);

@@ -54,7 +54,7 @@ const ABOUT_SHEETS: [&str; 6] = [
 /// given in upper case, as a sheet: bare, or quoted with its apostrophes
 /// doubled. A name that turns up anywhere else in the text counts too, which
 /// only runs a formula that did not need to.
-fn names_a_sheet(text: &str, names: &[String]) -> bool {
+pub(crate) fn names_a_sheet(text: &str, names: &[String]) -> bool {
     names
         .iter()
         .any(|name| text.contains(name.as_str()) || text.contains(&name.replace('\'', "''")))

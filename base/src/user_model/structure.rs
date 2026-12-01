@@ -7,7 +7,7 @@ use crate::{
     expressions::utils::{number_to_column, parse_reference_a1},
     structural::Rewritten,
     types::{ArrayKind, Cell, FormulaValue},
-    user_model::history::{Diff, SavedFormula, SheetAnchors, WorkbookAnchors},
+    user_model::history::{Diff, SavedFormula, SavedText, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
 };
 
@@ -403,6 +403,48 @@ impl UserModel<'_> {
         self.model.workbook.tables = anchors.tables.clone();
         self.model.refresh_names_and_tables();
         self.model.note_formulas_using(&changed);
+    }
+
+    /// Puts back shared formulas as a sheet rename found them, and puts the
+    /// cells that use them on the journal of the next evaluation of changed
+    /// cells.
+    pub(crate) fn restore_formula_texts(&mut self, texts: &[SavedText]) -> Result<(), String> {
+        let mut restored: HashSet<(u32, i32)> = HashSet::new();
+        for saved in texts {
+            let worksheet = self.model.workbook.worksheet_mut(saved.sheet)?;
+            let Some(text) = worksheet.shared_formulas.get_mut(saved.index as usize) else {
+                return Err(format!("No formula {} on sheet {}", saved.index, saved.sheet));
+            };
+            if *text != saved.text {
+                text.clone_from(&saved.text);
+                restored.insert((saved.sheet, saved.index));
+            }
+        }
+        if restored.is_empty() {
+            return Ok(());
+        }
+        self.model.parse_again();
+        let mut cells = Vec::new();
+        for (sheet, worksheet) in self.model.workbook.worksheets.iter().enumerate() {
+            if !restored.iter().any(|(on, _)| *on == sheet as u32) {
+                continue;
+            }
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                if let Some(f) = cell.get_formula() {
+                    if restored.contains(&(sheet as u32, f)) {
+                        cells.push(CellReferenceIndex {
+                            sheet: sheet as u32,
+                            row,
+                            column,
+                        });
+                    }
+                }
+            }
+        }
+        for cell in cells {
+            self.model.note_changed(cell);
+        }
+        Ok(())
     }
 
     /// Puts back formula cells as a structural edit found them. A cell that
