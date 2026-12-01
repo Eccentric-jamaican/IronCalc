@@ -1006,15 +1006,22 @@ fn sheet_input(random: &mut Random, mode: Mode) -> String {
     }
 }
 
-/// What the app writes for `sort`: every cell of the rows in their new
-/// order, a formula copied from its old row to its new one.
-fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, String)> {
+/// The rows of `sort` in their new order: the old row of each new one.
+fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
     let mut rows: Vec<(String, i32)> = (sort.top..=sort.bottom)
         .map(|row| (model.get_model()._get_text_at(sort.sheet, row, sort.key), row))
         .collect();
     rows.sort();
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
+/// What the app writes for `sort` when it cannot move the rows: every cell
+/// of the rows in their new order, a formula copied from its old row to its
+/// new one.
+fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, String)> {
+    let order = sorted_order(model, sort);
     let mut writes = Vec::new();
-    for (offset, (_, from)) in rows.iter().enumerate() {
+    for (offset, from) in order.iter().enumerate() {
         let to = sort.top + offset as i32;
         for column in sort.left..=sort.right {
             let input = model
@@ -1059,6 +1066,7 @@ struct StructuralCounts {
     sheet_steps_incremental: usize,
     sheet_steps_with_record: usize,
     sorts: usize,
+    rows_moved: usize,
 }
 
 /// Runs the history of `seed`: a workbook of two sheets, then thirty
@@ -1100,8 +1108,8 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             .filter(|text| !text.ends_with('='))
             .collect::<Vec<_>>()
     )];
-    let mut undo_stack: Vec<(Vec<String>, usize)> = Vec::new();
-    let mut redo_stack: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut undo_stack: Vec<(Vec<String>, usize, usize)> = Vec::new();
+    let mut redo_stack: Vec<(Vec<String>, usize, usize)> = Vec::new();
     for step_number in 0..30 {
         let count = changed_only.get_model().workbook.worksheets.len();
         let step = match random.below(16) {
@@ -1163,7 +1171,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                     row: *row,
                     column: *column,
                 });
-                undo_stack.push((before_inputs.clone(), 1));
+                undo_stack.push((before_inputs.clone(), 1, 1));
                 redo_stack.clear();
             }
             Step::Lines(lines) => {
@@ -1188,7 +1196,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 assert_eq!(done.is_ok(), mirrored.is_ok(), "seed {seed}: {step:?}");
                 if done.is_ok() {
                     counts.structural += 1;
-                    undo_stack.push((before_inputs.clone(), 1));
+                    undo_stack.push((before_inputs.clone(), 1, 1));
                     redo_stack.clear();
                 } else {
                     expected_texts = None;
@@ -1219,44 +1227,62 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                     if had_sheet_record {
                         counts.sheet_steps_with_record += 1;
                     }
-                    undo_stack.push((before_inputs.clone(), undos));
+                    undo_stack.push((before_inputs.clone(), undos, undos));
                     redo_stack.clear();
                 }
             }
             Step::Sort(sort) => {
+                let order = sorted_order(&changed_only, sort);
                 let writes = sorted_writes(&mut changed_only, sort);
-                for model in [&mut changed_only, &mut everything_model] {
-                    for (row, column, input) in &writes {
-                        model.set_user_input(sort.sheet, *row, *column, input).unwrap();
-                    }
+                for (row, column, input) in &writes {
+                    everything_model
+                        .set_user_input(sort.sheet, *row, *column, input)
+                        .unwrap();
                 }
-                cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
-                    sheet: sort.sheet,
-                    row: *row,
-                    column: *column,
-                }));
+                let moved = changed_only
+                    .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
+                    .is_ok();
+                if moved {
+                    counts.rows_moved += 1;
+                } else {
+                    for (row, column, input) in &writes {
+                        changed_only
+                            .set_user_input(sort.sheet, *row, *column, input)
+                            .unwrap();
+                    }
+                    cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
+                        sheet: sort.sheet,
+                        row: *row,
+                        column: *column,
+                    }));
+                }
                 counts.sorts += 1;
-                undo_stack.push((before_inputs.clone(), writes.len()));
+                let undos = if moved { 1 } else { writes.len() };
+                undo_stack.push((before_inputs.clone(), undos, writes.len()));
                 redo_stack.clear();
             }
             Step::Undo => {
-                let (inputs, undos) = undo_stack.pop().unwrap();
-                for _ in 0..undos {
+                let (inputs, mine, theirs) = undo_stack.pop().unwrap();
+                for _ in 0..mine {
                     changed_only.undo().unwrap();
+                }
+                for _ in 0..theirs {
                     everything_model.undo().unwrap();
                 }
                 expected_inputs = Some(inputs);
-                redo_stack.push((before_inputs.clone(), undos));
+                redo_stack.push((before_inputs.clone(), mine, theirs));
                 counts.undone += 1;
             }
             Step::Redo => {
-                let (inputs, redos) = redo_stack.pop().unwrap();
-                for _ in 0..redos {
+                let (inputs, mine, theirs) = redo_stack.pop().unwrap();
+                for _ in 0..mine {
                     changed_only.redo().unwrap();
+                }
+                for _ in 0..theirs {
                     everything_model.redo().unwrap();
                 }
                 expected_inputs = Some(inputs);
-                undo_stack.push((before_inputs.clone(), redos));
+                undo_stack.push((before_inputs.clone(), mine, theirs));
             }
             Step::Reload => {
                 changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
@@ -1362,9 +1388,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         sheet_steps_incremental,
         sheet_steps_with_record,
         sorts,
+        rows_moved,
     } = counts;
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts, {rows_moved} of them by moving rows; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
     assert!(
@@ -1372,6 +1399,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         "{counts}"
     );
     assert!(sorts > seeds as usize, "{counts}");
+    assert!(rows_moved * 2 > sorts, "{counts}");
     assert!(structural > seeds as usize * 5, "{counts}");
     assert!(complete_before_structural > seeds as usize * 2, "{counts}");
     assert!(
