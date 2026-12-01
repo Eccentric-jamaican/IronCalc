@@ -400,3 +400,186 @@ fn deleting_the_sheet_a_pivot_table_reads_names_the_pivot_table_once_and_not_the
     no_dangling_relationships(&download);
     assert!(part(&download, "xl/pivotTables/pivotTable1.xml").is_none());
 }
+
+fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let item_rels = |props: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"{props}\"/>\
+</Relationships>"
+        )
+    };
+    let props = |id: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\
+<ds:datastoreItem ds:itemID=\"{{{id}}}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs/></ds:datastoreItem>"
+        )
+    };
+    let added: Vec<(&str, String)> = vec![
+        (
+            "customXml/item1.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><bindings><binding ref=\"Sales!$B$2:$B$4\"/></bindings>".to_string(),
+        ),
+        ("customXml/_rels/item1.xml.rels", item_rels("itemProps1.xml")),
+        (
+            "customXml/itemProps1.xml",
+            props("6E5B3E0B-1D5A-4F37-9C61-0B0A6C7B8E11"),
+        ),
+        (
+            "customXml/item2.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><note><text>Quarterly review!</text></note>".to_string(),
+        ),
+        ("customXml/_rels/item2.xml.rels", item_rels("itemProps2.xml")),
+        (
+            "customXml/itemProps2.xml",
+            props("1F2E3D4C-5B6A-4798-8A9B-0C1D2E3F4A5B"),
+        ),
+        (
+            "customXml/item3.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><source><sheet>Sales</sheet><cell>A1</cell></source>".to_string(),
+        ),
+        ("customXml/_rels/item3.xml.rels", item_rels("itemProps3.xml")),
+        (
+            "customXml/itemProps3.xml",
+            props("2A3B4C5D-6E7F-4081-9A2B-3C4D5E6F7A8B"),
+        ),
+        (
+            "xl/tables/tableSingleCells1.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<singleXmlCells xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<singleXmlCell id=\"1\" r=\"B3\" connectionId=\"0\"><xmlCellPr id=\"1\" uniqueName=\"amount\"><xmlPr mapId=\"1\" xpath=\"/r/amount\" xmlDataType=\"decimal\"/></xmlCellPr></singleXmlCell>\
+<singleXmlCell id=\"2\" r=\"C9\" connectionId=\"0\"><xmlCellPr id=\"2\" uniqueName=\"note\"><xmlPr mapId=\"1\" xpath=\"/r/note\" xmlDataType=\"string\"/></xmlCellPr></singleXmlCell>\
+</singleXmlCells>"
+                .to_string(),
+        ),
+    ];
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().unwrap().to_string();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        let text = String::from_utf8(data.clone()).unwrap_or_default();
+        let data = match name.as_str() {
+            "xl/_rels/workbook.xml.rels" => text
+                .replace(
+                    "</Relationships>",
+                    "<Relationship Id=\"rId91\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item1.xml\"/>\
+<Relationship Id=\"rId92\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item2.xml\"/>\
+<Relationship Id=\"rId93\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item3.xml\"/></Relationships>",
+                )
+                .into_bytes(),
+            "xl/worksheets/_rels/sheet1.xml.rels" => text
+                .replace(
+                    "</Relationships>",
+                    "<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/tableSingleCells\" Target=\"../tables/tableSingleCells1.xml\"/></Relationships>",
+                )
+                .into_bytes(),
+            "[Content_Types].xml" => text
+                .replace(
+                    "</Types>",
+                    "<Override PartName=\"/customXml/itemProps1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/customXml/itemProps2.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/customXml/itemProps3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/xl/tables/tableSingleCells1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml\"/></Types>",
+                )
+                .into_bytes(),
+            _ => data,
+        };
+        writer.start_file(name.as_str(), options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    for (name, text) in added {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn custom_items(bytes: &[u8]) -> Vec<String> {
+    parts(bytes)
+        .into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.starts_with("customXml/item") && !name.contains("Props"))
+        .collect()
+}
+
+#[test]
+fn custom_xml_naming_moved_cells_is_dropped_with_a_notice_and_xml_mapped_cells_move() {
+    let source = with_custom_xml(CARRY);
+    let mut model = UserModel::from_model(opened(&source));
+    let untouched = written(model.get_model());
+    assert_eq!(
+        custom_items(&untouched),
+        [
+            "customXml/item1.xml",
+            "customXml/item2.xml",
+            "customXml/item3.xml"
+        ]
+    );
+    no_dangling_relationships(&untouched);
+
+    model.insert_rows(0, 1, 1).unwrap();
+    let moved = written(model.get_model());
+    assert_eq!(
+        custom_items(&moved),
+        ["customXml/item2.xml", "customXml/item3.xml"]
+    );
+    assert!(part(&moved, "customXml/itemProps1.xml").is_none());
+    let cells = part(&moved, "xl/tables/tableSingleCells1.xml").unwrap();
+    assert!(cells.contains("r=\"B4\""), "{cells}");
+    assert!(cells.contains("r=\"C10\""), "{cells}");
+    let workbook_rels = part(&moved, "xl/_rels/workbook.xml.rels").unwrap();
+    assert!(!workbook_rels.contains("item1.xml"), "{workbook_rels}");
+    no_dangling_relationships(&moved);
+    let whats: Vec<String> = model
+        .get_model()
+        .workbook
+        .carried
+        .text
+        .dropped
+        .iter()
+        .map(|dropped| dropped.what.clone())
+        .collect();
+    assert_eq!(whats, ["custom XML data"]);
+
+    model.undo().unwrap();
+    let back = written(model.get_model());
+    assert_eq!(custom_items(&back), custom_items(&untouched));
+    assert_eq!(
+        part(&back, "customXml/item1.xml"),
+        part(&untouched, "customXml/item1.xml")
+    );
+
+    model.delete_rows(0, 3, 1).unwrap();
+    let deleted = written(model.get_model());
+    let cells = part(&deleted, "xl/tables/tableSingleCells1.xml").unwrap();
+    assert!(!cells.contains("id=\"1\""), "{cells}");
+    assert!(cells.contains("r=\"C8\""), "{cells}");
+    let whats: Vec<String> = model
+        .get_model()
+        .workbook
+        .carried
+        .text
+        .dropped
+        .iter()
+        .map(|dropped| dropped.what.clone())
+        .collect();
+    assert!(
+        whats.contains(&"an XML-mapped cell".to_string()),
+        "{whats:?}"
+    );
+    no_dangling_relationships(&deleted);
+    model.undo().unwrap();
+
+    model.rename_sheet(0, "Revenue").unwrap();
+    let renamed = written(model.get_model());
+    assert_eq!(custom_items(&renamed), ["customXml/item2.xml"]);
+    no_dangling_relationships(&renamed);
+}
