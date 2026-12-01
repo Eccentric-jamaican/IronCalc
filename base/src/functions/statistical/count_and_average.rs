@@ -22,10 +22,10 @@ impl<'a> Model<'a> {
                 CalcResult::Number(value) => {
                     f(value);
                 }
-                CalcResult::Boolean(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                CalcResult::Boolean(value) if !self.is_cell_reference(arg) => {
                     f(if value { 1.0 } else { 0.0 });
                 }
-                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                CalcResult::String(value) if !self.is_cell_reference(arg) => {
                     if let Some(parsed) = self.cast_number(&value) {
                         f(parsed);
                     } else {
@@ -125,10 +125,10 @@ impl<'a> Model<'a> {
                 CalcResult::Number(value) => {
                     f(value);
                 }
-                CalcResult::Boolean(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                CalcResult::Boolean(value) if !self.is_cell_reference(arg) => {
                     f(if value { 1.0 } else { 0.0 });
                 }
-                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                CalcResult::String(value) if !self.is_cell_reference(arg) => {
                     if let Some(parsed) = self.cast_number(&value) {
                         f(parsed);
                     } else {
@@ -314,7 +314,7 @@ impl<'a> Model<'a> {
                     sum += value;
                 }
                 CalcResult::String(s) => {
-                    if let Node::ReferenceKind { .. } = arg {
+                    if self.is_cell_reference(arg) {
                         // Do nothing
                         count += 1.0;
                     } else if let Some(t) = parse_finite_number(&s) {
@@ -365,12 +365,11 @@ impl<'a> Model<'a> {
                 CalcResult::Number(_) => {
                     result += 1.0;
                 }
-                CalcResult::Boolean(_) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                CalcResult::Boolean(_) if !self.is_cell_reference(arg) => {
                     result += 1.0;
                 }
                 CalcResult::String(s)
-                    if !matches!(arg, Node::ReferenceKind { .. })
-                        && parse_finite_number(&s).is_some() =>
+                    if !self.is_cell_reference(arg) && parse_finite_number(&s).is_some() =>
                 {
                     result += 1.0;
                 }
@@ -930,7 +929,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::Boolean(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     vec![Some(if value { 1.0 } else { 0.0 })]
                 } else {
                     return CalcResult::Error {
@@ -941,7 +940,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::Number(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     vec![Some(value)]
                 } else {
                     return CalcResult::Error {
@@ -952,7 +951,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::String(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     if let Some(parsed) = self.cast_number(&value) {
                         vec![Some(parsed)]
                     } else {
@@ -1032,7 +1031,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::Boolean(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     vec![Some(if value { 1.0 } else { 0.0 })]
                 } else {
                     return CalcResult::Error {
@@ -1043,7 +1042,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::Number(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     vec![Some(value)]
                 } else {
                     return CalcResult::Error {
@@ -1054,7 +1053,7 @@ impl<'a> Model<'a> {
                 }
             }
             CalcResult::String(value) => {
-                if !matches!(args[0], Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(&args[0]) {
                     if let Some(parsed) = self.cast_number(&value) {
                         vec![Some(parsed)]
                     } else {

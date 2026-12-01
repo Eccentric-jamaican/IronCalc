@@ -3062,6 +3062,25 @@ impl<'a> Model<'a> {
     }
 
     // Helper function that returns a defined name given the name and scope
+    /// The cell a defined name stands for, when its formula is a reference
+    /// to one cell.
+    pub(crate) fn named_cell(&self, node: &Node) -> Option<CellReferenceIndex> {
+        let Node::DefinedNameKind((name, scope, _)) = node else {
+            return None;
+        };
+        match self.get_parsed_defined_name(name, *scope) {
+            Ok(Some(ParsedDefinedName::CellReference(reference))) => Some(reference),
+            _ => None,
+        }
+    }
+
+    /// True if `node` is a reference to one cell, written out or through a
+    /// defined name. Functions such as SUM and COUNT skip text and booleans
+    /// they read through a reference, and take them when given as values.
+    pub(crate) fn is_cell_reference(&self, node: &Node) -> bool {
+        matches!(node, Node::ReferenceKind { .. }) || self.named_cell(node).is_some()
+    }
+
     fn get_parsed_defined_name(
         &self,
         name: &str,
