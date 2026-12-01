@@ -14,6 +14,7 @@ mod test_conditional_formatting;
 mod test_cut_n_paste;
 mod test_defined_names;
 mod test_delete_row_column_formatting;
+mod test_delete_sheet_names;
 mod test_diff_queue;
 mod test_diff_writes;
 mod test_duplicate_sheet;
