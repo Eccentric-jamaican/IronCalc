@@ -189,7 +189,7 @@ impl UserModel<'_> {
             formulas: Vec::new(),
             sheet,
             workbook: workbook_anchors(&self.model),
-            carried: self.model.workbook.carried.text.clone(),
+            carried: self.model.workbook.carried.text.as_ref().clone(),
         })
     }
 
@@ -290,7 +290,7 @@ impl UserModel<'_> {
             formulas,
             sheet,
             workbook: workbook_anchors(&self.model),
-            carried: self.model.workbook.carried.text.clone(),
+            carried: self.model.workbook.carried.text.as_ref().clone(),
         })
     }
 
@@ -340,7 +340,7 @@ impl UserModel<'_> {
                 new_value: Box::new(workbook),
             });
         }
-        if self.model.workbook.carried.text != carried {
+        if *self.model.workbook.carried.text != carried {
             diffs.push(Diff::SetCarried {
                 old_value: Box::new(carried.clone()),
                 new_value: Box::new(carried),

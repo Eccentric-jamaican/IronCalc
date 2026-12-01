@@ -834,5 +834,8 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
             fix(&mut part.rels);
         }
     }
-    Ok(Carried { text, binaries })
+    Ok(Carried {
+        text: Box::new(text),
+        binaries,
+    })
 }
