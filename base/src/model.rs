@@ -497,6 +497,7 @@ impl<'a> Model<'a> {
     ) -> CalcResult {
         match result {
             CalcResult::Range { left, right } => {
+                self.evaluation.shared.make_own();
                 match implicit_intersection(&cell, &Range { left, right }) {
                     Some(cell_reference) => self.evaluate_cell(cell_reference),
                     None => CalcResult::new_error(

@@ -82,7 +82,7 @@ pub(crate) type KeyBuild = std::hash::BuildHasherDefault<KeyHasher>;
 /// `(sheet, row, column)`: a position in the workbook.
 pub(crate) type CellKey = (u32, i32, i32);
 
-fn key(cell: CellReferenceIndex) -> CellKey {
+pub(crate) fn key(cell: CellReferenceIndex) -> CellKey {
     (cell.sheet, cell.row, cell.column)
 }
 
@@ -435,7 +435,7 @@ impl Dependencies {
         Some(reads)
     }
 
-    fn add_cell(&mut self, formula: CellKey, cell: CellKey) {
+    pub(crate) fn add_cell(&mut self, formula: CellKey, cell: CellKey) {
         let reads = self.reads.entry(formula).or_default();
         if reads.areas.iter().any(|area| area.contains(cell)) || reads.cells.contains(&cell) {
             return;
@@ -444,7 +444,7 @@ impl Dependencies {
         self.cell_readers.entry(cell).or_default().insert(formula);
     }
 
-    fn add_area(&mut self, formula: CellKey, area: Area) {
+    pub(crate) fn add_area(&mut self, formula: CellKey, area: Area) {
         let reads = self.reads.entry(formula).or_default();
         if reads.areas.contains(&area) {
             return;
@@ -2236,6 +2236,7 @@ impl<'a> Model<'a> {
             self.evaluation.circular.clear();
         }
         let state = &mut self.evaluation;
+        state.shared.clear();
         state.cells.clear();
         state.stack.clear();
         state.seen.clear();
@@ -2332,8 +2333,18 @@ impl<'a> Model<'a> {
                 self.record_seen(cell_reference, Seen::Empty);
                 CalcResult::EmptyCell
             }
-            Found::Spill(anchor) => self.evaluate_spill_cell(cell_reference, anchor),
+            Found::Spill(anchor) => {
+                self.evaluation.shared.make_own();
+                self.evaluation.read_another_turn = true;
+                self.evaluate_spill_cell(cell_reference, anchor)
+            }
             Found::Formula(formula_cell) => {
+                if formula_cell.array.is_some() {
+                    self.evaluation.shared.make_own();
+                }
+                if self.evaluation.root != Some(cell_reference) {
+                    self.evaluation.read_another_turn = true;
+                }
                 self.evaluate_formula_cell(cell_reference, formula_cell)
             }
             Found::Constant(value) => value,
@@ -2678,16 +2689,15 @@ impl<'a> Model<'a> {
             return;
         };
         for sheet in [left.sheet, right.sheet] {
-            self.evaluation.dependencies.add_area(
-                reader,
-                Area {
-                    sheet,
-                    row1: left.row.min(right.row),
-                    column1: left.column.min(right.column),
-                    row2: left.row.max(right.row),
-                    column2: left.column.max(right.column),
-                },
-            );
+            let area = Area {
+                sheet,
+                row1: left.row.min(right.row),
+                column1: left.column.min(right.column),
+                row2: left.row.max(right.row),
+                column2: left.column.max(right.column),
+            };
+            self.evaluation.dependencies.add_area(reader, area);
+            self.evaluation.shared.read_area(reader, area);
         }
     }
 
@@ -2722,7 +2732,9 @@ impl<'a> Model<'a> {
                 column1,
                 row2,
                 column2,
-            });
+            };
+            self.note_empty_read_for_sharing(&range);
+            self.evaluation.seen_ranges.push(range);
         }
     }
 

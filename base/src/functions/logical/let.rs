@@ -143,7 +143,11 @@ impl<'a> Model<'a> {
             // CalcResult::Range stores only bounds (no cell data), so range bindings are
             // effectively lazy — values are only read when a consuming function iterates the range.
             // A reference stays a reference, also to a single cell.
-            let val = self.evaluate_node_with_reference(&cloned[2 * i + 1], cell);
+            self.evaluation.shared.unbind(raw_id);
+            let val = match self.shared_array_value(&cloned[2 * i + 1], cell, Some(raw_id)) {
+                Some(val) => val,
+                None => self.evaluate_node_with_reference(&cloned[2 * i + 1], cell),
+            };
             self.variable_stack.insert(raw_id, val);
         }
 
@@ -153,6 +157,7 @@ impl<'a> Model<'a> {
         // Remove only the ids introduced by this LET frame.
         for id in bound_ids {
             self.variable_stack.remove(&id);
+            self.evaluation.shared.unbind(id);
         }
 
         result

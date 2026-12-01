@@ -540,7 +540,11 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let data = match self.eval_to_array(&args[0], cell) {
+        let data = match self.shared_array_value(&args[0], cell, None) {
+            Some(value) => self.result_to_array(value, cell),
+            None => self.eval_to_array(&args[0], cell),
+        };
+        let data = match data {
             Ok(d) => d,
             Err(e) => return e,
         };
