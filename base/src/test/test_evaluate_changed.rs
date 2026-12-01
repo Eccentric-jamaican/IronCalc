@@ -1862,7 +1862,9 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
 /// another array took, so that evaluating the stored workbook again changed
 /// it, or in which a reload gave other values than a full evaluation in
 /// memory.
-const VALUE_HISTORIES: [u64; 10] = [2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19658];
+const VALUE_HISTORIES: [u64; 12] = [
+    2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714,
+];
 
 #[test]
 fn value_histories_with_a_loop_verdict_settle_in_one_evaluation() {
