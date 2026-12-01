@@ -21,6 +21,8 @@
 //! | pivot cache | `worksheetSource@ref`, `@sheet` | its source is deleted |
 //! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
 //! | threaded comment | `threadedComment@ref` | its cell is deleted |
+//! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
+//! | custom XML data | none it can move: a `Sheet!A1` it holds, or the name of a renamed or deleted sheet | the edit changes such a reference |
 //!
 //! After a drop, whatever depended on the dropped piece goes too (`prune`):
 //! the frame of a dropped chart, the pivot tables of a dropped cache, the
@@ -44,6 +46,10 @@ pub const CONTROL_PROPERTIES: &str = "application/vnd.ms-excel.controlproperties
 pub const SLICER: &str = "application/vnd.ms-excel.slicer+xml";
 pub const SLICER_CACHE: &str = "application/vnd.ms-excel.slicerCache+xml";
 pub const TABLE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+pub const TABLE_SINGLE_CELLS: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml";
+pub const CUSTOM_XML_PROPERTIES: &str =
+    "application/vnd.openxmlformats-officedocument.customXmlProperties+xml";
 pub const CHARTSHEET: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml";
 
@@ -65,6 +71,8 @@ pub const KINDS: &[&str] = &[
     "pivot cache",
     "pivot table",
     "threaded comment",
+    "XML-mapped cell",
+    "custom XML data",
 ];
 
 /// Elements that are dropped whole when a reference in them is lost.
@@ -879,6 +887,53 @@ impl CarriedText {
                         dropped.extend(context.dropped);
                     }
                 }
+                TABLE_SINGLE_CELLS => {
+                    if let Some(owner) = owner {
+                        let mut lost = 0;
+                        document.root.retain_elements(|cell| {
+                            let Some(at) = cell.get("r").map(str::to_string) else {
+                                return true;
+                            };
+                            match refs::range_text(shift, owner, &at) {
+                                Some(moved) => {
+                                    cell.set("r", &moved);
+                                    true
+                                }
+                                None => {
+                                    lost += 1;
+                                    false
+                                }
+                            }
+                        });
+                        if lost > 0 {
+                            dropped.push(Dropped {
+                                sheet: Some(owner.to_string()),
+                                what: if lost == 1 {
+                                    "an XML-mapped cell".to_string()
+                                } else {
+                                    format!("{lost} XML-mapped cells")
+                                },
+                                why: "the cells they were on were deleted".to_string(),
+                            });
+                        }
+                        if document.root.elements().next().is_none() {
+                            gone_parts.insert(part.path.clone());
+                            continue;
+                        }
+                    }
+                }
+                _ if is_custom_xml_item(&part.path, content_type) => {
+                    if names_moved_cells(&document.root, shift) {
+                        gone_parts.insert(part.path.clone());
+                        dropped.push(Dropped {
+                            sheet: None,
+                            what: "custom XML data".to_string(),
+                            why: "it names cells or a sheet the edit changed, and it cannot be updated"
+                                .to_string(),
+                        });
+                    }
+                    continue;
+                }
                 _ => continue,
             }
             if document.root != before {
@@ -1130,6 +1185,43 @@ impl CarriedText {
     }
 }
 
+/// A custom XML data part of the package (`customXml/item1.xml`), not its
+/// properties part.
+fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
+    path.to_lowercase().starts_with("customxml/") && content_type != CUSTOM_XML_PROPERTIES
+}
+
+/// True if custom XML data, which IronCalc cannot read, holds a reference
+/// the edit changes: an attribute or text with a `Sheet!A1` reference that
+/// moves or is lost, or that is the whole name of a renamed or deleted
+/// sheet. Such data is dropped: it would point at the wrong cells.
+fn names_moved_cells(root: &Element, shift: &Shift) -> bool {
+    let changed = |value: &str| {
+        let value = value.trim();
+        if value.is_empty() {
+            return false;
+        }
+        let moved = refs::formula(shift, None, value);
+        if moved.lost || moved.text != value {
+            return true;
+        }
+        matches!(shift, Shift::Rename { .. } | Shift::DeleteSheet { .. })
+            && refs::sheet_name(shift, value).as_deref() != Some(value)
+    };
+    let mut found = false;
+    root.walk(&mut |element| {
+        if found {
+            return;
+        }
+        found = element.attributes.iter().any(|(_, value)| changed(value))
+            || element.children.iter().any(|child| match child {
+                Node::Text(text) => changed(text),
+                _ => false,
+            });
+    });
+    found
+}
+
 /// Relationship kinds whose target, once gone, takes what uses it along.
 /// Kinds such as images and printer settings are kept as bytes and never go.
 fn is_pruned_kind(kind: &str) -> bool {
@@ -1148,6 +1240,8 @@ fn is_pruned_kind(kind: &str) -> bool {
         "/timeline",
         "/timelineCache",
         "/chartUserShapes",
+        "/customXml",
+        "/tableSingleCells",
     ]
     .iter()
     .any(|end| kind.ends_with(end))
