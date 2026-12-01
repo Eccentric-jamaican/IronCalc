@@ -22,7 +22,7 @@
 //! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
 //! | threaded comment | `threadedComment@ref` | its cell is deleted |
 //! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
-//! | custom XML data | none it can move: a `Sheet!A1` it holds, or the name of a renamed or deleted sheet | the edit changes such a reference |
+//! | custom XML data | none it can move: a field whose whole value is a `Sheet!A1` reference, or a field named for a sheet whose value is a renamed or deleted sheet | the edit changes such a field |
 //!
 //! After a drop, whatever depended on the dropped piece goes too (`prune`):
 //! the frame of a dropped chart, the pivot tables of a dropped cache, the
@@ -1191,21 +1191,24 @@ fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
     path.to_lowercase().starts_with("customxml/") && content_type != CUSTOM_XML_PROPERTIES
 }
 
-/// True if custom XML data, which IronCalc cannot read, holds a reference
-/// the edit changes: an attribute or text with a `Sheet!A1` reference that
-/// moves or is lost, or that is the whole name of a renamed or deleted
-/// sheet. Such data is dropped: it would point at the wrong cells.
+/// True if custom XML data, which IronCalc cannot read, binds cells the edit
+/// changes. Only a field shown to be a binding counts: one whose whole value
+/// is a `Sheet!A1` reference that moves or is lost, or one named for a sheet
+/// (`sheet`, `sheetName`) whose whole value is the name of a renamed or
+/// deleted sheet. Words that merely mention a sheet or a reference stay.
 fn names_moved_cells(root: &Element, shift: &Shift) -> bool {
-    let changed = |value: &str| {
+    let changed = |field: &str, value: &str| {
         let value = value.trim();
         if value.is_empty() {
             return false;
         }
-        let moved = refs::formula(shift, None, value);
-        if moved.lost || moved.text != value {
-            return true;
+        if refs::is_sheet_reference(value) {
+            let moved = refs::formula(shift, None, value);
+            return moved.lost || moved.text != value;
         }
-        matches!(shift, Shift::Rename { .. } | Shift::DeleteSheet { .. })
+        let local = field.rsplit(':').next().unwrap_or(field);
+        local.to_lowercase().contains("sheet")
+            && matches!(shift, Shift::Rename { .. } | Shift::DeleteSheet { .. })
             && refs::sheet_name(shift, value).as_deref() != Some(value)
     };
     let mut found = false;
@@ -1213,9 +1216,13 @@ fn names_moved_cells(root: &Element, shift: &Shift) -> bool {
         if found {
             return;
         }
-        found = element.attributes.iter().any(|(_, value)| changed(value))
+        found = element
+            .attributes
+            .iter()
+            .filter(|(name, _)| !name.starts_with("xmlns"))
+            .any(|(name, value)| changed(name, value))
             || element.children.iter().any(|child| match child {
-                Node::Text(text) => changed(text),
+                Node::Text(text) => changed(element.local(), text),
                 _ => false,
             });
     });

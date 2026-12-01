@@ -113,7 +113,6 @@ pub fn save_to_xlsx(model: &Model, file_name: &str) -> Result<(), XlsxError> {
 pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<W, XlsxError> {
     let workbook = &model.workbook;
     let mut text = carry::prepared(workbook);
-    text.set_left_out_property(left_out::property_value(&text.dropped).as_deref());
     let order = carry::sheet_order(workbook, &text);
     // The active tab is the sheet the workbook opened on, or the first
     // visible sheet when that one is hidden or gone.
@@ -129,11 +128,13 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
         .or_else(|| workbook.worksheets.iter().position(visible))
         .unwrap_or(0);
     let noted;
+    let mut note_at = None;
     let workbook = match left_out::note_text(&text.dropped) {
         Some(note) => {
             let mut copy = workbook.clone();
             if let Some(sheet) = copy.worksheets.get_mut(selected_sheet) {
                 let comment = left_out::report_note(&sheet.comments, &note);
+                note_at = Some(left_out::note_place(&sheet.name, &comment.cell_ref));
                 sheet.comments.push(comment);
             }
             noted = copy;
@@ -141,6 +142,9 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
         }
         None => workbook,
     };
+    text.set_left_out_property(
+        left_out::property_value(&text.dropped, note_at.as_deref()).as_deref(),
+    );
     let selected_listed = order
         .iter()
         .position(|listed| *listed == carry::Listed::Worksheet(selected_sheet))
