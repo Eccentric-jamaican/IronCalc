@@ -123,8 +123,90 @@ pub fn report_note(comments: &[Comment], text: &str) -> Comment {
     }
 }
 
-fn is_property(element: &Element) -> bool {
-    element.local() == "property" && element.get("name") == Some(PROPERTY)
+fn is_named(element: &Element, name: &str) -> bool {
+    element.local() == "property" && element.get("name") == Some(name)
+}
+
+/// The text value of the custom property `name` in a custom properties part
+/// (`docProps/custom.xml`), whatever prefixes the part gives its elements.
+pub fn text_property(xml: &str, name: &str) -> Option<String> {
+    let document = xml::parse_document(xml).ok()?;
+    let property = document
+        .root
+        .elements()
+        .find(|element| is_named(element, name))?;
+    let value = property.elements().next()?.text();
+    Some(value)
+}
+
+/// The custom properties part `xml` with the text property `name` set to
+/// `value`, or taken away for `None`. Its other properties, its prefixes and
+/// its declarations stay; a new property takes the root's prefix and the
+/// prefix bound to the property types namespace, and the next free `pid`.
+/// `None` when `xml` is not XML.
+pub fn with_text_property(xml: &str, name: &str, value: Option<&str>) -> Option<String> {
+    let mut document = xml::parse_document(xml).ok()?;
+    let before = document.root.clone();
+    document
+        .root
+        .retain_elements(|element| !is_named(element, name));
+    if let Some(value) = value {
+        let prefix = document
+            .root
+            .prefix()
+            .map(|prefix| format!("{prefix}:"))
+            .unwrap_or_default();
+        let types = document
+            .root
+            .attributes
+            .iter()
+            .find(|(attribute, namespace)| namespace == TYPES_NS && attribute.starts_with("xmlns:"))
+            .map(|(attribute, _)| attribute.trim_start_matches("xmlns:").to_string());
+        let types = match types {
+            Some(types) => types,
+            None => {
+                let mut types = "vt".to_string();
+                while document
+                    .root
+                    .attributes
+                    .iter()
+                    .any(|(attribute, _)| *attribute == format!("xmlns:{types}"))
+                {
+                    types.push('t');
+                }
+                document
+                    .root
+                    .attributes
+                    .push((format!("xmlns:{types}"), TYPES_NS.to_string()));
+                types
+            }
+        };
+        let next_id = before
+            .elements()
+            .filter_map(|element| element.get("pid")?.parse::<u32>().ok())
+            .max()
+            .unwrap_or(1)
+            + 1;
+        let mut text = Element::new(&format!("{types}:lpwstr"));
+        text.children.push(Node::Text(value.to_string()));
+        let mut property = Element::new(&format!("{prefix}property"));
+        property.set("fmtid", FORMAT_ID);
+        property.set("pid", &next_id.to_string());
+        property.set("name", name);
+        property.children.push(Node::Element(text));
+        document.root.children.push(Node::Element(property));
+    }
+    if document.root == before {
+        return Some(xml.to_string());
+    }
+    Some(document.to_xml())
+}
+
+/// A custom properties part with no property.
+pub fn empty_properties() -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"{CUSTOM_PROPERTIES_NS}\" xmlns:vt=\"{TYPES_NS}\"/>"
+    )
 }
 
 impl CarriedText {
@@ -143,7 +225,10 @@ impl CarriedText {
         let Ok(document) = xml::parse_document(&part.xml) else {
             return false;
         };
-        let found = document.root.elements().any(is_property);
+        let found = document
+            .root
+            .elements()
+            .any(|element| is_named(element, PROPERTY));
         found
     }
 
@@ -181,71 +266,17 @@ impl CarriedText {
             self.parts.push(TextPart {
                 path,
                 content_type: CUSTOM_PROPERTIES.to_string(),
-                xml: format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"{CUSTOM_PROPERTIES_NS}\" xmlns:vt=\"{TYPES_NS}\"/>"
-                ),
+                xml: empty_properties(),
                 rels: Vec::new(),
             });
         }
         let Some(part) = self.custom_properties() else {
             return;
         };
-        let Ok(mut document) = xml::parse_document(&part.xml) else {
-            return;
-        };
-        let before = document.root.clone();
-        document
-            .root
-            .retain_elements(|element| !is_property(element));
-        if let Some(value) = value {
-            let prefix = document
-                .root
-                .prefix()
-                .map(|prefix| format!("{prefix}:"))
-                .unwrap_or_default();
-            let types = document
-                .root
-                .attributes
-                .iter()
-                .find(|(name, namespace)| namespace == TYPES_NS && name.starts_with("xmlns:"))
-                .map(|(name, _)| name.trim_start_matches("xmlns:").to_string());
-            let types = match types {
-                Some(types) => types,
-                None => {
-                    let mut types = "vt".to_string();
-                    while document
-                        .root
-                        .attributes
-                        .iter()
-                        .any(|(name, _)| *name == format!("xmlns:{types}"))
-                    {
-                        types.push('t');
-                    }
-                    document
-                        .root
-                        .attributes
-                        .push((format!("xmlns:{types}"), TYPES_NS.to_string()));
-                    types
-                }
-            };
-            let next_id = document
-                .root
-                .elements()
-                .filter_map(|element| element.get("pid")?.parse::<u32>().ok())
-                .max()
-                .unwrap_or(1)
-                + 1;
-            let mut text = Element::new(&format!("{types}:lpwstr"));
-            text.children.push(Node::Text(value.to_string()));
-            let mut property = Element::new(&format!("{prefix}property"));
-            property.set("fmtid", FORMAT_ID);
-            property.set("pid", &next_id.to_string());
-            property.set("name", PROPERTY);
-            property.children.push(Node::Element(text));
-            document.root.children.push(Node::Element(property));
-        }
-        if document.root != before {
-            part.xml = document.to_xml();
+        if let Some(xml) = with_text_property(&part.xml, PROPERTY, value) {
+            if xml != part.xml {
+                part.xml = xml;
+            }
         }
     }
 }
