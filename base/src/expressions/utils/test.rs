@@ -227,3 +227,9 @@ fn test_a1_identifier_allows_r_and_c() {
     assert!(!is_valid_a1_identifier("A23"));
     assert!(!is_valid_a1_identifier("true"));
 }
+
+#[test]
+fn a_word_too_long_for_a_column_is_not_a_column() {
+    assert!(column_to_number("SETTINGS").is_err());
+    assert!(column_to_number("ZZZZZZZZZZZZZZZZ").is_err());
+}
