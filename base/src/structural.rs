@@ -894,11 +894,13 @@ impl Model<'_> {
     }
 
     /// The upper-case names of the defined names and tables that can mean
-    /// something else once a sheet is added, renamed or deleted under one of
-    /// `names` (upper case): a defined name whose formula names one of them
-    /// as a sheet, a table on such a sheet, a defined name that belongs to the
-    /// deleted sheet `deleted` (its id and upper-case name), a table on it,
-    /// and a defined name whose formula uses any of these, and so on. The
+    /// something else once a sheet is added, renamed, deleted or moved under
+    /// one of `names` (upper case): a defined name whose formula names one of
+    /// them as a sheet or calls a function of `ABOUT_SHEETS`, as a LAMBDA
+    /// that calls `SHEETS()` does, a table on such a sheet, a defined name
+    /// that belongs to the deleted sheet `deleted` (its id and upper-case
+    /// name), a table on it, and a defined name whose formula uses any of
+    /// these, and so on. The
     /// record of reads keeps what a formula read through a name, so only the
     /// formulas that use these names have to run again.
     pub(crate) fn names_about_sheets(
@@ -921,7 +923,8 @@ impl Model<'_> {
         for defined in &self.workbook.defined_names {
             let formula = defined.formula.to_uppercase();
             let scoped = deleted.is_some_and(|(id, _)| defined.sheet_id == Some(id));
-            if scoped || names_a_sheet(&formula, names) {
+            let about_sheets = ABOUT_SHEETS.iter().any(|function| formula.contains(function));
+            if scoped || about_sheets || names_a_sheet(&formula, names) {
                 words.push(defined.name.to_uppercase());
             } else {
                 left.push((defined.name.to_uppercase(), formula));
