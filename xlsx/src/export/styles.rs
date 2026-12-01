@@ -211,6 +211,19 @@ fn get_cell_xfs_xml(styles: &Styles) -> String {
         } else {
             ""
         };
+        let apply_protection_str = if cell_xf.apply_protection || cell_xf.protection.is_some() {
+            r#" applyProtection="1""#
+        } else {
+            ""
+        };
+        let protection = match &cell_xf.protection {
+            Some(protection) => format!(
+                "<protection locked=\"{}\" hidden=\"{}\"/>",
+                i32::from(protection.locked),
+                i32::from(protection.hidden)
+            ),
+            None => String::new(),
+        };
         let properties = format!(
             "xfId=\"{xf_id}\" \
                 borderId=\"{border_id}\" \
@@ -222,13 +235,18 @@ fn get_cell_xfs_xml(styles: &Styles) -> String {
                 {apply_font_str}\
                 {apply_fill_str}\
                 {apply_number_format_str}\
-                {apply_border_str}"
+                {apply_border_str}\
+                {apply_protection_str}"
         );
-        if let Some(alignment) = &cell_xf.alignment {
-            let alignment = get_alignment(alignment);
-            cell_xfs_str.push(format!("<xf {properties}>{alignment}</xf>"));
-        } else {
+        let alignment = cell_xf
+            .alignment
+            .as_ref()
+            .map(get_alignment)
+            .unwrap_or_default();
+        if alignment.is_empty() && protection.is_empty() {
             cell_xfs_str.push(format!("<xf {properties}/>"));
+        } else {
+            cell_xfs_str.push(format!("<xf {properties}>{alignment}{protection}</xf>"));
         }
     }
     let style_count = cell_xfs.len();
@@ -268,10 +286,17 @@ pub(crate) fn get_styles_xml(model: &Workbook) -> String {
     let cell_xfs = get_cell_xfs_xml(styles);
     let cell_styles = get_cell_styles_xml(styles);
     let dxfs = get_dxfs_xml(styles);
+    let carried_styles = &model.carried.text.styles;
+    let carried: String = carried_styles
+        .elements
+        .iter()
+        .map(|fragment| fragment.xml.as_str())
+        .collect();
+    let root_attributes = super::carry::attributes_text(&carried_styles.root_attributes);
 
     format!(
         "{XML_DECLARATION}
-<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"{root_attributes}>\
 {number_formats}\
 {fonts}\
 {fills}\
@@ -280,6 +305,7 @@ pub(crate) fn get_styles_xml(model: &Workbook) -> String {
 {cell_xfs}\
 {cell_styles}\
 {dxfs}\
+{carried}\
 </styleSheet>"
     )
 }

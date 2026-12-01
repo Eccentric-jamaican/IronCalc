@@ -1,8 +1,9 @@
 use std::{collections::HashMap, io::Read};
 
 use ironcalc_base::types::{
-    Alignment, Border, BorderItem, BorderStyle, CellStyleXfs, CellStyles, CellXfs, Color, Dxf,
-    DxfFont, Fill, Font, FontScheme, HorizontalAlignment, NumFmt, Styles, Theme, VerticalAlignment,
+    Alignment, Border, BorderItem, BorderStyle, CellProtection, CellStyleXfs, CellStyles, CellXfs,
+    Color, Dxf, DxfFont, Fill, Font, FontScheme, HorizontalAlignment, NumFmt, Styles, Theme,
+    VerticalAlignment,
 };
 use std::io::BufReader;
 
@@ -357,6 +358,15 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         // TODO: Pivot Tables
         // let pivotButton = get_bool(xfs, "pivotButton");
 
+        let protection = xfs
+            .children()
+            .find(|n| n.has_tag_name("protection"))
+            .map(|node| CellProtection {
+                locked: !matches!(node.attribute("locked"), Some("0") | Some("false")),
+                hidden: matches!(node.attribute("hidden"), Some("1") | Some("true")),
+            })
+            .filter(|protection| !protection.locked || protection.hidden);
+
         let alignment_nodes = xfs
             .children()
             .filter(|n| n.has_tag_name("alignment"))
@@ -413,6 +423,7 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
             apply_fill,
             quote_prefix,
             alignment,
+            protection,
         });
     }
 

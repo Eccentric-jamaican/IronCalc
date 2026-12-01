@@ -138,6 +138,7 @@ impl Writes {
                 last_column - first_column + 1,
                 order.len() as i32,
             ),
+            Diff::SetCarried { .. } => {}
             Diff::SetColumnWidth { sheet, column, .. }
             | Diff::SetColumnHidden { sheet, column, .. }
             | Diff::SetColumnStyle { sheet, column, .. }
