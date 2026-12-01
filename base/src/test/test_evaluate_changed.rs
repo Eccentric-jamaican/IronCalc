@@ -1870,3 +1870,39 @@ fn value_histories_with_a_loop_verdict_settle_in_one_evaluation() {
         value_history(seed, &mut ValueCounts::default());
     }
 }
+
+/// Histories of the structural comparison: loop verdicts that let go of
+/// cells another array took (1974, 11550), and a whole-column XLOOKUP of an
+/// empty cell whose answer depended on how far the sheet's used area reached
+/// (14512, 17407). They come from the comparison before it moved sheets.
+const STRUCTURAL_HISTORIES: [u64; 4] = [1974, 11550, 14512, 17407];
+
+#[test]
+fn structural_histories_settle_and_follow_the_used_area() {
+    for seed in STRUCTURAL_HISTORIES {
+        structural_history(seed, false, &mut StructuralCounts::default());
+    }
+}
+
+#[test]
+fn a_whole_column_lookup_of_an_empty_cell_finds_the_empty_cells_past_the_used_area() {
+    let mut model = new_empty_model();
+    for row in 1..=3 {
+        model._set(&format!("A{row}"), &(row * 10).to_string());
+        model._set(&format!("B{row}"), &format!("r{row}"));
+    }
+    model._set("D1", "=XLOOKUP(C1,A:A,B:B,\"none\")");
+    model._set("D2", "=XLOOKUP(C1,A:A,B:B,\"none\",0,-1)");
+    model._set("D3", "=XMATCH(C1,A:A)");
+    model._set("D4", "=XMATCH(C1,A:A,0,-1)");
+    model._set("D5", "=XLOOKUP(5,A:A,B:B,\"none\",-1)");
+    model._set("D6", "=XLOOKUP(-5,A:A,B:B,\"none\",1)");
+    model._set("D7", "=XLOOKUP(20,A:A,B:B,\"none\")");
+    model.evaluate();
+    let shown: Vec<String> = (1..=7).map(|row| model._get_text(&format!("D{row}"))).collect();
+    assert_eq!(shown, ["0", "0", "4", "1048576", "0", "0", "r2"]);
+    model._set("F9", "x");
+    assert!(ran(&mut model, &["F9"]).is_some());
+    let after: Vec<String> = (1..=7).map(|row| model._get_text(&format!("D{row}"))).collect();
+    assert_eq!(after, shown);
+}
