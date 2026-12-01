@@ -583,3 +583,127 @@ fn custom_xml_naming_moved_cells_is_dropped_with_a_notice_and_xml_mapped_cells_m
     assert_eq!(custom_items(&renamed), ["customXml/item2.xml"]);
     no_dangling_relationships(&renamed);
 }
+
+fn with_prefixed_custom_properties(bytes: &[u8]) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().unwrap().to_string();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        let text = String::from_utf8(data.clone()).unwrap_or_default();
+        let data = match name.as_str() {
+            "_rels/.rels" => text
+                .replace(
+                    "</Relationships>",
+                    "<Relationship Id=\"rId9\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\" Target=\"docProps/custom.xml\"/></Relationships>",
+                )
+                .into_bytes(),
+            "[Content_Types].xml" => text
+                .replace(
+                    "</Types>",
+                    "<Override PartName=\"/docProps/custom.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/></Types>",
+                )
+                .into_bytes(),
+            _ => data,
+        };
+        writer.start_file(name.as_str(), options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.start_file("docProps/custom.xml", options).unwrap();
+    writer
+        .write_all(
+            b"<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:Properties xmlns:p=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:t=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><p:property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"Region\"><t:lpwstr>North</t:lpwstr></p:property></p:Properties>",
+        )
+        .unwrap();
+    writer.finish().unwrap().into_inner()
+}
+
+fn report_notes(bytes: &[u8]) -> Vec<String> {
+    parts(bytes)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("xl/comments"))
+        .map(|(_, data)| String::from_utf8(data).unwrap())
+        .filter(|text| text.contains("Standard Store left out of this file:"))
+        .collect()
+}
+
+#[test]
+fn a_download_says_what_was_dropped_in_a_property_and_a_note_that_reading_it_again_removes() {
+    let mut model = UserModel::from_model(opened(CARRY));
+    let untouched = written(model.get_model());
+    assert!(report_notes(&untouched).is_empty());
+    assert!(part(&untouched, "docProps/custom.xml").is_none());
+
+    model.delete_rows(0, 2, 6).unwrap();
+    let download = written(model.get_model());
+    no_dangling_relationships(&download);
+    let custom = part(&download, "docProps/custom.xml").unwrap();
+    assert!(
+        custom.contains("name=\"Left out by Standard Store\""),
+        "{custom}"
+    );
+    assert!(
+        custom.contains("a chart on Sales: cells it charted were deleted"),
+        "{custom}"
+    );
+    assert!(part(&download, "_rels/.rels")
+        .unwrap()
+        .contains("docProps/custom.xml"));
+    assert!(part(&download, "[Content_Types].xml")
+        .unwrap()
+        .contains("/docProps/custom.xml"));
+    let notes = report_notes(&download);
+    assert_eq!(notes.len(), 1);
+    assert!(part(&download, "xl/comments1.xml").is_some(), "{notes:?}");
+    assert!(
+        notes[0].contains("- a chart on Sales: cells it charted were deleted"),
+        "{notes:?}"
+    );
+    assert!(notes[0].contains("Standard Store"), "{notes:?}");
+
+    let again = opened(&download);
+    assert!(again
+        .workbook
+        .worksheets
+        .iter()
+        .all(|sheet| sheet.comments.is_empty()));
+    let second = written(&again);
+    assert!(report_notes(&second).is_empty());
+    assert!(!part(&second, "docProps/custom.xml")
+        .unwrap_or_default()
+        .contains("Left out by Standard Store"));
+    no_dangling_relationships(&second);
+
+    model.undo().unwrap();
+    let undone = written(model.get_model());
+    assert!(report_notes(&undone).is_empty());
+}
+
+#[test]
+fn the_dropped_property_keeps_the_prefixes_and_properties_a_file_already_has() {
+    let source = with_prefixed_custom_properties(CARRY);
+    let mut model = UserModel::from_model(opened(&source));
+    model.delete_rows(0, 2, 6).unwrap();
+    let download = written(model.get_model());
+    let custom = part(&download, "docProps/custom.xml").unwrap();
+    assert!(custom.contains("<p:Properties"), "{custom}");
+    assert!(
+        custom.contains("name=\"Region\"><t:lpwstr>North</t:lpwstr>"),
+        "{custom}"
+    );
+    assert!(
+        custom.contains("<p:property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"3\" name=\"Left out by Standard Store\"><t:lpwstr>"),
+        "{custom}"
+    );
+    no_dangling_relationships(&download);
+    let again = written(&opened(&download));
+    let custom = part(&again, "docProps/custom.xml").unwrap();
+    assert!(custom.contains("name=\"Region\""), "{custom}");
+    assert!(!custom.contains("Left out by Standard Store"), "{custom}");
+}
