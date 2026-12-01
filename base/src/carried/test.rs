@@ -770,3 +770,28 @@ fn a_deleted_sheet_takes_its_pieces_along_so_a_sheet_added_later_starts_bare() {
     model.undo().unwrap();
     assert_eq!(model.get_model().workbook.carried.text.sheets.len(), 1);
 }
+
+#[test]
+fn a_custom_property_is_read_and_set_by_its_name_whatever_the_prefixes() {
+    use super::left_out::{text_property, with_text_property};
+    let prefixed = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:Properties xmlns:p=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\" xmlns:t=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"><p:property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"2\" name=\"Region\"><t:lpwstr>North</t:lpwstr></p:property><p:property name=\"Marker\" pid=\"4\" fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\"><t:lpwstr>old</t:lpwstr></p:property></p:Properties>";
+    assert_eq!(text_property(prefixed, "Region").as_deref(), Some("North"));
+    assert_eq!(text_property(prefixed, "Marker").as_deref(), Some("old"));
+    assert_eq!(text_property(prefixed, "Missing"), None);
+
+    let set = with_text_property(prefixed, "Marker", Some("new & better")).unwrap();
+    assert_eq!(
+        text_property(&set, "Marker").as_deref(),
+        Some("new & better")
+    );
+    assert_eq!(text_property(&set, "Region").as_deref(), Some("North"));
+    assert_eq!(set.matches("name=\"Marker\"").count(), 1, "{set}");
+    assert!(
+        set.contains("<p:property fmtid=\"{D5CDD505-2E9C-101B-9397-08002B2CF9AE}\" pid=\"5\" name=\"Marker\"><t:lpwstr>new &amp; better</t:lpwstr></p:property>"),
+        "{set}"
+    );
+    let gone = with_text_property(&set, "Marker", None).unwrap();
+    assert_eq!(text_property(&gone, "Marker"), None);
+    assert!(gone.contains("name=\"Region\""), "{gone}");
+    assert_eq!(with_text_property("not xml <", "Marker", Some("x")), None);
+}
