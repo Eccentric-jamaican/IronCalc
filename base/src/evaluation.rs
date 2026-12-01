@@ -1535,13 +1535,15 @@ impl<'a> Model<'a> {
     /// leave a sheet that evaluates differently, and how it gets there can
     /// depend on the order the run started from. So:
     ///
-    /// * a first run that starts from the kept order and leaves every array
-    ///   and spill cell where it found them (`Model::spill_layout`) is the
-    ///   result: the sheet evaluates to itself;
+    /// * a run in which nothing an earlier evaluation left decided anything
+    ///   (`Model::evaluate_once_from`) is the result, as is a first run that
+    ///   starts from the kept order and leaves every array and spill cell
+    ///   where it found them (`Model::spill_layout`): the sheet evaluates to
+    ///   itself;
     /// * otherwise the sheet is put back as it was and runs from natural
     ///   order, as a model just loaded from the workbook does;
-    /// * then, while a run changes the layout, the evaluation runs again from
-    ///   natural order on the sheet the last run left.
+    /// * then, while such a run changes the layout, the evaluation runs again
+    ///   from natural order on the sheet the last run left.
     ///
     /// The result is a sheet that evaluates to itself, reached the same way
     /// in a room and after a reload. A workbook whose arrays keep their cells
@@ -1552,22 +1554,22 @@ impl<'a> Model<'a> {
     fn evaluate_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
         let first_spills = self.dynamic_spills();
         let mut before = Self::layout_of(&first_spills);
-        let kept = self.evaluate_once_from(natural.clone(), start);
+        let (kept, mut leftovers_mattered) = self.evaluate_once_from(natural.clone(), start);
         let mut runs = 1;
-        if kept && self.spill_layout() != before {
+        if leftovers_mattered && kept && self.spill_layout() != before {
             self.restore_dynamic_spills(&first_spills);
-            self.evaluate_once_from(natural, Start::Natural);
+            leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
             runs += 1;
         }
         loop {
             let after = self.spill_layout();
-            if after == before || runs >= MOST_SETTLING_RUNS {
+            if !leftovers_mattered || after == before || runs >= MOST_SETTLING_RUNS {
                 break;
             }
             before = after;
             let natural = self.dynamic_anchors_in_natural_order();
             self.sync_anchor_order(&natural);
-            self.evaluate_once_from(natural, Start::Natural);
+            leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
             runs += 1;
         }
         self.evaluation.runs_in_last_evaluation = runs;
@@ -1593,8 +1595,15 @@ impl<'a> Model<'a> {
     }
 
     /// One run of `evaluate_from`. Returns whether it started from the kept
-    /// order.
-    fn evaluate_once_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) -> bool {
+    /// order, and whether what an earlier evaluation left decided anything:
+    /// a loop verdict, leftover spill cells dropped (`Restart::StaleCells`)
+    /// or not borne out, or a contest between two arrays. Only then can the
+    /// sheet the run leaves evaluate differently.
+    fn evaluate_once_from(
+        &mut self,
+        natural: Vec<CellReferenceIndex>,
+        start: Start,
+    ) -> (bool, bool) {
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
         // The only changes to that sheet within an evaluation are the dropping
@@ -1607,6 +1616,7 @@ impl<'a> Model<'a> {
             _ => Start::Natural,
         };
         let started_kept = start == Start::Kept;
+        let mut leftovers_mattered = false;
         let mut restarts = 0;
         // Anchors whose leftover spill cells taught a fact their spill did
         // not bear out: the evaluation starts over without those cells.
@@ -1635,7 +1645,11 @@ impl<'a> Model<'a> {
             let mut log = RestartLog::new();
             let mut contested = false;
             while let Some(restart) = self.run_pass(&log.circular) {
+                if matches!(restart, Restart::StaleCells(..)) {
+                    leftovers_mattered = true;
+                }
                 if let Restart::Contest(_) = restart {
+                    leftovers_mattered = true;
                     contested = true;
                     log.restarts += 1;
                     break;
@@ -1657,6 +1671,7 @@ impl<'a> Model<'a> {
                 self.leftovers_not_borne_out(&log)
             };
             if !not_borne_out_now.is_empty() {
+                leftovers_mattered = true;
                 not_borne_out.extend(not_borne_out_now);
                 base = first_spills
                     .iter()
@@ -1686,7 +1701,10 @@ impl<'a> Model<'a> {
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
-        started_kept
+        (
+            started_kept,
+            leftovers_mattered || !self.evaluation.circular.is_empty(),
+        )
     }
 
     /// The anchors of `log.leftovers` that do not spill over the leftover cell
