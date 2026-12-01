@@ -674,6 +674,33 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
     assert_eq!(*model.get_model().workbook.carried.text, *before);
 }
 
+/// bitcode decodes a list of diffs with one decoder per field of every
+/// variant, on the stack. Carried pieces held as structs in `SetCarried`
+/// made that decoder 165,672 bytes, and the API's Intern tests overflowed a
+/// 2 MiB thread replaying a queue of diffs. As JSON they add one string
+/// column; the decoder was 144,440 bytes before carried pieces existed.
+#[test]
+fn carried_pieces_add_no_columns_to_the_diff_decoder() {
+    let size = std::mem::size_of::<
+        <crate::user_model::history::Diff as bitcode::Decode<'static>>::Decoder,
+    >();
+    assert!(size <= 150_000, "the decoder of a diff is {size} bytes");
+}
+
+#[test]
+fn a_queue_of_structural_diffs_replays_the_carried_pieces() {
+    let mut model = model_with_validation();
+    model.delete_rows(0, 2, 2).unwrap();
+    model.rename_sheet(1, "Inputs").unwrap();
+    let queue = model.flush_send_queue();
+    let mut other = model_with_validation();
+    other.apply_external_diffs(&queue).unwrap();
+    assert_eq!(
+        other.get_model().workbook.carried.text,
+        model.get_model().workbook.carried.text
+    );
+}
+
 #[test]
 fn a_workbook_with_carried_parts_survives_json_and_bitcode() {
     let mut model = Model::new_empty("carried", "en", "UTC", "en").unwrap();
