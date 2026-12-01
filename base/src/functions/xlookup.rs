@@ -33,6 +33,54 @@ enum MatchMode {
     WildcardMatch = 2,
 }
 
+/// Where a linear search of a range finds a value once the cells past the
+/// sheet's used area count. `found` is what the search found in `values`,
+/// the first cells of a range `length` long; the rest of the range is
+/// empty, and is searched as one more empty cell after `values`, at the
+/// first of those cells, or at the last when the search runs from the last
+/// item (`from_last`). `empty_found` says whether the search would take an
+/// empty cell. `nearest` is `None` for an exact or wildcard match, else
+/// whether the match takes the next larger value. So the answer does not
+/// depend on how far the used area reaches.
+pub(crate) fn past_the_used_area(
+    found: Option<usize>,
+    values: &[CalcResult],
+    length: usize,
+    from_last: bool,
+    lookup_value: &CalcResult,
+    empty_found: bool,
+    nearest: Option<bool>,
+) -> Option<usize> {
+    let kept = values.len();
+    if kept >= length || !empty_found {
+        return found;
+    }
+    let past = if from_last { length - 1 } else { kept };
+    let Some(index) = found else {
+        return Some(past);
+    };
+    let Some(larger) = nearest else {
+        return Some(if from_last { past } else { index });
+    };
+    let value = &values[index];
+    let exact_found = compare_values(value, lookup_value) == 0;
+    let exact_empty = compare_values(&CalcResult::EmptyCell, lookup_value) == 0;
+    let empty_wins = match (exact_found, exact_empty) {
+        (true, false) => false,
+        (false, true) => true,
+        (true, true) => from_last,
+        (false, false) => {
+            let order = compare_values(value, &CalcResult::EmptyCell);
+            if larger {
+                order > 0 || (order == 0 && from_last)
+            } else {
+                order < 0 || (order == 0 && from_last)
+            }
+        }
+    };
+    Some(if empty_wins { past } else { index })
+}
+
 // lookup_value in array, match_mode search_mode
 fn linear_search(
     lookup_value: &CalcResult,
@@ -314,8 +362,32 @@ impl<'a> Model<'a> {
                 "Arrays must be of the same size".to_string(),
             );
         }
-        let search = |lookup_value: &CalcResult| {
-            xlookup_position(lookup_value, &lookup.values, search_mode, match_mode)
+        let empty = SearchValues::from(vec![CalcResult::EmptyCell]);
+        let linear = matches!(
+            search_mode,
+            SearchMode::StartAtFirstItem | SearchMode::StartAtLastItem
+        );
+        let nearest = match match_mode {
+            MatchMode::ExactMatchSmaller => Some(false),
+            MatchMode::ExactMatchLarger => Some(true),
+            MatchMode::ExactMatch | MatchMode::WildcardMatch => None,
+        };
+        let search = |lookup_value: &CalcResult| -> Result<Option<usize>, Error> {
+            let found = xlookup_position(lookup_value, &lookup.values, search_mode, match_mode)?;
+            if !linear {
+                return Ok(found);
+            }
+            let empty_found =
+                xlookup_position(lookup_value, &empty, search_mode, match_mode)?.is_some();
+            Ok(past_the_used_area(
+                found,
+                lookup.values.as_slice(),
+                lookup.length,
+                search_mode == SearchMode::StartAtLastItem,
+                lookup_value,
+                empty_found,
+                nearest,
+            ))
         };
         let lookup_values = match lookup_value {
             CalcResult::Range { left, right } => self.evaluate_range(left, right),

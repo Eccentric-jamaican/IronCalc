@@ -210,10 +210,16 @@ impl<'a> Model<'a> {
         // Materialise `lookup_array` into a one-dimensional vector of values.
         // It may be a range reference or an in-formula array constant `{…}`;
         // either way it must be a single row or single column.
+        let mut length = 0;
         let array: Arc<SearchValues> = match self.evaluate_node_in_context(&args[1], cell) {
             CalcResult::Range { left, right } => {
                 let is_col_vec = left.column == right.column;
                 let is_row_vec = left.row == right.row;
+                length = if is_col_vec {
+                    right.row - left.row + 1
+                } else {
+                    right.column - left.column + 1
+                } as usize;
                 if !is_col_vec && !is_row_vec {
                     return CalcResult::new_error(
                         Error::VALUE,
@@ -269,6 +275,13 @@ impl<'a> Model<'a> {
             }
         };
 
+        let length = length.max(array.as_slice().len());
+        let empty = [CalcResult::EmptyCell];
+        let nearest = match match_mode {
+            MatchMode::ExactMatchSmaller => Some(false),
+            MatchMode::ExactMatchLarger => Some(true),
+            MatchMode::Exact | MatchMode::Wildcard | MatchMode::Regex => None,
+        };
         let find = |value: &CalcResult| -> CalcResult {
             let lookup_value = value.clone();
             match search_mode {
@@ -298,6 +311,17 @@ impl<'a> Model<'a> {
                             linear_search(&lookup_value, array.as_slice(), &search_mode, match_mode)
                         }
                     };
+                    let empty_found =
+                        linear_search(&lookup_value, &empty, &search_mode, match_mode).is_some();
+                    let found = crate::functions::xlookup::past_the_used_area(
+                        found,
+                        array.as_slice(),
+                        length,
+                        search_mode == SearchMode::LastToFirst,
+                        &lookup_value,
+                        empty_found,
+                        nearest,
+                    );
                     match found {
                         Some(idx) => CalcResult::Number(idx as f64 + 1.0),
                         None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
