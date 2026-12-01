@@ -317,7 +317,7 @@ impl AreaIndex {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub(crate) struct Reads {
     cells: Vec<CellKey>,
     areas: Vec<Area>,
@@ -327,6 +327,48 @@ impl Reads {
     fn include(&self, cell: CellKey) -> bool {
         self.cells.contains(&cell) || self.areas.iter().any(|area| area.contains(cell))
     }
+
+    /// Whether any of `cells` is among these reads.
+    fn meet(&self, cells: &HashSet<CellKey, KeyBuild>) -> bool {
+        self.cells.iter().any(|cell| cells.contains(cell))
+            || self.areas.iter().any(|area| {
+                if area.size() <= cells.len() as i64 {
+                    area.cells().any(|cell| cells.contains(&cell))
+                } else {
+                    cells.iter().any(|cell| area.contains(*cell))
+                }
+            })
+    }
+}
+
+/// What the record of reads held about the formulas of one sheet, by their
+/// row and column on it: what each read, and the area and need of each array.
+#[derive(Default, Debug)]
+pub(crate) struct SheetRecord {
+    reads: HashMap<(i32, i32), Reads>,
+    outputs: Vec<((i32, i32), Area)>,
+    needs: Vec<((i32, i32), Area)>,
+    reached_by: Vec<(CellKey, CellKey)>,
+}
+
+/// The record of a sheet just deleted, kept so that undoing the delete runs
+/// again only the formulas of the sheet whose reads changed meanwhile
+/// (`Model::sheet_filled`). It holds while nothing moves cells or sheets and
+/// no full evaluation runs; each evaluation of changed cells adds what it
+/// changed to `changed`.
+#[derive(Debug)]
+pub(crate) struct KeptSheet {
+    /// The `sheet_id` of the deleted sheet.
+    pub(crate) sheet_id: u32,
+    /// Where it was.
+    pub(crate) index: u32,
+    record: SheetRecord,
+    /// The anchor order before the delete.
+    anchor_order: Vec<CellReferenceIndex>,
+    /// Every cell an evaluation of changed cells changed or ran since the
+    /// delete, the delete's own evaluation included, at the places cells had
+    /// before it: the sheets after the deleted one one place further on.
+    changed: HashSet<CellKey, KeyBuild>,
 }
 
 /// Which formula read what, as found while the formulas ran. A full
@@ -481,6 +523,54 @@ impl Dependencies {
                     Fate::Gone => dirty.push(moved),
                 }
             }
+        }
+    }
+
+    /// What the record holds about the formulas of `sheet`.
+    fn of_sheet(&self, sheet: u32, reached_by: &HashMap<CellKey, CellKey, KeyBuild>) -> SheetRecord {
+        let on = |(at, row, column): CellKey| (at == sheet).then_some((row, column));
+        SheetRecord {
+            reads: self
+                .reads
+                .iter()
+                .filter_map(|(formula, reads)| Some((on(*formula)?, reads.clone())))
+                .collect(),
+            outputs: self
+                .outputs
+                .iter()
+                .filter_map(|(anchor, area)| Some((on(*anchor)?, *area)))
+                .collect(),
+            needs: self
+                .needs
+                .iter()
+                .filter_map(|(anchor, area)| Some((on(*anchor)?, *area)))
+                .collect(),
+            reached_by: reached_by
+                .iter()
+                .filter(|(formula, root)| formula.0 == sheet || root.0 == sheet)
+                .map(|(formula, root)| (*formula, *root))
+                .collect(),
+        }
+    }
+
+    /// Puts back what `of_sheet` took, for the sheet now at `sheet`, its
+    /// reads at the places they had then.
+    fn put_back(&mut self, sheet: u32, record: &SheetRecord) {
+        for ((row, column), reads) in &record.reads {
+            let formula = (sheet, *row, *column);
+            self.forget(formula);
+            for area in &reads.areas {
+                self.add_area(formula, *area);
+            }
+            for cell in &reads.cells {
+                self.add_cell(formula, *cell);
+            }
+        }
+        for ((row, column), area) in &record.outputs {
+            self.outputs.insert((sheet, *row, *column), *area);
+        }
+        for ((row, column), area) in &record.needs {
+            self.needs.insert((sheet, *row, *column), *area);
         }
     }
 
@@ -1119,6 +1209,9 @@ pub(crate) struct Evaluation {
     /// next evaluation: only then may an evaluation of changed cells cut over
     /// to evaluating everything (`MOST_TO_RUN_AGAIN_ALWAYS`).
     pub(crate) cells_moved: bool,
+    /// The records of sheets deleted since cells or sheets last moved
+    /// (`KeptSheet`).
+    pub(crate) kept_sheets: Vec<KeptSheet>,
     /// How many formulas the last full pass ran, those that read nothing
     /// included.
     pub(crate) formulas_in_last_pass: usize,
@@ -1220,6 +1313,7 @@ impl Default for Evaluation {
             array_writes: Vec::new(),
             journal: HashSet::default(),
             cells_moved: false,
+            kept_sheets: Vec::new(),
             formulas_in_last_pass: 0,
             in_pass: false,
             restarts_in_last_evaluation: 0,
@@ -1264,6 +1358,81 @@ impl Evaluation {
 }
 
 impl<'a> Model<'a> {
+    /// What the record holds about the sheet at `index`, about to be deleted
+    /// as the sheet whose `sheet_id` is given, and the anchor order: none
+    /// while the record is incomplete. Push it with `keep_sheet` once the
+    /// delete has moved the record.
+    pub(crate) fn sheet_record(&self, index: u32, sheet_id: u32) -> Option<KeptSheet> {
+        let evaluation = &self.evaluation;
+        evaluation.dependencies.complete.then(|| KeptSheet {
+            sheet_id,
+            index,
+            record: evaluation
+                .dependencies
+                .of_sheet(index, &evaluation.reached_by),
+            anchor_order: evaluation.anchor_order.clone(),
+            changed: HashSet::default(),
+        })
+    }
+
+    /// Keeps the record of a deleted sheet for its undo (`KeptSheet`).
+    pub(crate) fn keep_sheet(&mut self, kept: Option<KeptSheet>) {
+        if let Some(kept) = kept.filter(|_| self.evaluation.dependencies.complete) {
+            self.evaluation.kept_sheets.push(kept);
+        }
+    }
+
+    /// Takes the kept record of the deleted sheet `sheet_id`, if it still
+    /// holds, before the sheet is put back at `index`.
+    pub(crate) fn take_kept_sheet(&mut self, sheet_id: u32, index: u32) -> Option<KeptSheet> {
+        let kept = &mut self.evaluation.kept_sheets;
+        let at = kept
+            .iter()
+            .position(|sheet| sheet.sheet_id == sheet_id && sheet.index == index)?;
+        Some(kept.swap_remove(at))
+    }
+
+    /// Puts back the record of a sheet the undo of its delete put back at
+    /// `kept.index`, with the anchor order from before the delete when the
+    /// order has not changed since, and returns the formulas of the sheet
+    /// that have to run again: those that read a cell changed since. A
+    /// formula with nothing on record read nothing, since the record was
+    /// complete; a volatile one runs in every evaluation of changed cells.
+    pub(crate) fn put_back_sheet(&mut self, kept: KeptSheet, formulas: &[CellKey]) -> Vec<CellKey> {
+        let KeptSheet {
+            index,
+            record,
+            anchor_order,
+            changed,
+            ..
+        } = kept;
+        let evaluation = &mut self.evaluation;
+        if !evaluation.dependencies.complete {
+            return formulas.to_vec();
+        }
+        let stale: Vec<CellKey> = formulas
+            .iter()
+            .filter(|(_, row, column)| {
+                record
+                    .reads
+                    .get(&(*row, *column))
+                    .is_some_and(|reads| reads.meet(&changed))
+            })
+            .copied()
+            .collect();
+        evaluation.dependencies.put_back(index, &record);
+        evaluation.reached_by.extend(record.reached_by);
+        let others: Vec<CellReferenceIndex> = anchor_order
+            .iter()
+            .filter(|anchor| anchor.sheet != index)
+            .copied()
+            .collect();
+        if others == evaluation.anchor_order {
+            evaluation.anchor_order = anchor_order;
+        }
+        stale
+    }
+
     /// Puts `cell` on the journal of cells the next evaluation of changed
     /// cells runs from, as if its caller had listed it. Nothing is kept while
     /// the record of reads is incomplete: that evaluation is a full one.
@@ -1284,6 +1453,7 @@ impl<'a> Model<'a> {
         mut dirty: Vec<CellKey>,
     ) {
         let evaluation = &mut self.evaluation;
+        evaluation.kept_sheets.clear();
         if !evaluation.dependencies.complete {
             evaluation.journal.clear();
             return;
@@ -1429,6 +1599,7 @@ impl<'a> Model<'a> {
         }
         self.evaluation.held_before = None;
         self.evaluation.journal.clear();
+        self.evaluation.kept_sheets.clear();
         self.evaluation.cells_moved = false;
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
@@ -1603,6 +1774,14 @@ impl<'a> Model<'a> {
         );
         touched.sort_unstable();
         touched.dedup();
+        for kept in &mut self.evaluation.kept_sheets {
+            let index = kept.index;
+            let before =
+                |(sheet, row, column): CellKey| (sheet + u32::from(sheet >= index), row, column);
+            kept.changed
+                .extend(changed.iter().map(|cell| before(key(*cell))));
+            kept.changed.extend(touched.iter().map(|cell| before(*cell)));
+        }
         // Every formula is current now: those that depended on the changes
         // ran again, the others kept their values. Conditional formatting
         // reads them as they are instead of evaluating them on demand.

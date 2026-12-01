@@ -22,7 +22,7 @@ use crate::{
     utils::ParsedReference,
 };
 
-use crate::evaluation::{CellKey, SheetShift};
+use crate::evaluation::{CellKey, KeptSheet, SheetShift};
 use crate::expressions::types::CellReferenceIndex;
 use crate::tz::Tz;
 
@@ -219,9 +219,10 @@ impl<'a> Model<'a> {
     }
 
     /// Parses the formulas again after the sheet at `index` got back the
-    /// cells it had, and puts every formula on it on the journal of the next
-    /// evaluation of changed cells.
-    pub(crate) fn sheet_filled(&mut self, index: u32) {
+    /// cells it had, and puts the formulas on it on the journal of the next
+    /// evaluation of changed cells: with the record kept from its delete
+    /// (`KeptSheet`), only those that read a cell changed since; else all.
+    pub(crate) fn sheet_filled(&mut self, index: u32, kept: Option<KeptSheet>) {
         self.parse_again();
         let Some(worksheet) = self.workbook.worksheets.get(index as usize) else {
             return;
@@ -232,7 +233,11 @@ impl<'a> Model<'a> {
             .filter(|(_, _, cell)| cell.has_formula())
             .map(|(row, column, _)| (index, row, column))
             .collect();
-        for (sheet, row, column) in filled {
+        let stale = match kept.filter(|kept| kept.index == index) {
+            Some(kept) => self.put_back_sheet(kept, &filled),
+            None => filled,
+        };
+        for (sheet, row, column) in stale {
             self.note_changed(CellReferenceIndex { sheet, row, column });
         }
     }
@@ -627,12 +632,15 @@ impl<'a> Model<'a> {
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
         };
+        let sheet_id = self.workbook.worksheets[sheet_index as usize].sheet_id;
+        let kept = self.sheet_record(sheet_index, sheet_id);
         let deleted = self.workbook.worksheets.remove(sheet_index as usize);
         self.parse_again();
         let names = vec![deleted.name.to_uppercase()];
         let words = self.names_about_sheets(&names, Some((deleted.sheet_id, &names[0])));
         let dirty = self.formulas_about_sheets(&names, &words);
         self.displace_evaluation(&SheetShift::Deleted(sheet_index), dirty);
+        self.keep_sheet(kept);
         Ok(())
     }
 

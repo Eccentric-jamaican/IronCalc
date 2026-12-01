@@ -439,10 +439,11 @@ impl<'a> UserModel<'a> {
                     let sheet_name = &old_data.name.clone();
                     let sheet_index = *sheet;
                     let sheet_id = old_data.sheet_id;
+                    let kept = self.model.take_kept_sheet(sheet_id, sheet_index);
                     self.model
                         .insert_sheet_unevaluated(sheet_name, sheet_index, Some(sheet_id))?;
                     *self.model.workbook.worksheet_mut(*sheet)? = (**old_data).clone();
-                    self.model.sheet_filled(*sheet);
+                    self.model.sheet_filled(*sheet, kept);
 
                     self.set_selected_sheet(sheet_index)?;
                 }
