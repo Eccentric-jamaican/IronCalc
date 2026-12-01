@@ -22,7 +22,7 @@ use std::{
     io::{Seek, Write},
 };
 
-use ironcalc_base::carried::{CarriedText, Rel};
+use ironcalc_base::carried::{left_out, CarriedText, Rel};
 use ironcalc_base::expressions::utils::number_to_column;
 use ironcalc_base::types::{SheetState, Workbook, Worksheet};
 use ironcalc_base::{get_milliseconds_since_epoch, Model};
@@ -112,7 +112,8 @@ pub fn save_to_xlsx(model: &Model, file_name: &str) -> Result<(), XlsxError> {
 
 pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<W, XlsxError> {
     let workbook = &model.workbook;
-    let text = carry::prepared(workbook);
+    let mut text = carry::prepared(workbook);
+    text.set_left_out_property(left_out::property_value(&text.dropped).as_deref());
     let order = carry::sheet_order(workbook, &text);
     // The active tab is the sheet the workbook opened on, or the first
     // visible sheet when that one is hidden or gone.
@@ -127,6 +128,19 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
         })
         .or_else(|| workbook.worksheets.iter().position(visible))
         .unwrap_or(0);
+    let noted;
+    let workbook = match left_out::note_text(&text.dropped) {
+        Some(note) => {
+            let mut copy = workbook.clone();
+            if let Some(sheet) = copy.worksheets.get_mut(selected_sheet) {
+                let comment = left_out::report_note(&sheet.comments, &note);
+                sheet.comments.push(comment);
+            }
+            noted = copy;
+            &noted
+        }
+        None => workbook,
+    };
     let selected_listed = order
         .iter()
         .position(|listed| *listed == carry::Listed::Worksheet(selected_sheet))

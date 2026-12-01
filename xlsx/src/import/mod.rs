@@ -20,6 +20,7 @@ use std::{
 use xml::XmlNode;
 
 use ironcalc_base::{
+    carried::left_out,
     expressions::{
         parser::{new_parser_english, stringify::to_english_string},
         types::CellReferenceRC,
@@ -142,7 +143,7 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
             })
         })
         .collect();
-    let carried = carry::load_carried(
+    let mut carried = carry::load_carried(
         &mut archive,
         carry::CarryInput {
             listed: &listed,
@@ -150,6 +151,15 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
             theme: &theme,
         },
     )?;
+    let mut worksheets = worksheets;
+    if carried.text.has_left_out_property() {
+        for worksheet in &mut worksheets {
+            worksheet
+                .comments
+                .retain(|comment| !left_out::is_report_note(comment));
+        }
+        carried.text.set_left_out_property(None);
+    }
     let metadata = match load_metadata(&mut archive) {
         Ok(metadata) => metadata,
         Err(_) => {
