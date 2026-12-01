@@ -623,7 +623,7 @@ fn model_with_validation() -> UserModel<'static> {
         name: "dataValidations".to_string(),
         xml: r#"<dataValidations count="1"><dataValidation type="list" sqref="B2:B9"><formula1>'Other Sheet'!$A$1:$A$3</formula1></dataValidation></dataValidations>"#.to_string(),
     });
-    model.workbook.carried.text = carried;
+    *model.workbook.carried.text = carried;
     UserModel::from_model(model)
 }
 
@@ -639,9 +639,9 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
         .all(|part| part.path != "xl/charts/chart1.xml"));
     assert!(after.dropped.iter().any(|d| d.what == "a chart"));
     model.undo().unwrap();
-    assert_eq!(model.get_model().workbook.carried.text, before);
+    assert_eq!(*model.get_model().workbook.carried.text, *before);
     model.redo().unwrap();
-    assert_eq!(model.get_model().workbook.carried.text, after);
+    assert_eq!(*model.get_model().workbook.carried.text, *after);
 
     model.undo().unwrap();
     model.insert_columns(1, 1, 2).unwrap();
@@ -653,7 +653,7 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
         "{validation}"
     );
     model.undo().unwrap();
-    assert_eq!(model.get_model().workbook.carried.text, before);
+    assert_eq!(*model.get_model().workbook.carried.text, *before);
 
     model.rename_sheet(1, "Inputs").unwrap();
     let renamed = &model.get_model().workbook.carried.text;
@@ -661,7 +661,7 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
         .xml
         .contains("Inputs!$A$1:$A$3"));
     model.undo().unwrap();
-    assert_eq!(model.get_model().workbook.carried.text, before);
+    assert_eq!(*model.get_model().workbook.carried.text, *before);
 
     model.delete_sheet(1).unwrap();
     let deleted = &model.get_model().workbook.carried.text;
@@ -672,13 +672,13 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
         .iter()
         .any(|d| d.what == "a data validation rule" && d.why == "a sheet it read was deleted"));
     model.undo().unwrap();
-    assert_eq!(model.get_model().workbook.carried.text, before);
+    assert_eq!(*model.get_model().workbook.carried.text, *before);
 }
 
 #[test]
 fn a_workbook_with_carried_parts_survives_json_and_bitcode() {
     let mut model = Model::new_empty("carried", "en", "UTC", "en").unwrap();
-    model.workbook.carried.text = book_with_parts();
+    *model.workbook.carried.text = book_with_parts();
     model.workbook.carried.binaries.push(super::BinaryPart {
         path: "xl/media/image1.png".to_string(),
         content_type: "image/png".to_string(),

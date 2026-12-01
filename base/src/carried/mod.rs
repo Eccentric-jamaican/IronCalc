@@ -31,7 +31,7 @@ pub type Attributes = Vec<(String, String)>;
 pub struct Carried {
     /// What structural edits can change.
     #[serde(default)]
-    pub text: CarriedText,
+    pub text: Box<CarriedText>,
     /// Parts that hold no reference to cells, such as pictures, macros and
     /// printer settings, by path. Structural edits never change them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
