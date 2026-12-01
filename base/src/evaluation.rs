@@ -1511,8 +1511,8 @@ impl<'a> Model<'a> {
     /// (`Model::leftovers_not_borne_out`), at most once per anchor.
     ///
     /// The result depends only on the workbook as it stands, not on the
-    /// order an earlier evaluation kept (`Start`), and evaluating it again
-    /// gives the same values (`Model::evaluate_from`).
+    /// order an earlier evaluation kept (`Start`, `Model::evaluate_from`),
+    /// and evaluating it again gives the same values.
     pub fn evaluate(&mut self) {
         let natural = self.dynamic_anchors_in_natural_order();
         self.sync_anchor_order(&natural);
@@ -1528,19 +1528,33 @@ impl<'a> Model<'a> {
     /// has run, but such cells still block other arrays, and an array that
     /// gives them up, or a loop verdict that drops them, lets another array
     /// take them. A run that changes which cells arrays hold can therefore
-    /// leave a sheet that evaluates differently. So the evaluation runs again
-    /// from the sheet the last run left, until a run leaves every array and
-    /// spill cell where it found them (`Model::spill_layout`). That sheet
-    /// evaluates to itself: a room, a full evaluation in memory and one
-    /// after a reload agree. A workbook whose arrays keep their cells runs
-    /// once.
+    /// leave a sheet that evaluates differently, and how it gets there can
+    /// depend on the order the run started from. So:
+    ///
+    /// * a first run that starts from the kept order and leaves every array
+    ///   and spill cell where it found them (`Model::spill_layout`) is the
+    ///   result: the sheet evaluates to itself;
+    /// * otherwise the sheet is put back as it was and runs from natural
+    ///   order, as a model just loaded from the workbook does;
+    /// * then, while a run changes the layout, the evaluation runs again from
+    ///   natural order on the sheet the last run left.
+    ///
+    /// The result is a sheet that evaluates to itself, reached the same way
+    /// in a room and after a reload. A workbook whose arrays keep their cells
+    /// runs once.
     ///
     /// The runs are capped at `MOST_SETTLING_RUNS`: a workbook whose runs
     /// never repeat a layout would otherwise never return.
     fn evaluate_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
-        let mut before = self.spill_layout();
-        self.evaluate_once_from(natural, start);
+        let first_spills = self.dynamic_spills();
+        let mut before = Self::layout_of(&first_spills);
+        let kept = self.evaluate_once_from(natural.clone(), start);
         let mut runs = 1;
+        if kept && self.spill_layout() != before {
+            self.restore_dynamic_spills(&first_spills);
+            self.evaluate_once_from(natural, Start::Natural);
+            runs += 1;
+        }
         loop {
             let after = self.spill_layout();
             if after == before || runs >= MOST_SETTLING_RUNS {
@@ -1549,7 +1563,7 @@ impl<'a> Model<'a> {
             before = after;
             let natural = self.dynamic_anchors_in_natural_order();
             self.sync_anchor_order(&natural);
-            self.evaluate_once_from(natural, Start::Kept);
+            self.evaluate_once_from(natural, Start::Natural);
             runs += 1;
         }
         self.evaluation.runs_in_last_evaluation = runs;
@@ -1559,18 +1573,24 @@ impl<'a> Model<'a> {
     /// and each spill cell with its anchor. Values are left out: a run reads
     /// no spill cell before its array has run.
     fn spill_layout(&self) -> Vec<(CellReferenceIndex, (i32, i32))> {
-        self.dynamic_spills()
-            .into_iter()
+        Self::layout_of(&self.dynamic_spills())
+    }
+
+    /// The layout (`Model::spill_layout`) of the cells `dynamic_spills` gave.
+    fn layout_of(spills: &[(CellReferenceIndex, Cell)]) -> Vec<(CellReferenceIndex, (i32, i32))> {
+        spills
+            .iter()
             .filter_map(|(position, cell)| match cell {
-                Cell::ArrayFormula { r, .. } => Some((position, r)),
-                Cell::SpillCell { a, .. } => Some((position, a)),
+                Cell::ArrayFormula { r, .. } => Some((*position, *r)),
+                Cell::SpillCell { a, .. } => Some((*position, *a)),
                 _ => None,
             })
             .collect()
     }
 
-    /// One run of `evaluate_from`.
-    fn evaluate_once_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
+    /// One run of `evaluate_from`. Returns whether it started from the kept
+    /// order.
+    fn evaluate_once_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) -> bool {
         // Every pass starts from the same sheet: what an abandoned pass wrote
         // is undone. This is what makes a pass a function of the anchor order.
         // The only changes to that sheet within an evaluation are the dropping
@@ -1582,6 +1602,7 @@ impl<'a> Model<'a> {
             Start::Kept if kept != natural => Start::Kept,
             _ => Start::Natural,
         };
+        let started_kept = start == Start::Kept;
         let mut restarts = 0;
         // Anchors whose leftover spill cells taught a fact their spill did
         // not bear out: the evaluation starts over without those cells.
@@ -1661,6 +1682,7 @@ impl<'a> Model<'a> {
         self.evaluation.restarts_in_last_evaluation = restarts;
         self.evaluation.dependencies.complete = self.evaluation.circular.is_empty();
         self.evaluate_conditional_formatting();
+        started_kept
     }
 
     /// The anchors of `log.leftovers` that do not spill over the leftover cell
