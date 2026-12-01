@@ -1036,8 +1036,9 @@ fn sheet_input(random: &mut Random, mode: Mode) -> String {
 }
 
 /// The rows of `sort` in their new order: the old row of each new one.
-/// Both models move the rows where they can; each moved cell must read as
-/// the input writing it again would give.
+/// Each model moves the rows where it can; each moved cell must read as the
+/// input writing it again would give, but for a reference to a missing
+/// sheet, which moving keeps and copying turns into `#REF!`.
 fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
     let mut rows: Vec<(String, i32)> = (sort.top..=sort.bottom)
         .map(|row| (model.get_model()._get_text_at(sort.sheet, row, sort.key), row))
@@ -1266,33 +1267,38 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             Step::Sort(sort) => {
                 let order = sorted_order(&changed_only, sort);
                 let writes = sorted_writes(&mut changed_only, sort);
-                let moved = changed_only
-                    .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
-                    .is_ok();
-                if moved {
-                    everything_model
+                let mut undos = [writes.len(), writes.len()];
+                for (model, undos) in [&mut changed_only, &mut everything_model]
+                    .into_iter()
+                    .zip(&mut undos)
+                {
+                    if model
                         .sort_rows(sort.sheet, sort.top, sort.left, sort.right, &order)
-                        .unwrap();
+                        .is_ok()
+                    {
+                        *undos = 1;
+                    } else {
+                        for (row, column, input) in &writes {
+                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
+                        }
+                    }
+                }
+                if undos[0] == 1 {
                     counts.rows_moved += 1;
                     for (row, column, input) in &writes {
                         let now = changed_only
                             .get_model()
                             .get_cell_input(sort.sheet, *row, *column)
                             .unwrap();
-                        assert_eq!(
-                            &now,
-                            input,
-                            "seed {seed}: moving rows and writing them disagree at sheet {} R{row}C{column}\n{}",
+                        let kept_a_missing_sheet = input.contains("#REF!") && !now.contains("#REF!");
+                        assert!(
+                            now == *input || kept_a_missing_sheet,
+                            "seed {seed}: moving rows gives {now:?} and writing them {input:?} at sheet {} R{row}C{column}\n{}",
                             sort.sheet,
                             history.join("\n")
                         );
                     }
                 } else {
-                    for model in [&mut changed_only, &mut everything_model] {
-                        for (row, column, input) in &writes {
-                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
-                        }
-                    }
                     cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
                         sheet: sort.sheet,
                         row: *row,
@@ -1300,8 +1306,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                     }));
                 }
                 counts.sorts += 1;
-                let undos = if moved { 1 } else { writes.len() };
-                undo_stack.push((before_inputs.clone(), undos, undos));
+                undo_stack.push((before_inputs.clone(), undos[0], undos[1]));
                 redo_stack.clear();
             }
             Step::Undo => {
@@ -1337,7 +1342,14 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 redo_stack.clear();
             }
         }
-        history.push(format!("step {step_number}: {step:?}"));
+        let order: Vec<String> = changed_only
+            .get_model()
+            .workbook
+            .worksheets
+            .iter()
+            .map(|worksheet| worksheet.name.clone())
+            .collect();
+        history.push(format!("step {step_number}: {step:?} -> {order:?}"));
         if let Some(texts) = &expected_texts {
             for ((sheet, row, column), text) in texts {
                 let found = changed_only
