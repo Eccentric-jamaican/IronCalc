@@ -1939,3 +1939,32 @@ fn a_whole_column_lookup_of_an_empty_cell_finds_the_empty_cells_past_the_used_ar
     assert!(ran(&mut tight, &["Z9"]).is_some());
     assert_eq!(results(&tight), results(&far));
 }
+
+#[test]
+fn undoing_a_sort_after_an_array_spilled_into_the_rows_puts_the_rows_back() {
+    use crate::UserModel;
+    let mut start = new_empty_model();
+    for (row, value) in [(1, "3"), (2, ""), (3, "1")] {
+        start._set(&format!("B{row}"), value);
+    }
+    start._set("A1", "=SEQUENCE(1,MAX(1,MIN(3,B3)))");
+    start.evaluate();
+    let mut user = UserModel::from_model(reloaded(&start));
+    user.pause_evaluation();
+    user.evaluate();
+    let before = inputs_of(user.get_model());
+    user.sort_rows(0, 1, 2, 2, &[2, 3, 1]).unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(user.get_model()._get_text("C1"), "3", "the array spilled into the sorted rows");
+    user.undo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(inputs_of(user.get_model()), before);
+    let mut cold = reloaded(user.get_model());
+    cold.evaluate();
+    assert_eq!(contents(user.get_model()), contents(&cold));
+    user.redo().unwrap();
+    user.evaluate_changed(&[]);
+    let mut cold = reloaded(user.get_model());
+    cold.evaluate();
+    assert_eq!(contents(user.get_model()), contents(&cold));
+}
