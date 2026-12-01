@@ -1251,9 +1251,9 @@ pub(crate) struct Evaluation {
 /// thread) and cost nothing to workbooks that never reach them.
 const DEFAULT_MAX_DEPTH: usize = 64;
 
-/// The most runs a full evaluation takes to settle after a loop verdict
-/// (`Model::evaluate_from`). In 40,000 seeded histories the most it took was
-/// two; the cap only keeps a workbook that never settles from hanging.
+/// The most runs a full evaluation takes to settle (`Model::evaluate_from`).
+/// The seeded comparisons fail if any evaluation reaches it; the cap only
+/// keeps a workbook that never settles from hanging.
 pub(crate) const MOST_SETTLING_RUNS: usize = 8;
 
 /// The most cells the lookup vectors of one pass may hold together. Lookups
@@ -1524,31 +1524,49 @@ impl<'a> Model<'a> {
     /// them from the sheet as the edit left it, before its own pass changed
     /// which cells are anchors, and brought the kept order up to date.
     ///
-    /// A loop verdict drops the spill cells of the arrays it marks, and
-    /// another array can take those cells. The next evaluation starts from
-    /// that sheet: the cells block the marked array, and the loop is gone.
-    /// So when a run ends with anything circular, the evaluation runs again
-    /// from the sheet the run left, until a run leaves the arrays and their
-    /// spills as it found them. The result is then what evaluating the
-    /// stored workbook again gives, so a room, a full evaluation in memory
-    /// and one after a reload agree. A workbook without a loop runs once.
+    /// A run reads no spill cell an earlier evaluation left before its array
+    /// has run, but such cells still block other arrays, and an array that
+    /// gives them up, or a loop verdict that drops them, lets another array
+    /// take them. A run that changes which cells arrays hold can therefore
+    /// leave a sheet that evaluates differently. So the evaluation runs again
+    /// from the sheet the last run left, until a run leaves every array and
+    /// spill cell where it found them (`Model::spill_layout`). That sheet
+    /// evaluates to itself: a room, a full evaluation in memory and one
+    /// after a reload agree. A workbook whose arrays keep their cells runs
+    /// once.
     ///
     /// The runs are capped at `MOST_SETTLING_RUNS`: a workbook whose runs
-    /// never repeat a sheet would otherwise never return.
+    /// never repeat a layout would otherwise never return.
     fn evaluate_from(&mut self, natural: Vec<CellReferenceIndex>, start: Start) {
+        let mut before = self.spill_layout();
         self.evaluate_once_from(natural, start);
         let mut runs = 1;
-        while !self.evaluation.circular.is_empty() && runs < MOST_SETTLING_RUNS {
-            let before = self.dynamic_spills();
+        loop {
+            let after = self.spill_layout();
+            if after == before || runs >= MOST_SETTLING_RUNS {
+                break;
+            }
+            before = after;
             let natural = self.dynamic_anchors_in_natural_order();
             self.sync_anchor_order(&natural);
             self.evaluate_once_from(natural, Start::Kept);
             runs += 1;
-            if self.dynamic_spills() == before {
-                break;
-            }
         }
         self.evaluation.runs_in_last_evaluation = runs;
+    }
+
+    /// Where every dynamic array stands: each anchor with the area it holds,
+    /// and each spill cell with its anchor. Values are left out: a run reads
+    /// no spill cell before its array has run.
+    fn spill_layout(&self) -> Vec<(CellReferenceIndex, (i32, i32))> {
+        self.dynamic_spills()
+            .into_iter()
+            .filter_map(|(position, cell)| match cell {
+                Cell::ArrayFormula { r, .. } => Some((position, r)),
+                Cell::SpillCell { a, .. } => Some((position, a)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// One run of `evaluate_from`.
