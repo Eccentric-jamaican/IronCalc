@@ -98,3 +98,27 @@ fn a_hidden_or_deleted_opening_tab_gives_way_to_the_first_visible_tab() {
     assert!(part(&bytes, "xl/workbook.xml").contains("activeTab=\"0\""));
     assert_eq!(selected_tabs(&bytes, 2), [1]);
 }
+
+#[test]
+fn a_sheet_added_after_the_opening_tab_was_deleted_does_not_become_the_opening_tab() {
+    let mut deleted = opened_on(2);
+    deleted.delete_sheet(2).unwrap();
+    deleted.add_sheet("Replacement").unwrap();
+    let bytes = written(&deleted);
+    assert!(
+        part(&bytes, "xl/workbook.xml").contains("activeTab=\"0\""),
+        "{}",
+        part(&bytes, "xl/workbook.xml")
+    );
+    assert_eq!(selected_tabs(&bytes, 3), [1]);
+
+    let mut user_model = ironcalc_base::UserModel::from_model(opened_on(2));
+    user_model.delete_sheet(2).unwrap();
+    user_model.new_sheet().unwrap();
+    let bytes = written(user_model.get_model());
+    assert!(part(&bytes, "xl/workbook.xml").contains("activeTab=\"0\""));
+    user_model.undo().unwrap();
+    user_model.undo().unwrap();
+    let bytes = written(user_model.get_model());
+    assert!(part(&bytes, "xl/workbook.xml").contains("activeTab=\"2\""));
+}
