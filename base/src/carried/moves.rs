@@ -118,6 +118,7 @@ struct Context<'a> {
     owner: &'a str,
     dropped: Vec<Dropped>,
     row_breaks: bool,
+    emptied: bool,
 }
 
 impl Context<'_> {
@@ -264,10 +265,14 @@ fn move_sheet_element(element: &mut Element, context: &mut Context) -> bool {
         let Node::Element(child) = node else {
             return true;
         };
+        context.emptied = false;
         if move_sheet_element(child, context) {
             return true;
         }
-        child_lost.push(child.local().to_string());
+        if !context.emptied {
+            child_lost.push(child.local().to_string());
+        }
+        context.emptied = false;
         false
     });
     context.row_breaks = previous;
@@ -280,7 +285,12 @@ fn move_sheet_element(element: &mut Element, context: &mut Context) -> bool {
             None => return false,
         }
     }
-    if empties_with_children(&local) && element.elements().next().is_none() {
+    let emptied = (empties_with_children(&local) && element.elements().next().is_none())
+        || (local == "sparklineGroup" && element.child("sparklines").is_none())
+        || (local == "Choice" && element.elements().next().is_none())
+        || (local == "AlternateContent" && element.child("Choice").is_none());
+    if emptied {
+        context.emptied = true;
         return false;
     }
     if element.get("count").is_some() {
@@ -620,7 +630,12 @@ impl CarriedText {
                 owner,
                 dropped: Vec::new(),
                 row_breaks: false,
+                emptied: false,
             };
+            let modern_controls = sheet
+                .elements
+                .iter()
+                .any(|fragment| fragment.name == "controls" || fragment.xml.contains("<controls"));
             let mut kept = Vec::new();
             for mut fragment in std::mem::take(&mut sheet.elements) {
                 let Ok(mut element) = xml::parse_element(&fragment.xml) else {
@@ -628,15 +643,17 @@ impl CarriedText {
                     continue;
                 };
                 let before = element.clone();
+                context.emptied = false;
                 if move_sheet_element(&mut element, &mut context) {
                     if element != before {
                         fragment.xml = element.to_xml();
                     }
                     kept.push(fragment);
-                } else if let Some(what) = unit_name(&fragment.name) {
+                } else if let (Some(what), false) = (unit_name(&fragment.name), context.emptied) {
                     let why = context.why();
                     context.drop(what, why);
                 }
+                context.emptied = false;
             }
             sheet.elements = kept;
             for view in sheet
@@ -652,23 +669,37 @@ impl CarriedText {
                     }
                 }
             }
+            let mut legacy_dropped = 0;
             sheet.vml_shapes.retain_mut(|shape| {
                 let Ok(mut element) = xml::parse_element(shape) else {
                     return true;
                 };
                 let before = element.clone();
                 if !move_vml_shape(&mut element, shift, owner) {
-                    context.dropped.push(Dropped {
-                        sheet: Some(owner.clone()),
-                        what: "a form control".to_string(),
-                        why: "every cell under it was deleted".to_string(),
-                    });
+                    legacy_dropped += 1;
                     return false;
                 }
                 if element != before {
                     *shape = element.to_xml();
                 }
                 true
+            });
+            if legacy_dropped > 0 && !modern_controls {
+                for _ in 0..legacy_dropped {
+                    context.dropped.push(Dropped {
+                        sheet: Some(owner.clone()),
+                        what: "a form control".to_string(),
+                        why: "every cell under it was deleted".to_string(),
+                    });
+                }
+            }
+            let used: String = sheet
+                .elements
+                .iter()
+                .map(|fragment| fragment.xml.as_str())
+                .collect();
+            sheet.rels.retain(|rel| {
+                !rel.kind.ends_with("/ctrlProp") || used.contains(&format!("\"{}\"", rel.id))
             });
             if shift.moves_cells_of(owner) {
                 sheet.rows = std::mem::take(&mut sheet.rows)
@@ -691,8 +722,24 @@ impl CarriedText {
             }
             dropped.extend(context.dropped);
         }
+        let mut targeted: BTreeSet<String> = BTreeSet::new();
+        for rel in self
+            .package_rels
+            .iter()
+            .chain(&self.workbook.rels)
+            .chain(self.sheets.iter().flat_map(|sheet| sheet.rels.iter()))
+            .chain(self.parts.iter().flat_map(|part| part.rels.iter()))
+            .chain(self.other_sheets.iter().map(|sheet| &sheet.rel))
+        {
+            if !rel.external {
+                targeted.insert(rel.target.clone());
+            }
+        }
         let mut gone_parts = BTreeSet::new();
         for part in &mut self.parts {
+            if !targeted.contains(&part.path) {
+                continue;
+            }
             let owner = owners.get(&part.path).map(String::as_str);
             let Ok(mut document) = xml::parse_document(&part.xml) else {
                 continue;
@@ -823,6 +870,7 @@ impl CarriedText {
                             owner,
                             dropped: Vec::new(),
                             row_breaks: false,
+                            emptied: false,
                         };
                         move_sheet_element(&mut document.root, &mut context);
                         dropped.extend(context.dropped);
@@ -838,6 +886,7 @@ impl CarriedText {
             self.parts.retain(|part| !gone_parts.contains(&part.path));
         }
         dropped.extend(self.prune());
+        let dropped = folded(dropped);
         self.dropped.extend(dropped.iter().cloned());
         dropped
     }
@@ -1181,4 +1230,35 @@ impl TextPart {
             .ok()
             .map(|document| document.root)
     }
+}
+
+/// The same drop named once, with a count: "2 sparklines" for two
+/// "a sparkline" on one sheet for one reason.
+fn folded(dropped: Vec<Dropped>) -> Vec<Dropped> {
+    let mut kept: Vec<(Dropped, usize)> = Vec::new();
+    for item in dropped {
+        match kept.iter_mut().find(|(seen, _)| *seen == item) {
+            Some((_, count)) => *count += 1,
+            None => kept.push((item, 1)),
+        }
+    }
+    kept.into_iter()
+        .map(|(mut item, count)| {
+            if count > 1 {
+                item.what = plural(&item.what, count);
+            }
+            item
+        })
+        .collect()
+}
+
+fn plural(what: &str, count: usize) -> String {
+    let bare = what
+        .strip_prefix("a ")
+        .or_else(|| what.strip_prefix("an "))
+        .unwrap_or(what);
+    if bare.contains(" that ") || bare.contains(" of ") || bare.contains(" or ") {
+        return format!("{count} times {what}");
+    }
+    format!("{count} {bare}s")
 }
