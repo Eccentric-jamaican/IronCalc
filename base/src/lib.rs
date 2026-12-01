@@ -74,10 +74,10 @@ pub mod mock_time;
 
 pub use locale::get_supported_locales;
 pub use merged_cells::MergeStructure;
-pub use structural::names_a_sheet;
 pub use model::get_milliseconds_since_epoch;
 pub use model::FmtSettings;
 pub use model::Model;
+pub use structural::names_a_sheet;
 pub use user_model::BorderArea;
 pub use user_model::ClipboardData;
 pub use user_model::UserModel;

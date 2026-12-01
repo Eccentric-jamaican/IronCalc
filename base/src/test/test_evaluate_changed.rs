@@ -613,14 +613,12 @@ fn input(random: &mut Random, mode: Mode) -> String {
 /// what the next edit gives.
 fn shown(model: &Model, sheet: u32, row: i32, column: i32) -> String {
     let text = model._get_text_at(sheet, row, column);
-    let owner = model
-        .workbook
-        .worksheet(sheet)
-        .ok()
-        .and_then(|worksheet| match worksheet.cell(row, column).as_deref() {
+    let owner = model.workbook.worksheet(sheet).ok().and_then(|worksheet| {
+        match worksheet.cell(row, column).as_deref() {
             Some(crate::types::Cell::SpillCell { a, .. }) => Some(*a),
             _ => None,
-        });
+        }
+    });
     match owner {
         Some((anchor_row, anchor_column)) => format!("{text}<R{anchor_row}C{anchor_column}"),
         None => text,
@@ -732,8 +730,7 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
             inputs.insert((sheet, row, column), value.clone());
             changed.push((CellReferenceIndex { sheet, row, column }, value));
         }
-        let positions: Vec<CellReferenceIndex> =
-            changed.iter().map(|(cell, _)| *cell).collect();
+        let positions: Vec<CellReferenceIndex> = changed.iter().map(|(cell, _)| *cell).collect();
         let partial = changed_only.evaluate_changed(&positions);
         if partial.is_some() {
             counts.runs += 1;
@@ -819,7 +816,6 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
         most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
         "a full evaluation took {most_settling_runs} runs to settle"
     );
-    println!("most runs to settle: {most_settling_runs}");
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
@@ -1041,7 +1037,12 @@ fn sheet_input(random: &mut Random, mode: Mode) -> String {
 /// sheet, which moving keeps and copying turns into `#REF!`.
 fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
     let mut rows: Vec<(String, i32)> = (sort.top..=sort.bottom)
-        .map(|row| (model.get_model()._get_text_at(sort.sheet, row, sort.key), row))
+        .map(|row| {
+            (
+                model.get_model()._get_text_at(sort.sheet, row, sort.key),
+                row,
+            )
+        })
         .collect();
     rows.sort();
     rows.into_iter().map(|(_, row)| row).collect()
@@ -1238,7 +1239,8 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             Step::Sheet(sheet_step) => {
                 had_sheet_record = changed_only.get_model().evaluation.dependencies.complete;
                 let renamed = |model: &mut UserModel, index: u32, name: &str| {
-                    let unchanged = model.get_model().workbook.worksheets[index as usize].name == name;
+                    let unchanged =
+                        model.get_model().workbook.worksheets[index as usize].name == name;
                     model
                         .rename_sheet(index, name)
                         .map(|()| usize::from(!unchanged))
@@ -1248,7 +1250,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                         SheetStep::Add(name) => model.add_sheet(name).map(|()| 1),
                         SheetStep::Rename(index, name) => renamed(model, index, name),
                         SheetStep::Delete(index) => model.delete_sheet(index).map(|()| 1),
-                        SheetStep::Move(from, to) => model.move_sheet(from, to).map(|()| usize::from(from != to)),
+                        SheetStep::Move(from, to) => {
+                            model.move_sheet(from, to).map(|()| usize::from(from != to))
+                        }
                     }
                 };
                 let done = apply(&mut changed_only);
@@ -1279,7 +1283,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                         *undos = 1;
                     } else {
                         for (row, column, input) in &writes {
-                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
+                            model
+                                .set_user_input(sort.sheet, *row, *column, input)
+                                .unwrap();
                         }
                     }
                 }
@@ -1290,7 +1296,8 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                             .get_model()
                             .get_cell_input(sort.sheet, *row, *column)
                             .unwrap();
-                        let kept_a_missing_sheet = input.contains("#REF!") && !now.contains("#REF!");
+                        let kept_a_missing_sheet =
+                            input.contains("#REF!") && !now.contains("#REF!");
                         assert!(
                             now == *input || kept_a_missing_sheet,
                             "seed {seed}: moving rows gives {now:?} and writing them {input:?} at sheet {} R{row}C{column}\n{}",
@@ -1335,8 +1342,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             Step::Reload => {
                 changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
                 changed_only.pause_evaluation();
-                everything_model =
-                    UserModel::from_model(reloaded(everything_model.get_model()));
+                everything_model = UserModel::from_model(reloaded(everything_model.get_model()));
                 everything_model.pause_evaluation();
                 undo_stack.clear();
                 redo_stack.clear();
@@ -1371,7 +1377,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             counts.incremental += 1;
             match step {
                 Step::Lines(_) if expected_texts.is_some() => counts.structural_incremental += 1,
-                Step::Sheet(_) if sheet_done && had_sheet_record => counts.sheet_steps_incremental += 1,
+                Step::Sheet(_) if sheet_done && had_sheet_record => {
+                    counts.sheet_steps_incremental += 1
+                }
                 Step::Undo => counts.undone_incremental += 1,
                 _ => {}
             }
@@ -1453,7 +1461,6 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         most_settling_runs < crate::evaluation::MOST_SETTLING_RUNS,
         "a full evaluation took {most_settling_runs} runs to settle"
     );
-    println!("most runs to settle: {most_settling_runs}");
     let counts = format!(
         "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts, {rows_moved} of them by moving rows; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );
@@ -1551,13 +1558,19 @@ fn a_structural_edit_that_most_formulas_read_evaluates_everything() {
 /// Adds the workbook-wide defined name `name` for `formula`, which may be
 /// any formula, as an imported workbook can hold.
 fn define(model: &mut Model, name: &str, formula: &str) {
-    model.workbook.defined_names.push(crate::types::DefinedName {
-        name: name.to_owned(),
-        formula: formula.to_owned(),
-        sheet_id: None,
-    });
+    model
+        .workbook
+        .defined_names
+        .push(crate::types::DefinedName {
+            name: name.to_owned(),
+            formula: formula.to_owned(),
+            sheet_id: None,
+        });
     model.refresh_names_and_tables();
 }
+
+/// A sheet step a test applies to a model.
+type SheetStepFn = fn(&mut crate::UserModel) -> Result<(), String>;
 
 /// Applies each of `steps` to `model`, then undoes them all and redoes them
 /// all, and after every one compares an evaluation of changed cells with a
@@ -1565,7 +1578,7 @@ fn define(model: &mut Model, name: &str, formula: &str) {
 /// step must be evaluated without falling back to a full evaluation.
 fn sheet_steps_evaluate_as_everything_does(
     model: &Model,
-    steps: &[(&str, fn(&mut crate::UserModel) -> Result<(), String>)],
+    steps: &[(&str, SheetStepFn)],
     incremental: bool,
 ) {
     use crate::UserModel;
@@ -1626,7 +1639,9 @@ fn a_name_or_lambda_that_asks_about_the_sheets_runs_again_after_every_sheet_chan
 }
 
 /// The inputs of every sheet and the formulas of every defined name.
-fn inputs_and_names(model: &Model) -> (Vec<String>, Vec<(String, Option<u32>, String)>) {
+type InputsAndNames = (Vec<String>, Vec<(String, Option<u32>, String)>);
+
+fn inputs_and_names(model: &Model) -> InputsAndNames {
     (inputs_of(model), model.get_defined_name_list())
 }
 
@@ -1757,7 +1772,10 @@ fn sorting_rows_by_moving_them_gives_what_writing_them_again_gives() {
     for (offset, from) in order.iter().enumerate() {
         let to = 2 + offset as i32;
         for column in 1..=3 {
-            let input = written.get_model().get_cell_input(0, *from, column).unwrap();
+            let input = written
+                .get_model()
+                .get_cell_input(0, *from, column)
+                .unwrap();
             let input = if input.starts_with('=') && *from != to {
                 written
                     .extend_copied_value(
@@ -1955,7 +1973,11 @@ fn undoing_a_sort_after_an_array_spilled_into_the_rows_puts_the_rows_back() {
     let before = inputs_of(user.get_model());
     user.sort_rows(0, 1, 2, 2, &[2, 3, 1]).unwrap();
     user.evaluate_changed(&[]);
-    assert_eq!(user.get_model()._get_text("C1"), "3", "the array spilled into the sorted rows");
+    assert_eq!(
+        user.get_model()._get_text("C1"),
+        "3",
+        "the array spilled into the sorted rows"
+    );
     user.undo().unwrap();
     user.evaluate_changed(&[]);
     assert_eq!(inputs_of(user.get_model()), before);

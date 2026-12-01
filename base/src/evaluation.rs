@@ -527,7 +527,11 @@ impl Dependencies {
     }
 
     /// What the record holds about the formulas of `sheet`.
-    fn of_sheet(&self, sheet: u32, reached_by: &HashMap<CellKey, CellKey, KeyBuild>) -> SheetRecord {
+    fn of_sheet(
+        &self,
+        sheet: u32,
+        reached_by: &HashMap<CellKey, CellKey, KeyBuild>,
+    ) -> SheetRecord {
         let on = |(at, row, column): CellKey| (at == sheet).then_some((row, column));
         SheetRecord {
             reads: self
@@ -1859,7 +1863,8 @@ impl<'a> Model<'a> {
                 |(sheet, row, column): CellKey| (sheet + u32::from(sheet >= index), row, column);
             kept.changed
                 .extend(changed.iter().map(|cell| before(key(*cell))));
-            kept.changed.extend(touched.iter().map(|cell| before(*cell)));
+            kept.changed
+                .extend(touched.iter().map(|cell| before(*cell)));
         }
         // Every formula is current now: those that depended on the changes
         // ran again, the others kept their values. Conditional formatting

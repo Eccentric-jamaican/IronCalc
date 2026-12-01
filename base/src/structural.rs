@@ -923,7 +923,9 @@ impl Model<'_> {
         for defined in &self.workbook.defined_names {
             let formula = defined.formula.to_uppercase();
             let scoped = deleted.is_some_and(|(id, _)| defined.sheet_id == Some(id));
-            let about_sheets = ABOUT_SHEETS.iter().any(|function| formula.contains(function));
+            let about_sheets = ABOUT_SHEETS
+                .iter()
+                .any(|function| formula.contains(function));
             if scoped || about_sheets || names_a_sheet(&formula, names) {
                 words.push(defined.name.to_uppercase());
             } else {
@@ -931,9 +933,9 @@ impl Model<'_> {
             }
         }
         loop {
-            let (uses, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|(_, formula)| {
-                words.iter().any(|word| formula.contains(word.as_str()))
-            });
+            let (uses, rest): (Vec<_>, Vec<_>) = left
+                .into_iter()
+                .partition(|(_, formula)| words.iter().any(|word| formula.contains(word.as_str())));
             left = rest;
             if uses.is_empty() {
                 return words;

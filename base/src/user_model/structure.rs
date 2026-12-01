@@ -521,7 +521,10 @@ impl UserModel<'_> {
         for saved in texts {
             let worksheet = self.model.workbook.worksheet_mut(saved.sheet)?;
             let Some(text) = worksheet.shared_formulas.get_mut(saved.index as usize) else {
-                return Err(format!("No formula {} on sheet {}", saved.index, saved.sheet));
+                return Err(format!(
+                    "No formula {} on sheet {}",
+                    saved.index, saved.sheet
+                ));
             };
             if *text != saved.text {
                 text.clone_from(&saved.text);

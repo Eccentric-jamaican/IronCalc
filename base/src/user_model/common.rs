@@ -775,7 +775,11 @@ impl<'a> UserModel<'a> {
             .zip(&self.model.workbook.worksheets)
             .enumerate()
         {
-            for (position, (was, now)) in before.into_iter().zip(&worksheet.shared_formulas).enumerate() {
+            for (position, (was, now)) in before
+                .into_iter()
+                .zip(&worksheet.shared_formulas)
+                .enumerate()
+            {
                 if was != *now || names_a_sheet(&was.to_uppercase(), &named) {
                     texts.push(SavedText {
                         sheet: index as u32,

@@ -353,7 +353,8 @@ impl<'a> UserModel<'a> {
                 } => {
                     needs_evaluation = true;
                     let selected = self.get_selected_sheet();
-                    self.model.move_sheet_unevaluated(*new_index, *sheet_index)?;
+                    self.model
+                        .move_sheet_unevaluated(*new_index, *sheet_index)?;
                     self.set_selected_sheet(selected_sheet_after_move(
                         selected,
                         *new_index,
@@ -918,7 +919,8 @@ impl<'a> UserModel<'a> {
                 } => {
                     needs_evaluation = true;
                     let selected = self.get_selected_sheet();
-                    self.model.move_sheet_unevaluated(*sheet_index, *new_index)?;
+                    self.model
+                        .move_sheet_unevaluated(*sheet_index, *new_index)?;
                     self.set_selected_sheet(selected_sheet_after_move(
                         selected,
                         *sheet_index,
