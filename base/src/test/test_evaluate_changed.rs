@@ -1528,3 +1528,36 @@ fn undoing_a_rename_brings_back_each_formula_as_it_was() {
     assert_eq!(inputs_and_names(other.get_model()), before);
     assert_eq!(other.get_model()._get_text("A1"), "#REF!");
 }
+
+#[test]
+fn moving_a_sheet_runs_again_only_what_asks_where_sheets_are() {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model.add_sheet("Data").unwrap();
+    model
+        .new_defined_name("Place", None, "=SHEET(Data!A1)")
+        .unwrap();
+    model
+        .new_defined_name("Count", None, "=LAMBDA(x,SHEETS()*x)")
+        .unwrap();
+    model._set("Data!A1", "4");
+    model._set("Data!A2", "=SEQUENCE(3)");
+    model._set("A1", "=Data!A1*2");
+    model._set("A2", "=SUM(Data!A2#)");
+    model._set("A3", "=SHEET()");
+    model._set("A4", "=Place");
+    model._set("A5", "=Count(10)");
+    model._set("A6", "=INDIRECT(\"Sheet2!B1\")+SHEET(Sheet2!B1)");
+    model._set("Sheet2!B1", "=Sheet1!A1+SHEET()");
+    model._set("Sheet2!B2", "=SORT(Data!A2:A4,1,-1)");
+    model.evaluate();
+    sheet_steps_evaluate_as_everything_does(
+        &model,
+        &[
+            ("moving Sheet1 last", |user| user.move_sheet(0, 2)),
+            ("moving Data first", |user| user.move_sheet(1, 0)),
+            ("moving Sheet2 to the middle", |user| user.move_sheet(2, 1)),
+        ],
+        true,
+    );
+}
