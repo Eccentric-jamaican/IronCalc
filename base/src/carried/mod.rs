@@ -193,6 +193,10 @@ pub struct CarriedSheet {
     /// The namespace declarations of the VML drawing the shapes came from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vml_attributes: Vec<(String, String)>,
+    /// The relationships of that VML drawing, such as the pictures of
+    /// ActiveX controls, by the ids the shapes use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vml_rels: Vec<Rel>,
 }
 
 /// A sheet IronCalc does not read, such as a chart sheet.

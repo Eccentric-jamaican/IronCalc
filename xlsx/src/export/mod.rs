@@ -226,6 +226,15 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
         zip.write_all(
             comments::get_vml_drawing_xml(&worksheet.comments, number, carried).as_bytes(),
         )?;
+        if let Some(sheet) = carried {
+            write_part_rels(
+                &mut zip,
+                &format!("xl/drawings/vmlDrawing{number}.vml"),
+                &sheet.vml_rels,
+                &present,
+                options,
+            )?;
+        }
     }
     for (sheet_index, worksheet) in workbook.worksheets.iter().enumerate() {
         let id = sheet_index + 1;

@@ -443,6 +443,7 @@ pub(crate) fn reachable(
     for sheet in &text.sheets {
         if sheet_ids.contains(&sheet.sheet_id) {
             queue.extend(internal(&sheet.rels));
+            queue.extend(internal(&sheet.vml_rels));
         }
     }
     for sheet in &text.other_sheets {

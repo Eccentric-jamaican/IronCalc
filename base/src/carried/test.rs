@@ -701,3 +701,27 @@ fn a_workbook_with_carried_parts_survives_json_and_bitcode() {
     let json = serde_json::to_string(&plain.workbook).unwrap();
     assert!(!json.contains("carried"));
 }
+
+#[test]
+fn a_deleted_sheet_takes_its_pieces_along_so_a_sheet_added_later_starts_bare() {
+    let mut model = Model::new_empty("carried", "en", "UTC", "en").unwrap();
+    model.add_sheet("Printed").unwrap();
+    let printed = model.workbook.worksheets[1].sheet_id;
+    model.workbook.carried.text.sheets.push(CarriedSheet {
+        sheet_id: printed,
+        elements: vec![Fragment {
+            name: "pageSetup".to_string(),
+            xml: r#"<pageSetup orientation="landscape"/>"#.to_string(),
+        }],
+        ..Default::default()
+    });
+    let mut model = UserModel::from_model(model);
+    model.delete_sheet(1).unwrap();
+    model.new_sheet().unwrap();
+    let added = model.get_model().workbook.worksheets[1].sheet_id;
+    assert_eq!(added, printed, "the deleted sheet's id is free again");
+    assert!(model.get_model().workbook.carried.text.sheets.is_empty());
+    model.undo().unwrap();
+    model.undo().unwrap();
+    assert_eq!(model.get_model().workbook.carried.text.sheets.len(), 1);
+}

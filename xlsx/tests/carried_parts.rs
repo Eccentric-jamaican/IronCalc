@@ -338,3 +338,32 @@ fn macros_go_back_into_a_macro_enabled_file() {
         .contains("codeName=\"ThisWorkbook\""));
     no_dangling_relationships(&download);
 }
+
+#[test]
+fn a_border_in_the_system_background_colour_stays_white() {
+    let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color indexed="65"/></left><right/><top style="thin"><color indexed="8"/></top><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>"#;
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, data) in parts(CARRY) {
+        zip.start_file(name.as_str(), options).unwrap();
+        if name == "xl/styles.xml" {
+            zip.write_all(styles.as_bytes()).unwrap();
+        } else {
+            zip.write_all(&data).unwrap();
+        }
+    }
+    let bytes = zip.finish().unwrap().into_inner();
+    let model = opened(&bytes);
+    let border = &model.workbook.styles.borders[1];
+    let left = border.left.as_ref().unwrap();
+    assert_eq!(
+        left.color,
+        ironcalc_base::types::Color::Rgb("#FFFFFF".to_string())
+    );
+    let top = border.top.as_ref().unwrap();
+    assert_eq!(
+        top.color,
+        ironcalc_base::types::Color::Rgb("#000000".to_string())
+    );
+}
