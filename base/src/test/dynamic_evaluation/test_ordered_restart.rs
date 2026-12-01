@@ -365,7 +365,10 @@ fn evaluating_outside_a_pass_reads_spill_cells_through_their_anchor() {
 // C2 and C3 as empty while C1, evaluated on demand, spills into them: a
 // conflict that moves C1 first. The third pass is the fresh sheet's: C1
 // spills, B2 = 7. Before this rule B2 was marked circular, and the same sheet
-// gave 7 on the next evaluation, once the leftovers were gone.
+// gave 7 on the next evaluation, once the leftovers were gone. Dropping the
+// leftovers decided the outcome, so the evaluation starts again from natural
+// order on the sheet it found (`Model::evaluate_from`), one more restart, and
+// ends on the same sheet.
 #[test]
 fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
     let mut model = new_empty_model();
@@ -386,7 +389,7 @@ fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
     assert_eq!(model._get_text("B2"), "7");
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("C3"), "3");
-    assert_eq!(restarts(&model), 2);
+    assert_eq!(restarts(&model), 3);
     assert_eq!(anchor_order(&model), ["C1", "B2"]);
 
     // The verdict is a fact about the sheet: the next evaluation agrees, and
@@ -420,7 +423,9 @@ fn a_blocking_cell_read_as_empty_before_the_scan_keeps_both_records() {
 // Neither anchor holds the cells once B2's leftovers go, so the evaluation
 // treats them as contested and starts again from natural order: one restart
 // from the kept order, the contest, and one from natural order, where B2's
-// leftovers blocked C1 and go when B2 shrinks.
+// leftovers blocked C1 and go when B2 shrinks. The contest decided the
+// outcome, so the evaluation starts once more from natural order on the sheet
+// it found, one more restart, and ends on the same sheet.
 #[test]
 fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     let formula = "=IF(A1=1,SEQUENCE(2,2),IF(ISERROR(C1),5,SEQUENCE(2,2)))";
@@ -439,7 +444,7 @@ fn a_shrunk_anchor_does_not_get_its_leftovers_back() {
     assert_eq!(model._get_text("C1"), "1");
     assert_eq!(model._get_text("C3"), "3");
     assert_eq!(model._get_text("B3"), "");
-    assert_eq!(restarts(&model), 3);
+    assert_eq!(restarts(&model), 4);
 
     let mut fresh = new_empty_model();
     fresh._set("A1", "0");

@@ -1555,10 +1555,12 @@ impl<'a> Model<'a> {
         let first_spills = self.dynamic_spills();
         let mut before = Self::layout_of(&first_spills);
         let (kept, mut leftovers_mattered) = self.evaluate_once_from(natural.clone(), start);
+        let mut restarts = self.evaluation.restarts_in_last_evaluation;
         let mut runs = 1;
         if leftovers_mattered && kept && self.spill_layout() != before {
             self.restore_dynamic_spills(&first_spills);
             leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
+            restarts += self.evaluation.restarts_in_last_evaluation;
             runs += 1;
         }
         loop {
@@ -1570,9 +1572,11 @@ impl<'a> Model<'a> {
             let natural = self.dynamic_anchors_in_natural_order();
             self.sync_anchor_order(&natural);
             leftovers_mattered = self.evaluate_once_from(natural, Start::Natural).1;
+            restarts += self.evaluation.restarts_in_last_evaluation;
             runs += 1;
         }
         self.evaluation.runs_in_last_evaluation = runs;
+        self.evaluation.restarts_in_last_evaluation = restarts;
     }
 
     /// Where every dynamic array stands: each anchor with the area it holds,

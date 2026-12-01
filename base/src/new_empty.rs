@@ -649,14 +649,16 @@ impl<'a> Model<'a> {
     ///
     /// Sheet order is only a position in the worksheet vector; formulas key off
     /// the sheet name (and defined names off the sheet id), so cross-sheet
-    /// references stay valid across a move. Only the formulas that ask where a
-    /// sheet is, such as `SHEET()`, run again.
+    /// references stay valid across a move. Every value is up to date after
+    /// it, as after `evaluate`: a caller of `Model` may have set inputs it did
+    /// not evaluate. `UserModel` moves without evaluating, and runs only the
+    /// formulas that ask where a sheet is, such as `SHEET()`.
     ///
     /// Fails if either index is out of range. Moving a sheet to its current
     /// position is a no-op.
     pub fn move_sheet(&mut self, sheet_index: u32, new_index: u32) -> Result<(), String> {
         self.move_sheet_unevaluated(sheet_index, new_index)?;
-        self.evaluate_changed(&[]);
+        self.evaluate();
         Ok(())
     }
 
