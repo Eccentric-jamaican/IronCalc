@@ -61,8 +61,12 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// A `sheet_id` no sheet holds. It is also never the id of the sheet the
+    /// workbook opened on: when that sheet is deleted, its id stays reserved,
+    /// so a sheet added later does not become the opening sheet, and undoing
+    /// the delete brings the opening sheet back.
     pub fn get_new_sheet_id(&self) -> u32 {
-        let mut index = 1;
+        let mut index = self.workbook.opening_sheet_id.unwrap_or(1).max(1);
         let worksheets = &self.workbook.worksheets;
         for worksheet in worksheets {
             index = index.max(worksheet.sheet_id);
