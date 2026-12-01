@@ -608,12 +608,31 @@ fn input(random: &mut Random, mode: Mode) -> String {
     }
 }
 
+/// The text of a cell, and for a spill cell the array it belongs to: two
+/// arrays can spill the same values, and which one holds a cell decides
+/// what the next edit gives.
+fn shown(model: &Model, sheet: u32, row: i32, column: i32) -> String {
+    let text = model._get_text_at(sheet, row, column);
+    let owner = model
+        .workbook
+        .worksheet(sheet)
+        .ok()
+        .and_then(|worksheet| match worksheet.cell(row, column).as_deref() {
+            Some(crate::types::Cell::SpillCell { a, .. }) => Some(*a),
+            _ => None,
+        });
+    match owner {
+        Some((anchor_row, anchor_column)) => format!("{text}<R{anchor_row}C{anchor_column}"),
+        None => text,
+    }
+}
+
 fn everything(model: &Model) -> Vec<String> {
     let mut texts = Vec::new();
     for sheet in 0..SHEETS.len() as u32 {
         for row in 1..=ROWS + 6 {
             for column in 1..=COLUMNS + ROWS + 1 {
-                texts.push(model._get_text_at(sheet, row, column));
+                texts.push(shown(model, sheet, row, column));
             }
         }
     }
@@ -830,7 +849,7 @@ fn contents(model: &Model) -> Vec<String> {
                     .unwrap_or_default();
                 texts.push(format!(
                     "{sheet}:{row}:{column}={formula}|{}",
-                    model._get_text_at(sheet, row, column)
+                    shown(model, sheet, row, column)
                 ));
             }
         }
