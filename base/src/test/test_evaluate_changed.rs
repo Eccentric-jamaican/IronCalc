@@ -641,135 +641,156 @@ fn seed_range() -> (std::ops::RangeInclusive<u64>, u64) {
     (first..=last, last - first + 1)
 }
 
-#[test]
-fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
-    let mut incremental_runs = 0;
-    let mut incremental_array_runs = 0;
-    let mut incremental_contested_runs = 0;
-    let (range, seeds) = seed_range();
-    for seed in range {
-        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let mode = match seed % 4 {
-            0 => Mode::Arrays,
-            2 => Mode::Contested,
-            _ => Mode::Plain,
-        };
-        let first_cells = if mode == Mode::Contested { 3 } else { 20 };
-        let mut changed_only = new_empty_model();
-        let mut everything_model = new_empty_model();
-        for model in [&mut changed_only, &mut everything_model] {
-            model.new_sheet();
+/// What `value_history` counts over many seeds: edits evaluated
+/// incrementally, of all workbooks, of those with arrays and of those with
+/// contested arrays.
+#[derive(Default, Debug)]
+struct ValueCounts {
+    runs: usize,
+    array_runs: usize,
+    contested_runs: usize,
+}
+
+/// Runs the history of `seed`: a workbook of two sheets, then twenty-five
+/// steps of one or two cell edits, with a reload now and then, each evaluated
+/// by changed cells, by a full evaluation in memory and by a full evaluation
+/// of the stored workbook, which must all agree.
+fn value_history(seed: u64, counts: &mut ValueCounts) {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mode = match seed % 4 {
+        0 => Mode::Arrays,
+        2 => Mode::Contested,
+        _ => Mode::Plain,
+    };
+    let first_cells = if mode == Mode::Contested { 3 } else { 20 };
+    let mut changed_only = new_empty_model();
+    let mut everything_model = new_empty_model();
+    for model in [&mut changed_only, &mut everything_model] {
+        model.new_sheet();
+    }
+    let mut inputs: std::collections::BTreeMap<(u32, i32, i32), String> =
+        std::collections::BTreeMap::new();
+    let mut cells = Vec::new();
+    for _ in 0..first_cells {
+        let sheet = random.below(SHEETS.len()) as u32;
+        let row = 1 + random.below(ROWS as usize) as i32;
+        let column = 1 + random.below(COLUMNS as usize) as i32;
+        cells.push((sheet, row, column, input(&mut random, mode)));
+    }
+    for (sheet, row, column, value) in &cells {
+        inputs.insert((*sheet, *row, *column), value.clone());
+        changed_only
+            .set_user_input(*sheet, *row, *column, value.clone())
+            .unwrap();
+        everything_model
+            .set_user_input(*sheet, *row, *column, value.clone())
+            .unwrap();
+    }
+    changed_only.evaluate();
+    everything_model.evaluate();
+    let mut history: Vec<String> = Vec::new();
+    for step in 0..25 {
+        if random.below(10) == 0 {
+            changed_only = reloaded(&changed_only);
+            history.push(format!("step {step}: saved and reloaded"));
         }
-        let mut inputs: std::collections::BTreeMap<(u32, i32, i32), String> =
-            std::collections::BTreeMap::new();
-        let mut cells = Vec::new();
-        for _ in 0..first_cells {
+        let mut cold = reloaded(&changed_only);
+        let mut changed = Vec::new();
+        for _ in 0..1 + random.below(2) {
             let sheet = random.below(SHEETS.len()) as u32;
             let row = 1 + random.below(ROWS as usize) as i32;
             let column = 1 + random.below(COLUMNS as usize) as i32;
-            cells.push((sheet, row, column, input(&mut random, mode)));
-        }
-        for (sheet, row, column, value) in &cells {
-            inputs.insert((*sheet, *row, *column), value.clone());
+            let value = input(&mut random, mode);
             changed_only
-                .set_user_input(*sheet, *row, *column, value.clone())
+                .set_user_input(sheet, row, column, value.clone())
                 .unwrap();
             everything_model
-                .set_user_input(*sheet, *row, *column, value.clone())
+                .set_user_input(sheet, row, column, value.clone())
                 .unwrap();
+            cold.set_user_input(sheet, row, column, value.clone())
+                .unwrap();
+            inputs.insert((sheet, row, column), value.clone());
+            changed.push((CellReferenceIndex { sheet, row, column }, value));
         }
-        changed_only.evaluate();
+        let positions: Vec<CellReferenceIndex> =
+            changed.iter().map(|(cell, _)| *cell).collect();
+        let partial = changed_only.evaluate_changed(&positions);
+        if partial.is_some() {
+            counts.runs += 1;
+            if mode == Mode::Arrays {
+                counts.array_runs += 1;
+            }
+            if mode == Mode::Contested {
+                counts.contested_runs += 1;
+            }
+        }
+        history.push(format!("step {step}: {changed:?} ran {partial:?}"));
         everything_model.evaluate();
-        let mut history: Vec<String> = Vec::new();
-        for step in 0..25 {
-            if random.below(10) == 0 {
-                changed_only = reloaded(&changed_only);
-                history.push(format!("step {step}: saved and reloaded"));
-            }
-            let mut cold = reloaded(&changed_only);
-            let mut changed = Vec::new();
-            for _ in 0..1 + random.below(2) {
-                let sheet = random.below(SHEETS.len()) as u32;
-                let row = 1 + random.below(ROWS as usize) as i32;
-                let column = 1 + random.below(COLUMNS as usize) as i32;
-                let value = input(&mut random, mode);
-                changed_only
-                    .set_user_input(sheet, row, column, value.clone())
-                    .unwrap();
-                everything_model
-                    .set_user_input(sheet, row, column, value.clone())
-                    .unwrap();
-                cold.set_user_input(sheet, row, column, value.clone())
-                    .unwrap();
-                inputs.insert((sheet, row, column), value.clone());
-                changed.push((CellReferenceIndex { sheet, row, column }, value));
-            }
-            let positions: Vec<CellReferenceIndex> =
-                changed.iter().map(|(cell, _)| *cell).collect();
-            let partial = changed_only.evaluate_changed(&positions);
-            if partial.is_some() {
-                incremental_runs += 1;
-                if mode == Mode::Arrays {
-                    incremental_array_runs += 1;
-                }
-                if mode == Mode::Contested {
-                    incremental_contested_runs += 1;
-                }
-            }
-            history.push(format!("step {step}: {changed:?} ran {partial:?}"));
-            everything_model.evaluate();
-            cold.evaluate();
-            let found = everything(&changed_only);
-            let expected = everything(&everything_model);
-            let from_storage = everything(&cold);
-            assert!(
-                settles(&mut cold, &from_storage, everything),
-                "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it, the first time {from_storage:?}\ncells {cells:?}\n{}",
+        cold.evaluate();
+        let found = everything(&changed_only);
+        let expected = everything(&everything_model);
+        let from_storage = everything(&cold);
+        assert!(
+            settles(&mut cold, &from_storage, everything),
+            "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it, the first time {from_storage:?}\ncells {cells:?}\n{}",
+            history.join("\n")
+        );
+        if from_storage != expected {
+            panic!(
+                "seed {seed}, step {step}, after {changed:?}: a full evaluation after a reload gives {from_storage:?}, one in memory {expected:?}\ncells {cells:?}\n{}",
                 history.join("\n")
             );
-            if from_storage != expected {
-                panic!(
-                    "seed {seed}, step {step}, after {changed:?}: a full evaluation after a reload gives {from_storage:?}, one in memory {expected:?}\ncells {cells:?}\n{}",
-                    history.join("\n")
-                );
+        }
+        if found != expected {
+            let mut fresh = new_empty_model();
+            fresh.new_sheet();
+            for ((sheet, row, column), value) in &inputs {
+                fresh
+                    .set_user_input(*sheet, *row, *column, value.clone())
+                    .unwrap();
             }
-            if found != expected {
-                let mut fresh = new_empty_model();
-                fresh.new_sheet();
-                for ((sheet, row, column), value) in &inputs {
-                    fresh
-                        .set_user_input(*sheet, *row, *column, value.clone())
-                        .unwrap();
-                }
-                fresh.evaluate();
-                let from_scratch = everything(&fresh);
-                let width = (COLUMNS + ROWS + 1) as usize;
-                let per_sheet = (ROWS + 6) as usize * width;
-                let differences: Vec<String> = found
-                    .iter()
-                    .zip(&expected)
-                    .enumerate()
-                    .filter(|(_, (a, b))| a != b)
-                    .map(|(at, (a, b))| {
-                        let c = &from_scratch[at];
-                        let sheet = (at / per_sheet) as u32;
-                        let row = ((at % per_sheet) / width + 1) as i32;
-                        let column = ((at % per_sheet) % width + 1) as i32;
-                        let formula = changed_only
-                            .get_cell_formula(sheet, row, column)
-                            .unwrap_or_default()
-                            .unwrap_or_default();
-                        format!("sheet {sheet} R{row}C{column} {formula:?}: changed-only {a:?}, everything {b:?}, from scratch {c:?}")
-                    })
-                    .collect();
-                panic!(
-                    "seed {seed}, step {step}, after {changed:?}\n{}\ncells {cells:?}\n{}",
-                    differences.join("\n"),
-                    history.join("\n")
-                );
-            }
+            fresh.evaluate();
+            let from_scratch = everything(&fresh);
+            let width = (COLUMNS + ROWS + 1) as usize;
+            let per_sheet = (ROWS + 6) as usize * width;
+            let differences: Vec<String> = found
+                .iter()
+                .zip(&expected)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(at, (a, b))| {
+                    let c = &from_scratch[at];
+                    let sheet = (at / per_sheet) as u32;
+                    let row = ((at % per_sheet) / width + 1) as i32;
+                    let column = ((at % per_sheet) % width + 1) as i32;
+                    let formula = changed_only
+                        .get_cell_formula(sheet, row, column)
+                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    format!("sheet {sheet} R{row}C{column} {formula:?}: changed-only {a:?}, everything {b:?}, from scratch {c:?}")
+                })
+                .collect();
+            panic!(
+                "seed {seed}, step {step}, after {changed:?}\n{}\ncells {cells:?}\n{}",
+                differences.join("\n"),
+                history.join("\n")
+            );
         }
     }
+}
+
+#[test]
+fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
+    let (range, seeds) = seed_range();
+    let mut counts = ValueCounts::default();
+    for seed in range {
+        value_history(seed, &mut counts);
+    }
+    let ValueCounts {
+        runs: incremental_runs,
+        array_runs: incremental_array_runs,
+        contested_runs: incremental_contested_runs,
+    } = counts;
     assert!(
         incremental_runs > seeds as usize,
         "only {incremental_runs} edits were evaluated incrementally"
@@ -953,6 +974,7 @@ enum SheetStep {
     Add(&'static str),
     Rename(u32, &'static str),
     Delete(u32),
+    Move(u32, u32),
 }
 
 /// The rows `top..=bottom` of columns `left..=right` put in order of the
@@ -1024,295 +1046,325 @@ fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, St
     writes
 }
 
-#[test]
-fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
+/// What `structural_history` counts over many seeds.
+#[derive(Default, Debug)]
+struct StructuralCounts {
+    incremental: usize,
+    structural: usize,
+    structural_incremental: usize,
+    undone: usize,
+    undone_incremental: usize,
+    complete_before_structural: usize,
+    sheet_steps: usize,
+    sheet_steps_incremental: usize,
+    sheet_steps_with_record: usize,
+    sorts: usize,
+}
+
+/// Runs the history of `seed`: a workbook of two sheets, then thirty
+/// structural edits, sheet steps, sorts, cell edits, undos, redos and
+/// reloads, each evaluated by changed cells, by a full evaluation in memory
+/// and by a full evaluation of the stored workbook, which must all agree.
+/// `moves` lets the history move sheets; the histories of earlier versions
+/// of the comparison, pinned below, do not.
+fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
     use crate::UserModel;
-    let (range, seeds) = seed_range();
-    let mut incremental = 0;
-    let mut structural = 0;
-    let mut structural_incremental = 0;
-    let mut undone = 0;
-    let mut undone_incremental = 0;
-    let mut complete_before_structural = 0;
-    let mut sheet_steps = 0;
-    let mut sheet_steps_incremental = 0;
-    let mut sheet_steps_with_record = 0;
-    let mut sorts = 0;
-    for seed in range {
-        let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
-        let mode = match seed % 4 {
-            0 => Mode::Arrays,
-            2 => Mode::Contested,
-            _ => Mode::Plain,
-        };
-        let mut start = new_empty_model();
-        start.new_sheet();
-        let first_cells = if mode == Mode::Contested { 4 } else { 20 };
-        for _ in 0..first_cells {
-            let sheet = random.below(SHEETS.len()) as u32;
-            let row = 1 + random.below(ROWS as usize) as i32;
-            let column = 1 + random.below(COLUMNS as usize) as i32;
-            start
-                .set_user_input(sheet, row, column, sheet_input(&mut random, mode))
-                .unwrap();
-        }
-        start.evaluate();
-        let mut changed_only = UserModel::from_model(reloaded(&start));
-        let mut everything_model = UserModel::from_model(reloaded(&start));
-        changed_only.pause_evaluation();
-        everything_model.pause_evaluation();
-        changed_only.evaluate();
-        everything_model.evaluate();
-        let mut history: Vec<String> = vec![format!(
-            "start {:?}",
-            inputs_of(&start)
-                .into_iter()
-                .filter(|text| !text.ends_with('='))
-                .collect::<Vec<_>>()
-        )];
-        let mut undo_stack: Vec<(Vec<String>, usize)> = Vec::new();
-        let mut redo_stack: Vec<(Vec<String>, usize)> = Vec::new();
-        for step_number in 0..30 {
-            let count = changed_only.get_model().workbook.worksheets.len();
-            let step = match random.below(16) {
-                14 => Step::Sheet(match random.below(3) {
-                    0 => SheetStep::Add(random.pick(&SHEET_NAMES)),
-                    1 => SheetStep::Rename(random.below(count) as u32, random.pick(&SHEET_NAMES)),
-                    _ => SheetStep::Delete(random.below(count) as u32),
-                }),
-                15 => {
-                    let top = 1 + random.below(ROWS as usize) as i32;
-                    let left = 1 + random.below(COLUMNS as usize) as i32;
-                    let right = left + random.below(3) as i32;
-                    Step::Sort(Sort {
-                        sheet: random.below(count) as u32,
-                        top,
-                        bottom: top + 1 + random.below(3) as i32,
-                        left,
-                        right,
-                        key: left + random.below((right - left + 1) as usize) as i32,
-                    })
-                }
-                5..=8 => Step::Lines(Lines {
+    let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
+    let mode = match seed % 4 {
+        0 => Mode::Arrays,
+        2 => Mode::Contested,
+        _ => Mode::Plain,
+    };
+    let mut start = new_empty_model();
+    start.new_sheet();
+    let first_cells = if mode == Mode::Contested { 4 } else { 20 };
+    for _ in 0..first_cells {
+        let sheet = random.below(SHEETS.len()) as u32;
+        let row = 1 + random.below(ROWS as usize) as i32;
+        let column = 1 + random.below(COLUMNS as usize) as i32;
+        start
+            .set_user_input(sheet, row, column, sheet_input(&mut random, mode))
+            .unwrap();
+    }
+    start.evaluate();
+    let mut changed_only = UserModel::from_model(reloaded(&start));
+    let mut everything_model = UserModel::from_model(reloaded(&start));
+    changed_only.pause_evaluation();
+    everything_model.pause_evaluation();
+    changed_only.evaluate();
+    everything_model.evaluate();
+    let mut history: Vec<String> = vec![format!(
+        "start {:?}",
+        inputs_of(&start)
+            .into_iter()
+            .filter(|text| !text.ends_with('='))
+            .collect::<Vec<_>>()
+    )];
+    let mut undo_stack: Vec<(Vec<String>, usize)> = Vec::new();
+    let mut redo_stack: Vec<(Vec<String>, usize)> = Vec::new();
+    for step_number in 0..30 {
+        let count = changed_only.get_model().workbook.worksheets.len();
+        let step = match random.below(16) {
+            14 => Step::Sheet(match random.below(if moves { 4 } else { 3 }) {
+                0 => SheetStep::Add(random.pick(&SHEET_NAMES)),
+                1 => SheetStep::Rename(random.below(count) as u32, random.pick(&SHEET_NAMES)),
+                2 => SheetStep::Delete(random.below(count) as u32),
+                _ => SheetStep::Move(random.below(count) as u32, random.below(count) as u32),
+            }),
+            15 => {
+                let top = 1 + random.below(ROWS as usize) as i32;
+                let left = 1 + random.below(COLUMNS as usize) as i32;
+                let right = left + random.below(3) as i32;
+                Step::Sort(Sort {
                     sheet: random.below(count) as u32,
-                    rows: random.below(2) == 0,
-                    at: 1 + random.below(ROWS as usize + 1) as i32,
-                    delta: if random.below(2) == 0 {
-                        1 + random.below(2) as i32
-                    } else {
-                        -(1 + random.below(2) as i32)
-                    },
-                }),
-                9..=10 if !undo_stack.is_empty() => Step::Undo,
-                11 if !redo_stack.is_empty() => Step::Redo,
-                12 => Step::Reload,
-                _ => Step::Edit((
-                    random.below(count) as u32,
-                    1 + random.below(ROWS as usize) as i32,
-                    1 + random.below(COLUMNS as usize) as i32,
-                    sheet_input(&mut random, mode),
-                )),
-            };
-            let before_inputs = inputs_of(changed_only.get_model());
-            let mut expected_inputs = None;
-            let mut expected_texts = None;
-            let mut cells = Vec::new();
-            let mut sheet_done = false;
-            let mut had_sheet_record = false;
-            match &step {
-                Step::Edit((sheet, row, column, value)) => {
-                    changed_only
-                        .set_user_input(*sheet, *row, *column, value)
-                        .unwrap();
-                    everything_model
-                        .set_user_input(*sheet, *row, *column, value)
-                        .unwrap();
-                    cells.push(CellReferenceIndex {
-                        sheet: *sheet,
-                        row: *row,
-                        column: *column,
-                    });
+                    top,
+                    bottom: top + 1 + random.below(3) as i32,
+                    left,
+                    right,
+                    key: left + random.below((right - left + 1) as usize) as i32,
+                })
+            }
+            5..=8 => Step::Lines(Lines {
+                sheet: random.below(count) as u32,
+                rows: random.below(2) == 0,
+                at: 1 + random.below(ROWS as usize + 1) as i32,
+                delta: if random.below(2) == 0 {
+                    1 + random.below(2) as i32
+                } else {
+                    -(1 + random.below(2) as i32)
+                },
+            }),
+            9..=10 if !undo_stack.is_empty() => Step::Undo,
+            11 if !redo_stack.is_empty() => Step::Redo,
+            12 => Step::Reload,
+            _ => Step::Edit((
+                random.below(count) as u32,
+                1 + random.below(ROWS as usize) as i32,
+                1 + random.below(COLUMNS as usize) as i32,
+                sheet_input(&mut random, mode),
+            )),
+        };
+        let before_inputs = inputs_of(changed_only.get_model());
+        let mut expected_inputs = None;
+        let mut expected_texts = None;
+        let mut cells = Vec::new();
+        let mut sheet_done = false;
+        let mut had_sheet_record = false;
+        match &step {
+            Step::Edit((sheet, row, column, value)) => {
+                changed_only
+                    .set_user_input(*sheet, *row, *column, value)
+                    .unwrap();
+                everything_model
+                    .set_user_input(*sheet, *row, *column, value)
+                    .unwrap();
+                cells.push(CellReferenceIndex {
+                    sheet: *sheet,
+                    row: *row,
+                    column: *column,
+                });
+                undo_stack.push((before_inputs.clone(), 1));
+                redo_stack.clear();
+            }
+            Step::Lines(lines) => {
+                let Lines {
+                    sheet,
+                    rows,
+                    at,
+                    delta,
+                } = lines;
+                expected_texts = Some(displaced_texts(changed_only.get_model(), lines));
+                if changed_only.get_model().evaluation.dependencies.complete {
+                    counts.complete_before_structural += 1;
+                }
+                let apply = |model: &mut UserModel| match (*rows, *delta > 0) {
+                    (true, true) => model.insert_rows(*sheet, *at, *delta),
+                    (true, false) => model.delete_rows(*sheet, *at, -*delta),
+                    (false, true) => model.insert_columns(*sheet, *at, *delta),
+                    (false, false) => model.delete_columns(*sheet, *at, -*delta),
+                };
+                let done = apply(&mut changed_only);
+                let mirrored = apply(&mut everything_model);
+                assert_eq!(done.is_ok(), mirrored.is_ok(), "seed {seed}: {step:?}");
+                if done.is_ok() {
+                    counts.structural += 1;
                     undo_stack.push((before_inputs.clone(), 1));
                     redo_stack.clear();
+                } else {
+                    expected_texts = None;
                 }
-                Step::Lines(lines) => {
-                    let Lines {
-                        sheet,
-                        rows,
-                        at,
-                        delta,
-                    } = lines;
-                    expected_texts = Some(displaced_texts(changed_only.get_model(), lines));
-                    if changed_only.get_model().evaluation.dependencies.complete {
-                        complete_before_structural += 1;
+            }
+            Step::Sheet(sheet_step) => {
+                had_sheet_record = changed_only.get_model().evaluation.dependencies.complete;
+                let renamed = |model: &mut UserModel, index: u32, name: &str| {
+                    let unchanged = model.get_model().workbook.worksheets[index as usize].name == name;
+                    model
+                        .rename_sheet(index, name)
+                        .map(|()| usize::from(!unchanged))
+                };
+                let apply = |model: &mut UserModel| -> Result<usize, String> {
+                    match *sheet_step {
+                        SheetStep::Add(name) => model.add_sheet(name).map(|()| 1),
+                        SheetStep::Rename(index, name) => renamed(model, index, name),
+                        SheetStep::Delete(index) => model.delete_sheet(index).map(|()| 1),
+                        SheetStep::Move(from, to) => model.move_sheet(from, to).map(|()| usize::from(from != to)),
                     }
-                    let apply = |model: &mut UserModel| match (*rows, *delta > 0) {
-                        (true, true) => model.insert_rows(*sheet, *at, *delta),
-                        (true, false) => model.delete_rows(*sheet, *at, -*delta),
-                        (false, true) => model.insert_columns(*sheet, *at, *delta),
-                        (false, false) => model.delete_columns(*sheet, *at, -*delta),
-                    };
-                    let done = apply(&mut changed_only);
-                    let mirrored = apply(&mut everything_model);
-                    assert_eq!(done.is_ok(), mirrored.is_ok(), "seed {seed}: {step:?}");
-                    if done.is_ok() {
-                        structural += 1;
-                        undo_stack.push((before_inputs.clone(), 1));
-                        redo_stack.clear();
-                    } else {
-                        expected_texts = None;
+                };
+                let done = apply(&mut changed_only);
+                let mirrored = apply(&mut everything_model);
+                assert_eq!(done, mirrored, "seed {seed}: {step:?}");
+                if let Ok(undos @ 1..) = done {
+                    sheet_done = true;
+                    counts.sheet_steps += 1;
+                    if had_sheet_record {
+                        counts.sheet_steps_with_record += 1;
                     }
-                }
-                Step::Sheet(sheet_step) => {
-                    had_sheet_record = changed_only.get_model().evaluation.dependencies.complete;
-                    let renamed = |model: &mut UserModel, index: u32, name: &str| {
-                        let unchanged = model.get_model().workbook.worksheets[index as usize].name == name;
-                        model
-                            .rename_sheet(index, name)
-                            .map(|()| usize::from(!unchanged))
-                    };
-                    let apply = |model: &mut UserModel| -> Result<usize, String> {
-                        match *sheet_step {
-                            SheetStep::Add(name) => model.add_sheet(name).map(|()| 1),
-                            SheetStep::Rename(index, name) => renamed(model, index, name),
-                            SheetStep::Delete(index) => model.delete_sheet(index).map(|()| 1),
-                        }
-                    };
-                    let done = apply(&mut changed_only);
-                    let mirrored = apply(&mut everything_model);
-                    assert_eq!(done, mirrored, "seed {seed}: {step:?}");
-                    if let Ok(undos @ 1..) = done {
-                        sheet_done = true;
-                        sheet_steps += 1;
-                        if had_sheet_record {
-                            sheet_steps_with_record += 1;
-                        }
-                        undo_stack.push((before_inputs.clone(), undos));
-                        redo_stack.clear();
-                    }
-                }
-                Step::Sort(sort) => {
-                    let writes = sorted_writes(&mut changed_only, sort);
-                    for model in [&mut changed_only, &mut everything_model] {
-                        for (row, column, input) in &writes {
-                            model.set_user_input(sort.sheet, *row, *column, input).unwrap();
-                        }
-                    }
-                    cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
-                        sheet: sort.sheet,
-                        row: *row,
-                        column: *column,
-                    }));
-                    sorts += 1;
-                    undo_stack.push((before_inputs.clone(), writes.len()));
-                    redo_stack.clear();
-                }
-                Step::Undo => {
-                    let (inputs, undos) = undo_stack.pop().unwrap();
-                    for _ in 0..undos {
-                        changed_only.undo().unwrap();
-                        everything_model.undo().unwrap();
-                    }
-                    expected_inputs = Some(inputs);
-                    redo_stack.push((before_inputs.clone(), undos));
-                    undone += 1;
-                }
-                Step::Redo => {
-                    let (inputs, redos) = redo_stack.pop().unwrap();
-                    for _ in 0..redos {
-                        changed_only.redo().unwrap();
-                        everything_model.redo().unwrap();
-                    }
-                    expected_inputs = Some(inputs);
-                    undo_stack.push((before_inputs.clone(), redos));
-                }
-                Step::Reload => {
-                    changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
-                    changed_only.pause_evaluation();
-                    everything_model =
-                        UserModel::from_model(reloaded(everything_model.get_model()));
-                    everything_model.pause_evaluation();
-                    undo_stack.clear();
+                    undo_stack.push((before_inputs.clone(), undos));
                     redo_stack.clear();
                 }
             }
-            history.push(format!("step {step_number}: {step:?}"));
-            if let Some(texts) = &expected_texts {
-                for ((sheet, row, column), text) in texts {
-                    let found = changed_only
-                        .get_model()
-                        .get_cell_formula(*sheet, *row, *column)
-                        .unwrap_or_default()
-                        .unwrap_or_default();
-                    assert_eq!(
-                        &found,
-                        text,
-                        "seed {seed}: the formula moved to sheet {sheet} R{row}C{column} reads differently\n{}",
-                        history.join("\n")
-                    );
+            Step::Sort(sort) => {
+                let writes = sorted_writes(&mut changed_only, sort);
+                for model in [&mut changed_only, &mut everything_model] {
+                    for (row, column, input) in &writes {
+                        model.set_user_input(sort.sheet, *row, *column, input).unwrap();
+                    }
                 }
+                cells.extend(writes.iter().map(|(row, column, _)| CellReferenceIndex {
+                    sheet: sort.sheet,
+                    row: *row,
+                    column: *column,
+                }));
+                counts.sorts += 1;
+                undo_stack.push((before_inputs.clone(), writes.len()));
+                redo_stack.clear();
             }
-            let mut cold = reloaded(changed_only.get_model());
-            let partial = changed_only.evaluate_changed(&cells);
-            if partial.is_some() {
-                incremental += 1;
-                match step {
-                    Step::Lines(_) if expected_texts.is_some() => structural_incremental += 1,
-                    Step::Sheet(_) if sheet_done && had_sheet_record => sheet_steps_incremental += 1,
-                    Step::Undo => undone_incremental += 1,
-                    _ => {}
+            Step::Undo => {
+                let (inputs, undos) = undo_stack.pop().unwrap();
+                for _ in 0..undos {
+                    changed_only.undo().unwrap();
+                    everything_model.undo().unwrap();
                 }
+                expected_inputs = Some(inputs);
+                redo_stack.push((before_inputs.clone(), undos));
+                counts.undone += 1;
             }
-            everything_model.evaluate();
-            cold.evaluate();
-            let found = contents(changed_only.get_model());
-            let expected = contents(everything_model.get_model());
-            let from_storage = contents(&cold);
-            let differences = |a: &[String], b: &[String]| -> Vec<String> {
-                a.iter()
-                    .zip(b)
-                    .filter(|(x, y)| x != y)
-                    .map(|(x, y)| format!("{x} vs {y}"))
-                    .take(8)
-                    .collect()
-            };
-            assert!(
-                settles(&mut cold, &from_storage, contents),
-                "seed {seed}, step {step_number}: evaluating the stored workbook again changes it: {:?}\n{}",
-                differences(&from_storage, &contents(&cold)),
-                history.join("\n")
-            );
-            assert!(
-                expected == from_storage,
-                "seed {seed}, step {step_number}: a full evaluation after a reload differs from one in memory: {:?}\n{}",
-                differences(&from_storage, &expected),
-                history.join("\n")
-            );
-            assert!(
-                found == expected,
-                "seed {seed}, step {step_number}: evaluating changed cells ({partial:?}) differs from evaluating everything: {:?}\n{}",
-                differences(&found, &expected),
-                history.join("\n")
-            );
-            let orphans = orphan_spills(changed_only.get_model());
-            assert!(
-                orphans.is_empty(),
-                "seed {seed}, step {step_number}: spill cells no array covers: {orphans:?}\n{}",
-                history.join("\n")
-            );
-            if let Some(expected_inputs) = expected_inputs {
-                let now = inputs_of(changed_only.get_model());
-                assert!(
-                    now == expected_inputs,
-                    "seed {seed}, step {step_number}: {step:?} does not bring back what was there: {:?}\n{}",
-                    differences(&now, &expected_inputs),
+            Step::Redo => {
+                let (inputs, redos) = redo_stack.pop().unwrap();
+                for _ in 0..redos {
+                    changed_only.redo().unwrap();
+                    everything_model.redo().unwrap();
+                }
+                expected_inputs = Some(inputs);
+                undo_stack.push((before_inputs.clone(), redos));
+            }
+            Step::Reload => {
+                changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
+                changed_only.pause_evaluation();
+                everything_model =
+                    UserModel::from_model(reloaded(everything_model.get_model()));
+                everything_model.pause_evaluation();
+                undo_stack.clear();
+                redo_stack.clear();
+            }
+        }
+        history.push(format!("step {step_number}: {step:?}"));
+        if let Some(texts) = &expected_texts {
+            for ((sheet, row, column), text) in texts {
+                let found = changed_only
+                    .get_model()
+                    .get_cell_formula(*sheet, *row, *column)
+                    .unwrap_or_default()
+                    .unwrap_or_default();
+                assert_eq!(
+                    &found,
+                    text,
+                    "seed {seed}: the formula moved to sheet {sheet} R{row}C{column} reads differently\n{}",
                     history.join("\n")
                 );
             }
         }
+        let mut cold = reloaded(changed_only.get_model());
+        let partial = changed_only.evaluate_changed(&cells);
+        if partial.is_some() {
+            counts.incremental += 1;
+            match step {
+                Step::Lines(_) if expected_texts.is_some() => counts.structural_incremental += 1,
+                Step::Sheet(_) if sheet_done && had_sheet_record => counts.sheet_steps_incremental += 1,
+                Step::Undo => counts.undone_incremental += 1,
+                _ => {}
+            }
+        }
+        everything_model.evaluate();
+        cold.evaluate();
+        let found = contents(changed_only.get_model());
+        let expected = contents(everything_model.get_model());
+        let from_storage = contents(&cold);
+        let differences = |a: &[String], b: &[String]| -> Vec<String> {
+            a.iter()
+                .zip(b)
+                .filter(|(x, y)| x != y)
+                .map(|(x, y)| format!("{x} vs {y}"))
+                .take(8)
+                .collect()
+        };
+        assert!(
+            settles(&mut cold, &from_storage, contents),
+            "seed {seed}, step {step_number}: evaluating the stored workbook again changes it: {:?}\n{}",
+            differences(&from_storage, &contents(&cold)),
+            history.join("\n")
+        );
+        assert!(
+            expected == from_storage,
+            "seed {seed}, step {step_number}: a full evaluation after a reload differs from one in memory: {:?}\n{}",
+            differences(&from_storage, &expected),
+            history.join("\n")
+        );
+        assert!(
+            found == expected,
+            "seed {seed}, step {step_number}: evaluating changed cells ({partial:?}) differs from evaluating everything: {:?}\n{}",
+            differences(&found, &expected),
+            history.join("\n")
+        );
+        let orphans = orphan_spills(changed_only.get_model());
+        assert!(
+            orphans.is_empty(),
+            "seed {seed}, step {step_number}: spill cells no array covers: {orphans:?}\n{}",
+            history.join("\n")
+        );
+        if let Some(expected_inputs) = expected_inputs {
+            let now = inputs_of(changed_only.get_model());
+            assert!(
+                now == expected_inputs,
+                "seed {seed}, step {step_number}: {step:?} does not bring back what was there: {:?}\n{}",
+                differences(&now, &expected_inputs),
+                history.join("\n")
+            );
+        }
     }
+}
+
+#[test]
+fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
+    let (range, seeds) = seed_range();
+    let mut counts = StructuralCounts::default();
+    for seed in range {
+        structural_history(seed, true, &mut counts);
+    }
+    let StructuralCounts {
+        incremental,
+        structural,
+        structural_incremental,
+        undone,
+        undone_incremental,
+        complete_before_structural,
+        sheet_steps,
+        sheet_steps_incremental,
+        sheet_steps_with_record,
+        sorts,
+    } = counts;
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed, deleted or moved, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
     assert!(
