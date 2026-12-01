@@ -729,9 +729,12 @@ impl<'a> UserModel<'a> {
         diff_list.push(Diff::DeleteSheet { sheet, old_data });
         self.push_diff_list(diff_list);
 
-        // If we are deleting the last sheet we need to change the selected sheet
+        // If we are deleting the last sheet we need to change the selected sheet.
+        // A selected sheet after the deleted one moves back with it.
         if sheet == sheet_count - 1 && sheet_count > 1 {
             self.view.sheet = sheet_count - 2;
+        } else if self.view.sheet > sheet {
+            self.view.sheet -= 1;
         }
         self.view.sheets.remove(&sheet_id);
         self.evaluate_if_not_paused();
