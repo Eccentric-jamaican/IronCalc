@@ -108,6 +108,8 @@ pub(crate) enum ParsedDefinedName {
     /// Any other formula, such as `=SHEET("Loans")`, `=INDIRECT("Loans!B2")`,
     /// another name or a constant: a use of the name evaluates it there.
     Formula(Node),
+    /// An error, such as `=#REF!` after the sheet it named was deleted.
+    ErrorValue(Error),
     /// A formula that does not parse
     InvalidDefinedNameFormula,
 }
@@ -418,6 +420,7 @@ impl<'a> Model<'a> {
                             return self.defined_formula(name, *scope, &formula, cell, true);
                         }
                         ParsedDefinedName::LambdaDefinition(..)
+                        | ParsedDefinedName::ErrorValue(_)
                         | ParsedDefinedName::InvalidDefinedNameFormula => {}
                     }
                 }
@@ -842,6 +845,11 @@ impl<'a> Model<'a> {
                         ParsedDefinedName::Formula(formula) => {
                             self.defined_formula(name, *scope, &formula, cell, false)
                         }
+                        ParsedDefinedName::ErrorValue(error) => CalcResult::new_error(
+                            error,
+                            cell,
+                            format!("Defined name \"{name}\" is an error."),
+                        ),
                         ParsedDefinedName::InvalidDefinedNameFormula => CalcResult::new_error(
                             Error::NAME,
                             cell,

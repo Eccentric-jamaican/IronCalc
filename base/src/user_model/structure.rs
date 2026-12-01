@@ -704,9 +704,21 @@ impl UserModel<'_> {
                 })
                 .map(|name| name.name.to_uppercase())
                 .collect();
+        let keys = |names: &[crate::types::DefinedName]| -> HashSet<(String, Option<u32>)> {
+            names
+                .iter()
+                .map(|name| (name.name.to_uppercase(), name.sheet_id))
+                .collect()
+        };
+        let names_come_or_go =
+            keys(&self.model.workbook.defined_names) != keys(&anchors.defined_names);
         self.model.workbook.defined_names = anchors.defined_names.clone();
         self.model.workbook.tables = anchors.tables.clone();
-        self.model.refresh_names_and_tables();
+        if names_come_or_go {
+            self.model.parse_again();
+        } else {
+            self.model.refresh_names_and_tables();
+        }
         self.model.note_formulas_using(&changed);
     }
 

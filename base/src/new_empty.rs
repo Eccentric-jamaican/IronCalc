@@ -9,7 +9,8 @@ use crate::{
         parser::{
             static_analysis::run_static_analysis_on_node,
             stringify::{
-                rename_sheet_in_node, to_english_string, to_localized_string, to_rc_format,
+                cut_sheet_in_node, rename_sheet_in_node, to_english_string, to_localized_string,
+                to_rc_format,
             },
             Node, Parser,
         },
@@ -154,6 +155,7 @@ impl<'a> Model<'a> {
                     Node::LambdaDefKind { parameters, body } => {
                         ParsedDefinedName::LambdaDefinition(parameters, *body)
                     }
+                    Node::ErrorKind(error) => ParsedDefinedName::ErrorValue(error),
                     Node::ParseErrorKind { .. } => ParsedDefinedName::InvalidDefinedNameFormula,
                     node => ParsedDefinedName::Formula(node),
                 }
@@ -633,6 +635,20 @@ impl<'a> Model<'a> {
     /// `delete_sheet` without evaluating: the next evaluation of changed
     /// cells runs what the deletion changes.
     pub(crate) fn delete_sheet_unevaluated(&mut self, sheet_index: u32) -> Result<(), String> {
+        self.remove_sheet_unevaluated(sheet_index, true)
+    }
+
+    /// Takes away a sheet that was just added, as undoing the addition does:
+    /// what named the sheet before it was added names a missing sheet
+    /// again, so nothing is cut.
+    pub(crate) fn remove_added_sheet_unevaluated(
+        &mut self,
+        sheet_index: u32,
+    ) -> Result<(), String> {
+        self.remove_sheet_unevaluated(sheet_index, false)
+    }
+
+    fn remove_sheet_unevaluated(&mut self, sheet_index: u32, cut: bool) -> Result<(), String> {
         let worksheets = &self.workbook.worksheets;
         let sheet_count = worksheets.len() as u32;
         if sheet_count == 1 {
@@ -650,9 +666,68 @@ impl<'a> Model<'a> {
         let names = vec![deleted.name.to_uppercase()];
         let words = self.names_about_sheets(&names, Some((deleted.sheet_id, &names[0])));
         let dirty = self.formulas_about_sheets(&names, &words);
+        if cut {
+            self.cut_references_to(&deleted.name, deleted.sheet_id);
+        }
         self.displace_evaluation(&SheetShift::Deleted(sheet_index), dirty);
         self.keep_sheet(kept);
         Ok(())
+    }
+
+    /// After the sheet `name` with id `sheet_id` was deleted: removes the
+    /// defined names that belonged to it, and writes `#REF!` for every
+    /// reference to it in the other sheets' formulas and in the defined
+    /// names, as Excel does. A sheet given that name later does not take
+    /// the references back.
+    fn cut_references_to(&mut self, name: &str, sheet_id: u32) {
+        let mut changed = false;
+        let count = self.workbook.defined_names.len();
+        self.workbook
+            .defined_names
+            .retain(|defined| defined.sheet_id != Some(sheet_id));
+        changed |= self.workbook.defined_names.len() != count;
+
+        let locale = self.locale;
+        let language = self.language;
+        self.parser.set_locale(get_default_locale());
+        self.parser.set_language(get_default_language());
+        self.parser.set_lexer_mode(LexerMode::R1C1);
+        for worksheet in &mut self.workbook.worksheets {
+            let cell_reference = &CellReferenceRC {
+                sheet: worksheet.get_name(),
+                row: 1,
+                column: 1,
+            };
+            for formula in &mut worksheet.shared_formulas {
+                let mut t = self.parser.parse(formula, cell_reference);
+                if cut_sheet_in_node(&mut t, name) {
+                    *formula = to_rc_format(&t);
+                    changed = true;
+                }
+            }
+        }
+        self.parser.set_lexer_mode(LexerMode::A1);
+        let context = self.defined_name_context();
+        for defined_name in &mut self.workbook.defined_names {
+            let had_equals = defined_name.formula.trim_start().starts_with('=');
+            let body = defined_name.formula.trim_start();
+            let body = body.strip_prefix('=').unwrap_or(body);
+            let mut t = self.parser.parse(body, &context);
+            if cut_sheet_in_node(&mut t, name) {
+                let english = to_english_string(&t, &context);
+                defined_name.formula = if had_equals {
+                    format!("={english}")
+                } else {
+                    english
+                };
+                changed = true;
+            }
+        }
+        self.parser.set_locale(locale);
+        self.parser.set_language(language);
+        if changed {
+            self.parse_again();
+        }
     }
 
     /// Moves the worksheet at `sheet_index` to `new_index`, shifting the other
