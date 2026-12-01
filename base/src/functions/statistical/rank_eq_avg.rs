@@ -23,7 +23,7 @@ impl<'a> Model<'a> {
             },
             CalcResult::Range { left, right } => self.values_from_used_range(left, right, cell)?,
             CalcResult::Boolean(value) => {
-                if !matches!(arg, Node::ReferenceKind { .. }) {
+                if !self.is_cell_reference(arg) {
                     vec![Some(if value { 1.0 } else { 0.0 })]
                 } else {
                     return Err(CalcResult::Error {
