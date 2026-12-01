@@ -1049,6 +1049,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let mut complete_before_structural = 0;
     let mut sheet_steps = 0;
     let mut sheet_steps_incremental = 0;
+    let mut sheet_steps_with_record = 0;
     let mut sorts = 0;
     let mut inputs_unchecked = 0;
     let mut settled_after_a_loop = 0;
@@ -1137,6 +1138,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
             let mut expected_texts = None;
             let mut cells = Vec::new();
             let mut sheet_done = false;
+            let mut had_sheet_record = false;
             match &step {
                 Step::Edit((sheet, row, column, value)) => {
                     changed_only
@@ -1182,6 +1184,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     }
                 }
                 Step::Sheet(sheet_step) => {
+                    had_sheet_record = changed_only.get_model().evaluation.dependencies.complete;
                     let renamed = |model: &mut UserModel, index: u32, name: &str| {
                         let unchanged = model.get_model().workbook.worksheets[index as usize].name == name;
                         model
@@ -1210,6 +1213,9 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                     if let Ok(undos @ 1..) = done {
                         sheet_done = true;
                         sheet_steps += 1;
+                        if had_sheet_record {
+                            sheet_steps_with_record += 1;
+                        }
                         undo_stack.push((before_inputs.clone(), undos));
                         redo_stack.clear();
                     }
@@ -1282,7 +1288,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
                 incremental += 1;
                 match step {
                     Step::Lines(_) if expected_texts.is_some() => structural_incremental += 1,
-                    Step::Sheet(_) if sheet_done => sheet_steps_incremental += 1,
+                    Step::Sheet(_) if sheet_done && had_sheet_record => sheet_steps_incremental += 1,
                     Step::Undo => undone_incremental += 1,
                     _ => {}
                 }
@@ -1341,14 +1347,17 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
         }
     }
     let counts = format!(
-        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_incremental} incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {inputs_unchecked} undos and redos not checked for inputs after a rename onto a name a formula used; {incremental} steps incrementally"
+        "{structural} structural edits, {complete_before_structural} of them with every read on record, {structural_incremental} evaluated incrementally; {sheet_steps} sheets added, renamed or deleted, {sheet_steps_with_record} of them with every read on record, {sheet_steps_incremental} of those incrementally; {sorts} sorts; {undone} undone, {undone_incremental} incrementally; {inputs_unchecked} undos and redos not checked for inputs after a rename onto a name a formula used; {incremental} steps incrementally"
     );
     assert!(sheet_steps > seeds as usize, "{counts}");
     assert!(
         settled_after_a_loop <= (seeds as usize / 1000).max(1),
         "{settled_after_a_loop} stored workbooks took a second evaluation to settle after a loop; {counts}"
     );
-    assert!(sheet_steps_incremental * 2 > sheet_steps, "{counts}");
+    assert!(
+        sheet_steps_incremental * 10 > sheet_steps_with_record * 9,
+        "{counts}"
+    );
     assert!(sorts > seeds as usize, "{counts}");
     assert!(structural > seeds as usize * 5, "{counts}");
     assert!(complete_before_structural > seeds as usize * 2, "{counts}");
