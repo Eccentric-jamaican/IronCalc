@@ -758,9 +758,16 @@ impl<'a> UserModel<'a> {
             .map(|worksheet| worksheet.shared_formulas.clone())
             .collect();
         let anchors_before = workbook_anchors(&self.model);
+        let carried = self.model.workbook.carried.text.clone();
         self.model.rename_sheet_unevaluated(sheet, new_name)?;
         let named = [new_name.to_uppercase()];
         let mut diffs = Vec::new();
+        if self.model.workbook.carried.text != carried {
+            diffs.push(Diff::SetCarried {
+                old_value: Box::new(carried.clone()),
+                new_value: Box::new(carried),
+            });
+        }
         let names_kept = anchors_before.defined_names == self.model.workbook.defined_names
             && !anchors_before
                 .defined_names

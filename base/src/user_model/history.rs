@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use bitcode::{Decode, Encode};
 
 use crate::{
+    carried::CarriedText,
     cf_types::{CfRule, ConditionalFormatting},
     types::{
         Cell, Col, Color, Comment, DefinedName, Link, MergedCell, Row, SheetState, Style,
@@ -392,6 +393,14 @@ pub(crate) enum Diff {
         first_column: i32,
         last_column: i32,
         order: Vec<i32>,
+    },
+    /// Sets what the workbook carries from its file (see [crate::carried]).
+    /// Structural edits push it with `old_value == new_value`, as they do
+    /// `SetWorkbookAnchors`, so that undo brings back what they moved or
+    /// dropped exactly.
+    SetCarried {
+        old_value: Box<CarriedText>,
+        new_value: Box<CarriedText>,
     },
 }
 

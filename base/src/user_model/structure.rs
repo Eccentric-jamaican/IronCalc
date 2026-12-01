@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
+    carried::CarriedText,
     expressions::types::CellReferenceIndex,
     expressions::utils::{number_to_column, parse_reference_a1},
     structural::Rewritten,
@@ -139,6 +140,7 @@ pub(crate) struct Before {
     formulas: Vec<SavedFormula>,
     sheet: Option<SheetAnchors>,
     workbook: WorkbookAnchors,
+    carried: CarriedText,
 }
 
 impl Before {
@@ -187,6 +189,7 @@ impl UserModel<'_> {
             formulas: Vec::new(),
             sheet,
             workbook: workbook_anchors(&self.model),
+            carried: self.model.workbook.carried.text.clone(),
         })
     }
 
@@ -287,6 +290,7 @@ impl UserModel<'_> {
             formulas,
             sheet,
             workbook: workbook_anchors(&self.model),
+            carried: self.model.workbook.carried.text.clone(),
         })
     }
 
@@ -300,6 +304,7 @@ impl UserModel<'_> {
             formulas,
             sheet,
             workbook,
+            carried,
         } = before;
         let mut diffs = Vec::new();
         let worksheets = &self.model.workbook.worksheets;
@@ -333,6 +338,12 @@ impl UserModel<'_> {
             diffs.push(Diff::SetWorkbookAnchors {
                 old_value: Box::new(workbook.clone()),
                 new_value: Box::new(workbook),
+            });
+        }
+        if self.model.workbook.carried.text != carried {
+            diffs.push(Diff::SetCarried {
+                old_value: Box::new(carried.clone()),
+                new_value: Box::new(carried),
             });
         }
         Ok(diffs)

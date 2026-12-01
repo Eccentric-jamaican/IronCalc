@@ -605,6 +605,10 @@ impl<'a> Model<'a> {
         }
         self.workbook.defined_names = defined_names;
 
+        self.shift_carried(&crate::carried::refs::Shift::Rename {
+            from: &old_name,
+            to: new_name,
+        });
         // Update the name of the worksheet
         self.workbook.worksheet_mut(sheet_index)?.set_name(new_name);
         for table in self.workbook.tables.values_mut() {
@@ -639,6 +643,8 @@ impl<'a> Model<'a> {
         };
         let sheet_id = self.workbook.worksheets[sheet_index as usize].sheet_id;
         let kept = self.sheet_record(sheet_index, sheet_id);
+        let name = self.workbook.worksheet(sheet_index)?.get_name();
+        self.shift_carried(&crate::carried::refs::Shift::DeleteSheet { name: &name });
         let deleted = self.workbook.worksheets.remove(sheet_index as usize);
         self.parse_again();
         let names = vec![deleted.name.to_uppercase()];
@@ -792,6 +798,7 @@ impl<'a> Model<'a> {
             tables: HashMap::new(),
             theme: Default::default(),
             opening_sheet_id: None,
+            carried: Default::default(),
         };
         let parsed_formulas = Vec::new();
         let worksheets = &workbook.worksheets;

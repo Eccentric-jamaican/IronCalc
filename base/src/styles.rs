@@ -2,8 +2,8 @@ use crate::{
     model::Model,
     number_format::{get_default_num_fmt_id, get_new_num_fmt_index, get_num_fmt},
     types::{
-        Border, CellStyleXfs, CellStyles, CellXfs, Dxf, Fill, Font, NumFmt, Style, StyleIncludes,
-        Styles,
+        Border, CellProtection, CellStyleXfs, CellStyles, CellXfs, Dxf, Fill, Font, NumFmt, Style,
+        StyleIncludes, Styles,
     },
 };
 
@@ -118,6 +118,7 @@ impl Styles {
             // it is not a named-style category in Excel and is normalized out.
             quote_prefix: false,
             alignment: style.alignment.clone(),
+            protection: None,
         });
         xf_id
     }
@@ -138,6 +139,7 @@ impl Styles {
             apply_fill: false,
             quote_prefix: style.quote_prefix,
             alignment: style.alignment.clone(),
+            protection: None,
         });
         self.cell_xfs.len() as i32 - 1
     }
@@ -147,7 +149,7 @@ impl Styles {
             // Only anonymous formats qualify: an xf parented to a named style
             // (xf_id != 0) changes when the style is updated, so visually equal
             // formatting must not be deduplicated into it.
-            if cell_xf.xf_id != 0 {
+            if cell_xf.xf_id != 0 || cell_xf.protection.is_some() {
                 continue;
             }
             let border_id = cell_xf.border_id as usize;
@@ -169,6 +171,30 @@ impl Styles {
             }
         }
         None
+    }
+
+    /// The index of a format like the one at `index` but with `protection`,
+    /// added when there is none. A cell keeps its protection when its other
+    /// formatting changes.
+    pub(crate) fn with_protection(
+        &mut self,
+        index: i32,
+        protection: &Option<CellProtection>,
+    ) -> i32 {
+        let Some(current) = self.cell_xfs.get(index as usize) else {
+            return index;
+        };
+        if &current.protection == protection {
+            return index;
+        }
+        let mut wanted = current.clone();
+        wanted.protection = protection.clone();
+        wanted.apply_protection = protection.is_some();
+        if let Some(found) = self.cell_xfs.iter().position(|xf| xf == &wanted) {
+            return found as i32;
+        }
+        self.cell_xfs.push(wanted);
+        self.cell_xfs.len() as i32 - 1
     }
 
     pub(crate) fn get_style_index_or_create(&mut self, style: &Style) -> i32 {
@@ -267,6 +293,7 @@ impl Styles {
             apply_fill: false,
             quote_prefix: false,
             alignment: None,
+            protection: None,
         });
         Ok(self.cell_xfs.len() as i32 - 1)
     }
@@ -336,6 +363,7 @@ impl Styles {
             apply_alignment: !record.apply_alignment,
             apply_protection: !record.apply_protection,
             quote_prefix: current.quote_prefix,
+            protection: current.protection.clone(),
         };
         if let Some(index) = self.cell_xfs.iter().position(|xf| xf == &new_xf) {
             return Ok(index as i32);
@@ -511,7 +539,18 @@ impl<'a> Model<'a> {
         column: i32,
         style: &Style,
     ) -> Result<(), String> {
+        let current = self.workbook.worksheet(sheet)?.get_style(row, column);
+        let protection = self
+            .workbook
+            .styles
+            .cell_xfs
+            .get(current as usize)
+            .and_then(|xf| xf.protection.clone());
         let style_index = self.workbook.styles.get_style_index_or_create(style);
+        let style_index = self
+            .workbook
+            .styles
+            .with_protection(style_index, &protection);
         self.workbook
             .worksheet_mut(sheet)?
             .set_cell_style(row, column, style_index)

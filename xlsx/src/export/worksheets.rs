@@ -40,7 +40,8 @@ use ironcalc_base::{
 use crate::export::conditional_formatting::get_conditional_formatting_xml;
 use crate::export::styles_util::get_color_xml;
 
-use super::{escape::escape_xml, xml_constants::XML_DECLARATION};
+use super::{carry, escape::escape_xml, xml_constants::XML_DECLARATION};
+use ironcalc_base::carried::CarriedSheet;
 
 fn get_range_str(row: i32, column: i32, width: i32, height: i32) -> Option<String> {
     let column1 = number_to_column(column)?;
@@ -128,7 +129,12 @@ fn get_tooltip_attribute(tooltip: &Option<String>) -> String {
 
 /// The rels part of the worksheet (`xl/worksheets/_rels/sheetN.xml.rels`) holding one
 /// relationship per external link, or `None` if the worksheet has no external links.
-pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet, sheet_number: usize) -> Option<String> {
+pub(crate) fn get_worksheet_xml_rels(
+    worksheet: &Worksheet,
+    sheet_number: usize,
+    carried: Option<&CarriedSheet>,
+    present: &dyn Fn(&ironcalc_base::carried::Rel) -> bool,
+) -> Option<String> {
     let mut relationships_str: Vec<String> = vec![];
     let mut rel_id = 0;
     for (_, link) in get_sorted_links(worksheet) {
@@ -142,19 +148,33 @@ pub(crate) fn get_worksheet_xml_rels(worksheet: &Worksheet, sheet_number: usize)
     }
     if !worksheet.comments.is_empty() {
         let comments_id = rel_id + 1;
+        relationships_str.push(format!(
+            "<Relationship Id=\"rId{comments_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments{sheet_number}.xml\"/>"
+        ));
+    }
+    if has_vml_drawing(worksheet, carried) {
         let drawing_id = notes_drawing_rel_id(worksheet);
         relationships_str.push(format!(
-            "<Relationship Id=\"rId{comments_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments{sheet_number}.xml\"/>\
-<Relationship Id=\"rId{drawing_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/vmlDrawing{sheet_number}.vml\"/>"
+            "<Relationship Id=\"rId{drawing_id}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing\" Target=\"../drawings/vmlDrawing{sheet_number}.vml\"/>"
         ));
+    }
+    if let Some(sheet) = carried {
+        for rel in &sheet.rels {
+            if present(rel) {
+                relationships_str.push(carry::rel_xml(rel, "xl/worksheets"));
+            }
+        }
     }
     if relationships_str.is_empty() {
         return None;
     }
-    Some(format!(
-        "{XML_DECLARATION}\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">{}</Relationships>",
-        relationships_str.join("")
-    ))
+    Some(carry::rels_document(&relationships_str))
+}
+
+/// True if the sheet has a VML drawing: for its notes, or for the carried
+/// shapes, such as form controls, that are not notes.
+pub(crate) fn has_vml_drawing(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> bool {
+    !worksheet.comments.is_empty() || carried.is_some_and(|sheet| !sheet.vml_shapes.is_empty())
 }
 
 fn get_formula_attribute(
@@ -199,20 +219,17 @@ fn notes_drawing_rel_id(worksheet: &Worksheet) -> usize {
     external + 2
 }
 
-/// The `<sheetPr>` element, which holds the colour of the sheet's tab.
-fn get_sheet_properties(worksheet: &Worksheet) -> String {
+/// The `<sheetPr>` element, which holds the colour of the sheet's tab and
+/// what the file had besides.
+fn get_sheet_properties(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> String {
     let tab_color = get_color_xml(&worksheet.color, "tabColor");
-    if tab_color.is_empty() {
-        String::new()
-    } else {
-        format!("<sheetPr>{tab_color}</sheetPr>")
-    }
+    carry::sheet_properties(carried, &tab_color)
 }
 
 /// The `<legacyDrawing>` element that points at the VML drawing of the
-/// sheet's notes, or nothing when the sheet has none.
-fn get_legacy_drawing(worksheet: &Worksheet) -> String {
-    if worksheet.comments.is_empty() {
+/// sheet's notes and carried shapes, or nothing when the sheet has none.
+fn get_legacy_drawing(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> String {
+    if !has_vml_drawing(worksheet, carried) {
         String::new()
     } else {
         format!(
@@ -227,6 +244,7 @@ pub(crate) fn get_worksheet_xml(
     parsed_formulas: &[(std::sync::Arc<Node>, StaticResult)],
     dimension: &str,
     is_sheet_selected: bool,
+    carried: Option<&CarriedSheet>,
 ) -> String {
     let mut sheet_data_str: Vec<String> = vec![];
     let mut cols_str: Vec<String> = vec![];
@@ -243,10 +261,21 @@ pub(crate) fn get_worksheet_xml(
             None => "".to_string(),
         };
         let hidden = if col.hidden { " hidden=\"1\"" } else { "" };
-        cols_str.push(format!(
-            "<col min=\"{min}\" max=\"{max}\" width=\"{width}\" customWidth=\"{custom_width}\"{column_style}{hidden}/>"
-        ));
+        for (first, last, extra) in column_pieces(min, max, carried) {
+            cols_str.push(format!(
+                "<col min=\"{first}\" max=\"{last}\" width=\"{width}\" customWidth=\"{custom_width}\"{column_style}{hidden}{extra}/>"
+            ));
+        }
     }
+    for (first, last, extra) in columns_only_carried(worksheet, carried) {
+        cols_str.push(format!("<col min=\"{first}\" max=\"{last}\"{extra}/>"));
+    }
+    cols_str.sort_by_key(|text| {
+        text.split('"')
+            .nth(1)
+            .and_then(|min| min.parse::<i32>().ok())
+            .unwrap_or(0)
+    });
 
     // this is a bit of an overkill. A dictionary of the row styles by row_index
     let mut row_style_dict = HashMap::new();
@@ -263,8 +292,10 @@ pub(crate) fn get_worksheet_xml(
     }
 
     // A row with no cells is still written when it has a height or is hidden.
+    let row_extras = carry::row_attributes(carried);
     let mut row_indices = worksheet.sheet_data.rows();
     row_indices.extend(row_style_dict.keys());
+    row_indices.extend(row_extras.keys());
     row_indices.sort_unstable();
     row_indices.dedup();
     for row_index in row_indices {
@@ -617,8 +648,12 @@ pub(crate) fn get_worksheet_xml(
             }
             None => "".to_string(),
         };
+        let extra = row_extras
+            .get(&row_index)
+            .map(String::as_str)
+            .unwrap_or_default();
         sheet_data_str.push(format!(
-            "<row r=\"{row_index}\"{row_style_str}>{}</row>",
+            "<row r=\"{row_index}\"{row_style_str}{extra}>{}</row>",
             row_data_str.join("")
         ))
     }
@@ -712,28 +747,119 @@ pub(crate) fn get_worksheet_xml(
         get_conditional_formatting_xml(&worksheet.conditional_formatting);
 
     let hyperlinks_section = get_hyperlinks_section(worksheet);
-    let sheet_properties = get_sheet_properties(worksheet);
-    let legacy_drawing = get_legacy_drawing(worksheet);
-
+    let sheet_properties = get_sheet_properties(worksheet, carried);
+    let legacy_drawing = get_legacy_drawing(worksheet, carried);
+    let sheet_views = if carried.is_some() {
+        carry::sheet_view(
+            carried,
+            (frozen_rows, frozen_columns),
+            worksheet.show_grid_lines,
+            is_sheet_selected,
+            &pane,
+        )
+    } else {
+        format!(
+            "<sheetViews><sheetView workbookViewId=\"0\"{show_grid_lines}{tab_selected}>{pane}</sheetView></sheetViews>"
+        )
+    };
+    let mut pieces: Vec<(String, String)> = vec![
+        ("sheetPr".to_string(), sheet_properties),
+        (
+            "dimension".to_string(),
+            format!("<dimension ref=\"{dimension}\"/>"),
+        ),
+        ("sheetViews".to_string(), sheet_views),
+        ("cols".to_string(), cols),
+        (
+            "sheetData".to_string(),
+            format!("<sheetData>{sheet_data}</sheetData>"),
+        ),
+        ("mergeCells".to_string(), merge_cells_section),
+        ("conditionalFormatting".to_string(), cf_sections),
+        ("hyperlinks".to_string(), hyperlinks_section),
+        ("legacyDrawing".to_string(), legacy_drawing),
+    ];
+    let mut carried_ext = None;
+    if let Some(sheet) = carried {
+        for (name, text) in carry::sheet_fragments(sheet) {
+            if name == "extLst" {
+                carried_ext = Some(text);
+            } else {
+                pieces.push((name, text));
+            }
+        }
+    }
+    pieces.push((
+        "extLst".to_string(),
+        carry::extension_list(&cf_ext_lst, carried_ext.as_deref()),
+    ));
+    let root_attributes = carried
+        .map(|sheet| carry::attributes_text(&sheet.root_attributes))
+        .unwrap_or_default();
     format!(
         "{XML_DECLARATION}\
-<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
-  {sheet_properties}\
-  <dimension ref=\"{dimension}\"/>\
-  <sheetViews>\
-    <sheetView workbookViewId=\"0\"{show_grid_lines}{tab_selected}>\
-        {pane}\
-    </sheetView>\
-  </sheetViews>\
-  {cols}\
-  <sheetData>\
-  {sheet_data}\
-  </sheetData>\
-  {merge_cells_section}\
-  {cf_sections}\
-  {hyperlinks_section}\
-  {legacy_drawing}\
-  {cf_ext_lst}\
-</worksheet>"
+<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"{root_attributes}>{}</worksheet>",
+        carry::ordered(pieces)
     )
+}
+
+/// The columns `min..=max` split where the carried extra attributes of
+/// columns, such as their outline level, change, each with those attributes.
+fn column_pieces(min: i32, max: i32, carried: Option<&CarriedSheet>) -> Vec<(i32, i32, String)> {
+    let Some(sheet) = carried.filter(|sheet| !sheet.cols.is_empty()) else {
+        return vec![(min, max, String::new())];
+    };
+    let mut bounds = vec![min, max + 1];
+    for (first, last, _) in &sheet.cols {
+        for bound in [*first, *last + 1] {
+            if bound > min && bound <= max {
+                bounds.push(bound);
+            }
+        }
+    }
+    bounds.sort_unstable();
+    bounds.dedup();
+    bounds
+        .windows(2)
+        .map(|pair| {
+            let (first, last) = (pair[0], pair[1] - 1);
+            let extra = sheet
+                .cols
+                .iter()
+                .find(|(from, to, _)| *from <= first && last <= *to)
+                .map(|(_, _, attributes)| carry::attributes_text(attributes))
+                .unwrap_or_default();
+            (first, last, extra)
+        })
+        .collect()
+}
+
+/// The carried columns IronCalc has no record of, with their attributes.
+fn columns_only_carried(
+    worksheet: &Worksheet,
+    carried: Option<&CarriedSheet>,
+) -> Vec<(i32, i32, String)> {
+    let Some(sheet) = carried else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for (first, last, attributes) in &sheet.cols {
+        let mut start = None;
+        for column in *first..=*last + 1 {
+            let covered = column > *last
+                || worksheet
+                    .cols
+                    .iter()
+                    .any(|col| col.min <= column && column <= col.max);
+            match (covered, start) {
+                (false, None) => start = Some(column),
+                (true, Some(begin)) => {
+                    found.push((begin, column - 1, carry::attributes_text(attributes)));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    found
 }

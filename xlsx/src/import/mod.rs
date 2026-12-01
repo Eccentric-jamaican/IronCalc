@@ -1,3 +1,4 @@
+mod carry;
 mod conditional_formatting;
 mod metadata;
 pub(crate) mod shared_strings;
@@ -115,6 +116,40 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
     for dn in &mut workbook.defined_names {
         dn.formula = reparse_formula_hack(&dn.formula, &worksheet_names)?;
     }
+    let listed: Vec<carry::ListedSheet> = workbook
+        .worksheets
+        .iter()
+        .map(|sheet| carry::ListedSheet {
+            name: sheet.name.clone(),
+            file_sheet_id: sheet.sheet_id,
+            rel_id: sheet.id.clone(),
+            state: sheet.state.to_string(),
+        })
+        .collect();
+    let read: Vec<carry::ReadSheet> = workbook
+        .worksheets
+        .iter()
+        .filter_map(|sheet| {
+            let rel = rels.get(&sheet.id)?;
+            if !rel.rel_type.ends_with("worksheet") {
+                return None;
+            }
+            let loaded = worksheets.iter().find(|ws| ws.sheet_id == sheet.sheet_id)?;
+            Some(carry::ReadSheet {
+                sheet_id: sheet.sheet_id,
+                path: resolve_target("xl", &rel.target),
+                frozen: (loaded.frozen_rows, loaded.frozen_columns),
+            })
+        })
+        .collect();
+    let carried = carry::load_carried(
+        &mut archive,
+        carry::CarryInput {
+            listed: &listed,
+            read: &read,
+            theme: &theme,
+        },
+    )?;
     let metadata = match load_metadata(&mut archive) {
         Ok(metadata) => metadata,
         Err(_) => {
@@ -143,6 +178,7 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
         tables,
         theme,
         opening_sheet_id: workbook.opening_sheet_id,
+        carried,
     })
 }
 
