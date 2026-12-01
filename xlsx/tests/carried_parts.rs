@@ -241,14 +241,34 @@ fn deleting_the_data_drops_the_chart_and_the_pivot_table_and_says_so() {
     let mut model = UserModel::from_model(opened(CARRY));
     model.delete_rows(0, 2, 6).unwrap();
     let dropped = model.get_model().workbook.carried.text.dropped.clone();
-    let whats: Vec<&str> = dropped.iter().map(|d| d.what.as_str()).collect();
-    assert!(whats.contains(&"a chart"), "{dropped:?}");
+    let named: Vec<(&str, &str)> = dropped
+        .iter()
+        .map(|d| (d.what.as_str(), d.why.as_str()))
+        .collect();
+    assert_eq!(
+        named,
+        [
+            (
+                "a data validation rule",
+                "the rows it pointed at were deleted"
+            ),
+            ("a form control", "the rows it pointed at were deleted"),
+            ("2 sparklines", "the rows it pointed at were deleted"),
+            ("a chart", "cells it charted were deleted"),
+        ]
+    );
+    assert!(dropped.iter().all(|d| d.sheet.as_deref() == Some("Sales")));
     let download = written(model.get_model());
     no_dangling_relationships(&download);
     assert!(part(&download, "xl/charts/chart1.xml").is_none());
     let drawing = part(&download, "xl/drawings/drawing1.xml").unwrap();
     assert!(!drawing.contains("c:chart"), "{drawing}");
     assert!(drawing.contains("xdr:pic"), "{drawing}");
+    let sales = part(&download, "xl/worksheets/sheet1.xml").unwrap();
+    assert!(!sales.contains("<controls"), "{sales}");
+    assert!(!sales.contains("mc:Choice"), "{sales}");
+    assert!(sales.contains("x14:slicerList"), "{sales}");
+    assert!(part(&download, "xl/ctrlProps/ctrlProp1.xml").is_none());
     model.undo().unwrap();
     let back = written(model.get_model());
     assert!(part(&back, "xl/charts/chart1.xml").is_some());
