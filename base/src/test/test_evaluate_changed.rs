@@ -1613,3 +1613,116 @@ fn moving_a_sheet_runs_again_only_what_asks_where_sheets_are() {
         true,
     );
 }
+
+#[test]
+fn sorting_rows_by_moving_them_gives_what_writing_them_again_gives() {
+    use crate::expressions::types::Area;
+    use crate::UserModel;
+    let mut start = new_empty_model();
+    start.new_sheet();
+    let rows = [
+        ["30", "Rent", "=A2*2"],
+        ["10", "Fuel", "=A3+$E$1"],
+        ["", "Gap", "=B4&A5"],
+        ["20", "=UPPER(\"tax\")", "=SUM(A$2:A5)"],
+        ["5", "Food", "=A6-A7"],
+    ];
+    for (offset, row) in rows.iter().enumerate() {
+        for (column, input) in row.iter().enumerate() {
+            start
+                .set_user_input(0, 2 + offset as i32, 1 + column as i32, input.to_string())
+                .unwrap();
+        }
+    }
+    start._set("E1", "100");
+    start._set("A7", "1");
+    start._set("E2", "=SUM(C2:C6)");
+    start._set("E3", "=INDEX(B2:B6,1)");
+    start._set("E4", "=XLOOKUP(10,A2:A6,C2:C6)");
+    start._set("E5", "=SEQUENCE(1,2)");
+    start._set("Sheet2!A1", "=Sheet1!C3*1");
+    start.evaluate();
+    let mut moved = UserModel::from_model(reloaded(&start));
+    let mut written = UserModel::from_model(reloaded(&start));
+    for model in [&mut moved, &mut written] {
+        model.pause_evaluation();
+        model.evaluate();
+    }
+    moved
+        .update_range_style(
+            &Area {
+                sheet: 0,
+                row: 2,
+                column: 1,
+                width: 3,
+                height: 1,
+            },
+            "font.b",
+            "true",
+        )
+        .unwrap();
+    let before = inputs_of(moved.get_model());
+    let order = [6, 3, 5, 2, 4];
+    let mut writes = Vec::new();
+    for (offset, from) in order.iter().enumerate() {
+        let to = 2 + offset as i32;
+        for column in 1..=3 {
+            let input = written.get_model().get_cell_input(0, *from, column).unwrap();
+            let input = if input.starts_with('=') && *from != to {
+                written
+                    .extend_copied_value(
+                        &input,
+                        &CellReferenceIndex {
+                            sheet: 0,
+                            row: *from,
+                            column,
+                        },
+                        &CellReferenceIndex {
+                            sheet: 0,
+                            row: to,
+                            column,
+                        },
+                    )
+                    .unwrap()
+            } else {
+                input
+            };
+            writes.push((to, column, input));
+        }
+    }
+    for (row, column, input) in &writes {
+        written.set_user_input(0, *row, *column, input).unwrap();
+    }
+    written.evaluate();
+    moved.sort_rows(0, 2, 1, 3, &order).unwrap();
+    let ran = moved.evaluate_changed(&[]);
+    assert!(ran.is_some(), "a sort of rows evaluated everything");
+    let mut cold = reloaded(moved.get_model());
+    cold.evaluate();
+    assert_eq!(contents(moved.get_model()), contents(written.get_model()));
+    assert_eq!(contents(moved.get_model()), contents(&cold));
+    assert!(moved.get_cell_style(0, 5, 2).unwrap().font.b);
+    assert!(!moved.get_cell_style(0, 2, 2).unwrap().font.b);
+    let sorted = inputs_of(moved.get_model());
+    moved.undo().unwrap();
+    moved.evaluate_changed(&[]);
+    assert_eq!(inputs_of(moved.get_model()), before);
+    assert!(moved.get_cell_style(0, 2, 2).unwrap().font.b);
+    let mut cold = reloaded(moved.get_model());
+    cold.evaluate();
+    assert_eq!(contents(moved.get_model()), contents(&cold));
+    moved.redo().unwrap();
+    moved.evaluate_changed(&[]);
+    assert_eq!(inputs_of(moved.get_model()), sorted);
+
+    let queue = moved.flush_send_queue();
+    let mut other = UserModel::from_model(reloaded(moved.get_model()));
+    other
+        .apply_external_diffs(&UserModel::invert_diffs(&queue).unwrap())
+        .unwrap();
+    assert_eq!(inputs_of(other.get_model()), before);
+
+    assert!(moved.sort_rows(0, 2, 1, 3, &[2, 2, 3, 4, 5]).is_err());
+    assert!(moved.sort_rows(0, 4, 5, 6, &[5, 4]).is_err());
+    assert_eq!(inputs_of(moved.get_model()), sorted);
+}
