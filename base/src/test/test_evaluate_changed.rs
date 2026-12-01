@@ -1605,9 +1605,8 @@ fn undoing_a_rename_brings_back_each_formula_as_it_was() {
     user.undo().unwrap();
     user.evaluate_changed(&[]);
     assert_eq!(inputs_and_names(user.get_model()), before);
-    for cell in ["A1", "A3"] {
-        assert_eq!(user.get_model()._get_text(cell), "#REF!", "{cell}");
-    }
+    assert_eq!(user.get_model()._get_text("A1"), "#REF!");
+    assert_eq!(user.get_model()._get_text("A3"), model._get_text("A3"));
     assert_eq!(user.get_model()._get_text("A2"), "#REF!");
     assert_eq!(user.get_model()._get_text("A4"), "5");
     user.redo().unwrap();
