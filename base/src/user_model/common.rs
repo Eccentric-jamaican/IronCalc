@@ -824,12 +824,13 @@ impl<'a> UserModel<'a> {
             return Ok(());
         }
         let selected = self.get_selected_sheet();
-        self.model.move_sheet(sheet_index, new_index)?;
+        self.model.move_sheet_unevaluated(sheet_index, new_index)?;
         self.set_selected_sheet(selected_sheet_after_move(selected, sheet_index, new_index))?;
         self.push_diff_list(vec![Diff::MoveSheet {
             sheet_index,
             new_index,
         }]);
+        self.evaluate_if_not_paused();
         Ok(())
     }
 

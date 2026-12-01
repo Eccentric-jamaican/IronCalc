@@ -593,15 +593,18 @@ pub(crate) struct Shift {
     pub(crate) delta: i32,
 }
 
-/// A sheet inserted at or deleted from a position in the workbook, or a sheet
-/// renamed, as a map of where every cell goes. The cells of a deleted sheet
-/// go nowhere; the sheets after an inserted or deleted one move one place
-/// along; a rename moves nothing.
+/// A sheet inserted at or deleted from a position in the workbook, a sheet
+/// renamed, or a sheet moved from one position to another, as a map of where
+/// every cell goes. The cells of a deleted sheet go nowhere; the sheets after
+/// an inserted or deleted one move one place along; a rename moves nothing;
+/// the sheets between the two positions of a moved one move one place
+/// towards the position it left.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SheetShift {
     Inserted(u32),
     Deleted(u32),
     Renamed,
+    Moved { from: u32, to: u32 },
 }
 
 /// What moving cells does to the positions the evaluation keeps: where a
@@ -617,6 +620,9 @@ impl SheetShift {
             SheetShift::Inserted(at) if sheet >= at => Some(sheet + 1),
             SheetShift::Deleted(at) if sheet == at => None,
             SheetShift::Deleted(at) if sheet > at => Some(sheet - 1),
+            SheetShift::Moved { from, to } if sheet == from => Some(to),
+            SheetShift::Moved { from, to } if from < sheet && sheet <= to => Some(sheet - 1),
+            SheetShift::Moved { from, to } if to <= sheet && sheet < from => Some(sheet + 1),
             _ => Some(sheet),
         }
     }

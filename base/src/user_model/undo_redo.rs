@@ -351,9 +351,9 @@ impl<'a> UserModel<'a> {
                     sheet_index,
                     new_index,
                 } => {
-                    // Undo a move by moving the sheet back to its original index.
+                    needs_evaluation = true;
                     let selected = self.get_selected_sheet();
-                    self.model.move_sheet(*new_index, *sheet_index)?;
+                    self.model.move_sheet_unevaluated(*new_index, *sheet_index)?;
                     self.set_selected_sheet(selected_sheet_after_move(
                         selected,
                         *new_index,
@@ -898,8 +898,9 @@ impl<'a> UserModel<'a> {
                     sheet_index,
                     new_index,
                 } => {
+                    needs_evaluation = true;
                     let selected = self.get_selected_sheet();
-                    self.model.move_sheet(*sheet_index, *new_index)?;
+                    self.model.move_sheet_unevaluated(*sheet_index, *new_index)?;
                     self.set_selected_sheet(selected_sheet_after_move(
                         selected,
                         *sheet_index,

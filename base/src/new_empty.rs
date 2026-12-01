@@ -641,13 +641,26 @@ impl<'a> Model<'a> {
     ///
     /// Sheet order is only a position in the worksheet vector; formulas key off
     /// the sheet name (and defined names off the sheet id), so cross-sheet
-    /// references stay valid across a move — `reset_parsed_structures` re-resolves
-    /// every reference by name against the reordered vector.
+    /// references stay valid across a move. Only the formulas that ask where a
+    /// sheet is, such as `SHEET()`, run again.
     ///
     /// Fails if either index is out of range. Moving a sheet to its current
     /// position is a no-op.
     pub fn move_sheet(&mut self, sheet_index: u32, new_index: u32) -> Result<(), String> {
-        self.evaluation.dependencies.clear();
+        self.move_sheet_unevaluated(sheet_index, new_index)?;
+        self.evaluate_changed(&[]);
+        Ok(())
+    }
+
+    /// `move_sheet` without evaluating: the formulas are parsed again for the
+    /// new order, the record of reads moves with the sheets, and the formulas
+    /// that call a function of `ABOUT_SHEETS`, or use a defined name that
+    /// does, run in the next evaluation of changed cells.
+    pub(crate) fn move_sheet_unevaluated(
+        &mut self,
+        sheet_index: u32,
+        new_index: u32,
+    ) -> Result<(), String> {
         let sheet_count = self.workbook.worksheets.len() as u32;
         if sheet_index >= sheet_count {
             return Err("Sheet index too large".to_string());
@@ -662,7 +675,16 @@ impl<'a> Model<'a> {
         self.workbook
             .worksheets
             .insert(new_index as usize, worksheet);
-        self.reset_parsed_structures();
+        self.parse_again();
+        let words = self.names_about_sheets(&[], None);
+        let dirty = self.formulas_about_sheets(&[], &words);
+        self.displace_evaluation(
+            &SheetShift::Moved {
+                from: sheet_index,
+                to: new_index,
+            },
+            dirty,
+        );
         Ok(())
     }
 
