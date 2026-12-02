@@ -2939,6 +2939,21 @@ fn a_lambda_whose_parameter_may_be_left_out_is_not_shared_with_one_whose_must_no
     }
 }
 
+#[test]
+fn a_store_that_would_pass_its_size_keeps_no_more_and_changes_no_result() {
+    let mut model = rows_filtering_shared_columns();
+    let shared = contents(&model);
+    let taken = model.evaluation.shared.taken;
+    assert!(taken > 0);
+    model.evaluation.shared.most_bytes = 1024;
+    model.evaluate();
+    assert_eq!(model.evaluation.shared.taken, taken);
+    assert_eq!(contents(&model), shared);
+    let mut unshared = reloaded_unshared(&model);
+    unshared.evaluate();
+    assert_eq!(contents(&unshared), shared);
+}
+
 /// Value and structural histories, each evaluated with and without work
 /// shared between formulas, which must agree (`Sharing::Compared`).
 #[test]

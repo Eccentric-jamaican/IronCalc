@@ -2370,6 +2370,7 @@ impl<'a> Model<'a> {
         self.evaluation.in_pass = false;
         self.evaluation.root = None;
         self.evaluation.only = None;
+        self.evaluation.shared.clear();
         self.evaluation.lookup_vectors.clear();
         self.evaluation.lookup_vector_cells = 0;
         restart

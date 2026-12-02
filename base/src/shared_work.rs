@@ -61,11 +61,12 @@ const UNSHARED: [Function; 15] = [
 /// it up does.
 const FEWEST_SHARED_CELLS: i64 = 64;
 
-/// The most array elements the store of one pass holds. Each element is a
-/// value of an `ArrayNode`, tens of bytes; this keeps the store of a pass
-/// under some tens of megabytes on workbooks with many different shared
-/// expressions.
-const MOST_SHARED_ELEMENTS: usize = 2_000_000;
+/// The most bytes the store of one pass holds, counted by `stored_bytes`:
+/// the elements of each array with their text, the key, and the record of
+/// what was read. A workbook with many different shared expressions would
+/// otherwise keep every one of them until the pass ends. Past it an array is
+/// computed and not kept, as with no sharing.
+const MOST_SHARED_BYTES: usize = 64 << 20;
 
 /// What the first formula that computed a shared array put on record.
 #[derive(Default, Clone)]
@@ -92,8 +93,10 @@ pub(crate) struct SharedWork {
     /// shared, or `None` to share nothing. Tests compare evaluating with
     /// and without sharing.
     pub(crate) fewest_cells: Option<i64>,
+    /// The most bytes the store of a pass holds (`MOST_SHARED_BYTES`).
+    pub(crate) most_bytes: usize,
     arrays: HashMap<String, Shared>,
-    elements: usize,
+    bytes: usize,
     /// Captures in progress, innermost last.
     captures: Vec<Capture>,
     /// The key under which each variable bound by LET took its array from
@@ -108,8 +111,9 @@ impl Default for SharedWork {
     fn default() -> Self {
         SharedWork {
             fewest_cells: Some(FEWEST_SHARED_CELLS),
+            most_bytes: MOST_SHARED_BYTES,
             arrays: HashMap::new(),
-            elements: 0,
+            bytes: 0,
             captures: Vec::new(),
             bound: HashMap::new(),
             taken: 0,
@@ -121,6 +125,7 @@ impl SharedWork {
     pub(crate) fn clear(&mut self) {
         *self = SharedWork {
             fewest_cells: self.fewest_cells,
+            most_bytes: self.most_bytes,
             taken: self.taken,
             ..SharedWork::default()
         };
@@ -378,6 +383,28 @@ impl Spelling<'_, '_> {
     }
 }
 
+/// What keeping `array` under `key`, with `record`, costs the store, in
+/// bytes.
+fn stored_bytes(key: &str, array: &[Vec<ArrayNode>], record: &Capture) -> usize {
+    let elements: usize = array
+        .iter()
+        .flatten()
+        .map(|element| {
+            std::mem::size_of::<ArrayNode>()
+                + match element {
+                    ArrayNode::String(text) => text.len(),
+                    _ => 0,
+                }
+        })
+        .sum();
+    elements
+        + array.len() * std::mem::size_of::<Vec<ArrayNode>>()
+        + key.len()
+        + record.cells.len() * std::mem::size_of::<CellKey>()
+        + record.areas.len() * std::mem::size_of::<Area>()
+        + record.empty.len() * std::mem::size_of::<(u32, i32, i32, i32, i32)>()
+}
+
 impl Model<'_> {
     /// The key under which the array `node` gives may be shared within the
     /// pass, or `None` when it may not (see the module's description).
@@ -456,9 +483,9 @@ impl Model<'_> {
             && !self.evaluation.unwinding
             && self.evaluation.circular.len() == circular;
         if let (true, CalcResult::Array(array)) = (kept, &value) {
-            let elements: usize = array.iter().map(Vec::len).sum();
-            if self.evaluation.shared.elements + elements <= MOST_SHARED_ELEMENTS {
-                self.evaluation.shared.elements += elements;
+            let bytes = stored_bytes(&shared_key, array, &record);
+            if self.evaluation.shared.bytes + bytes <= self.evaluation.shared.most_bytes {
+                self.evaluation.shared.bytes += bytes;
                 if let Some(binding) = binding {
                     self.evaluation
                         .shared
