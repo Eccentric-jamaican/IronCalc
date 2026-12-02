@@ -15,7 +15,7 @@
 //! compared by what they say, not by where they are. An expression that
 //! names a cell relative to the formula, asks where it is (`ROW`, `CELL`,
 //! `INDIRECT` and the like), changes on its own (`RAND`, `NOW`), uses a
-//! defined name or a table, or names no range at all is not shared.
+//! defined name or a table, or reads no cell at all is not shared.
 //!
 //! Each formula that takes a shared array gets the record the first one made
 //! while computing it: the cells and areas it read (`Dependencies`) and the
@@ -61,9 +61,13 @@ const UNSHARED: [Function; 15] = [
 ];
 
 /// The fewest cells the ranges of an expression must cover for it to be
-/// shared. Below it computing the expression again costs about what looking
-/// it up does.
-const FEWEST_SHARED_CELLS: i64 = 64;
+/// shared: one, so an expression that reads no cell is computed where it is.
+/// A larger threshold was measured and bought nothing: on a workbook of
+/// 99,540 cells whose summaries share arrays of 40, 200 and 16,300 cells, a
+/// full evaluation took 2.9 to 3.2 s for every threshold from 1 to 1,024
+/// cells, and on srcs-master the sort's evaluation was the same from 1 to
+/// 256, while 1,024 lost 12,160 of its 19,509 takes.
+const FEWEST_SHARED_CELLS: i64 = 1;
 
 /// The most bytes the store of one pass holds, counted by `stored_bytes`:
 /// the elements of each array with their text, the key, and the record of
