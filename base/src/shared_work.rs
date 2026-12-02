@@ -406,7 +406,7 @@ fn stored_bytes(key: &str, array: &[Vec<ArrayNode>], record: &Capture) -> usize 
         })
         .sum();
     elements
-        + array.len() * std::mem::size_of::<Vec<ArrayNode>>()
+        + std::mem::size_of_val(array)
         + key.len()
         + record.cells.len() * std::mem::size_of::<CellKey>()
         + record.areas.len() * std::mem::size_of::<Area>()

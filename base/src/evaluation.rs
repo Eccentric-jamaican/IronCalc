@@ -448,7 +448,9 @@ impl Dependencies {
     /// it read.
     #[cfg(test)]
     pub(crate) fn single_cells_read(&self, formula: CellKey) -> usize {
-        self.reads.get(&formula).map_or(0, |reads| reads.cells.len())
+        self.reads
+            .get(&formula)
+            .map_or(0, |reads| reads.cells.len())
     }
 
     pub(crate) fn add_area(&mut self, formula: CellKey, area: Area) {
