@@ -18,6 +18,26 @@ pub(crate) const PART_OF_AN_ARRAY: &str = "You can't change part of an array.";
 pub(crate) const MERGED_CELLS_OF_ONE_SIZE: &str =
     "To do this, all the merged cells need to be the same size.";
 
+/// Why a sort of rows is refused. Its text is Excel's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortRefusal {
+    /// The block holds part of an array, or an array that does not lie in
+    /// one row of the block.
+    PartOfAnArray,
+    /// The block holds merged cells of different sizes, or cells merged with
+    /// cells outside it, or the order splits merged cells.
+    MergedCellsOfDifferentSizes,
+}
+
+impl std::fmt::Display for SortRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SortRefusal::PartOfAnArray => PART_OF_AN_ARRAY,
+            SortRefusal::MergedCellsOfDifferentSizes => MERGED_CELLS_OF_ONE_SIZE,
+        })
+    }
+}
+
 /// A structural edit, by what it does to the place of each cell.
 #[derive(Clone, Copy)]
 pub(crate) enum Structural {
@@ -419,10 +439,11 @@ impl UserModel<'_> {
     /// How many rows of the block `first_row..=last_row` by
     /// `first_column..=last_column` a sort moves together, as Excel sorts:
     /// one, or the height of its merged cells when every cell of the block
-    /// lies in a merged range of the same size. Fails with Excel's message
-    /// when the block holds part of an array, an array that does not lie in
-    /// one row of the block, or merged cells of different sizes, or cells
-    /// merged with cells outside it.
+    /// lies in a merged range of the same size. Fails, saying why
+    /// (`SortRefusal`), when the block holds part of an array, an array that
+    /// does not lie in one row of the block, or merged cells of different
+    /// sizes, or cells merged with cells outside it. A sheet that does not
+    /// exist is left to `sort_rows` to report.
     pub fn sort_unit(
         &self,
         sheet: u32,
@@ -430,8 +451,10 @@ impl UserModel<'_> {
         last_row: i32,
         first_column: i32,
         last_column: i32,
-    ) -> Result<i32, String> {
-        let worksheet = self.model.workbook.worksheet(sheet)?;
+    ) -> Result<i32, SortRefusal> {
+        let Ok(worksheet) = self.model.workbook.worksheet(sheet) else {
+            return Ok(1);
+        };
         let inside = |row: i32, column: i32| {
             (first_row..=last_row).contains(&row) && (first_column..=last_column).contains(&column)
         };
@@ -453,7 +476,7 @@ impl UserModel<'_> {
                     _ => true,
                 };
                 if !whole {
-                    return Err(PART_OF_AN_ARRAY.to_string());
+                    return Err(SortRefusal::PartOfAnArray);
                 }
             }
         }
@@ -481,7 +504,7 @@ impl UserModel<'_> {
         }) && merged.len() as i64 * i64::from(width) * i64::from(height)
             == i64::from(last_row - first_row + 1) * i64::from(last_column - first_column + 1);
         if !tiled {
-            return Err(MERGED_CELLS_OF_ONE_SIZE.to_string());
+            return Err(SortRefusal::MergedCellsOfDifferentSizes);
         }
         Ok(height)
     }
@@ -545,7 +568,9 @@ impl UserModel<'_> {
                 last_column,
             )?;
         } else {
-            let unit = self.sort_unit(sheet, first_row, last_row, first_column, last_column)?;
+            let unit = self
+                .sort_unit(sheet, first_row, last_row, first_column, last_column)
+                .map_err(|refusal| refusal.to_string())?;
             let whole_units = order.chunks(unit as usize).all(|rows| {
                 (rows[0] - first_row) % unit == 0
                     && rows

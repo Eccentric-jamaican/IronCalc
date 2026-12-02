@@ -81,6 +81,7 @@ pub use model::Model;
 pub use structural::names_a_sheet;
 pub use user_model::BorderArea;
 pub use user_model::ClipboardData;
+pub use user_model::SortRefusal;
 pub use user_model::UserModel;
 pub use user_model::{Writes, WrittenArea, WrittenLine};
 pub use utils::get_all_timezones;

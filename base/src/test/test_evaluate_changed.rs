@@ -2133,7 +2133,7 @@ fn a_sort_moves_merged_cells_of_one_size_together_and_refuses_merged_cells_of_tw
     {
         assert_eq!(
             user.sort_unit(0, first_row, last_row, first_column, last_column),
-            Err(crate::user_model::MERGED_CELLS_OF_ONE_SIZE.to_string()),
+            Err(crate::SortRefusal::MergedCellsOfDifferentSizes),
             "rows {first_row} to {last_row}, columns {first_column} to {last_column}"
         );
     }

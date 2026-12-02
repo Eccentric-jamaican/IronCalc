@@ -23,6 +23,7 @@ pub use ui::SelectedView;
 
 pub use clipboard::ClipboardData;
 pub use common::BorderArea;
+pub use structure::SortRefusal;
 #[cfg(test)]
 pub(crate) use structure::{MERGED_CELLS_OF_ONE_SIZE, PART_OF_AN_ARRAY};
 pub use writes::{Writes, WrittenArea, WrittenLine};

@@ -31,7 +31,7 @@ use std::fmt::Write;
 
 use crate::calc_result::CalcResult;
 use crate::evaluation::{key, Area, CellKey, SeenRange};
-use crate::expressions::parser::{ArrayNode, Node};
+use crate::expressions::parser::{ArrayNode, NamedVariable, Node};
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::Function;
 use crate::model::Model;
@@ -87,8 +87,11 @@ pub(crate) struct Shared {
 }
 
 /// The store of shared work of one pass.
-#[derive(Default)]
 pub(crate) struct SharedWork {
+    /// The fewest cells the ranges of an expression must cover for it to be
+    /// shared, or `None` to share nothing. Tests compare evaluating with
+    /// and without sharing.
+    pub(crate) fewest_cells: Option<i64>,
     arrays: HashMap<String, Shared>,
     elements: usize,
     /// Captures in progress, innermost last.
@@ -101,11 +104,26 @@ pub(crate) struct SharedWork {
     pub(crate) taken: usize,
 }
 
+impl Default for SharedWork {
+    fn default() -> Self {
+        SharedWork {
+            fewest_cells: Some(FEWEST_SHARED_CELLS),
+            arrays: HashMap::new(),
+            elements: 0,
+            captures: Vec::new(),
+            bound: HashMap::new(),
+            taken: 0,
+        }
+    }
+}
+
 impl SharedWork {
     pub(crate) fn clear(&mut self) {
-        let taken = self.taken;
-        *self = SharedWork::default();
-        self.taken = taken;
+        *self = SharedWork {
+            fewest_cells: self.fewest_cells,
+            taken: self.taken,
+            ..SharedWork::default()
+        };
     }
 
     /// Notes that `reader` read `cell`, for every capture made on its behalf.
@@ -243,8 +261,7 @@ impl Spelling<'_, '_> {
                 let before = self.local.len();
                 self.out.push_str("L(");
                 for parameter in parameters {
-                    self.local.push(parameter.name.to_lowercase());
-                    write!(self.out, "{}:{},", parameter.name.len(), parameter.name).ok()?;
+                    self.parameter(parameter)?;
                 }
                 self.node(body)?;
                 self.local.truncate(before);
@@ -278,6 +295,12 @@ impl Spelling<'_, '_> {
             }
             _ => None,
         }
+    }
+
+    /// A parameter of a LAMBDA, which the body binds, by name.
+    fn parameter(&mut self, parameter: &NamedVariable) -> Option<()> {
+        self.local.push(parameter.name.to_lowercase());
+        write!(self.out, "{}:{},", parameter.name.len(), parameter.name).ok()
     }
 
     fn pair(&mut self, operator: &str, left: &Node, right: &Node) -> Option<()> {
@@ -327,8 +350,7 @@ impl Spelling<'_, '_> {
                 let before = self.local.len();
                 self.out.push_str("L(");
                 for parameter in parameters {
-                    self.local.push(parameter.name.to_lowercase());
-                    write!(self.out, "{}:{},", parameter.name.len(), parameter.name).ok()?;
+                    self.parameter(parameter)?;
                 }
                 self.node(body)?;
                 self.local.truncate(before);
@@ -359,6 +381,7 @@ impl Model<'_> {
         {
             return None;
         }
+        let fewest_cells = self.evaluation.shared.fewest_cells?;
         let mut spelling = Spelling {
             model: self,
             out: String::new(),
@@ -367,7 +390,7 @@ impl Model<'_> {
             lambdas: HashSet::new(),
         };
         spelling.node(node)?;
-        (spelling.cells >= FEWEST_SHARED_CELLS).then_some(spelling.out)
+        (spelling.cells >= fewest_cells).then_some(spelling.out)
     }
 
     /// The value of `node` for the formula at `cell`, taken from the work
