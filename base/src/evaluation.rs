@@ -1745,6 +1745,7 @@ impl<'a> Model<'a> {
             self.evaluate();
             return None;
         }
+        let (ahead, behind) = self.out_of_sheet_order(&natural);
         let mut seeds: Vec<Area> = Vec::new();
         let mut was_an_array: Vec<CellKey> = Vec::new();
         self.evaluation.read_before.clear();
@@ -1783,7 +1784,6 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(position, anchor)| (key(*anchor), position))
             .collect();
-        let (ahead, behind) = self.out_of_sheet_order(&natural);
         if again.iter().any(|cell| behind.contains(cell)) {
             self.evaluate();
             return None;
@@ -1879,7 +1879,10 @@ impl<'a> Model<'a> {
     /// hands over to a full evaluation when an array `behind` runs again
     /// (`evaluate_changed`, `follow_spill`) or the spill of an array `ahead`
     /// changes (`follow_spill`). Arrays new since the last full evaluation
-    /// are left to `new_array_takes_a_turn`.
+    /// are left to `new_array_takes_a_turn`. The pairs are found before the
+    /// edit's own cells lose their record: an array typed over one of a pair
+    /// still has the reads and the area the full evaluation learned the
+    /// order from.
     fn out_of_sheet_order(
         &self,
         natural: &[CellReferenceIndex],
