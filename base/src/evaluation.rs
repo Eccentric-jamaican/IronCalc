@@ -1120,6 +1120,13 @@ pub(crate) struct Evaluation {
     pub(crate) read_another_turn: bool,
     /// The arrays the last full evaluation listed, at their places now.
     pub(crate) fully_listed: HashSet<CellKey, KeyBuild>,
+    /// In an evaluation of changed cells, the arrays the last full
+    /// evaluation ran ahead of an array that comes before them in the sheet
+    /// (`Model::out_of_sheet_order`).
+    pub(crate) ran_ahead: HashSet<CellKey, KeyBuild>,
+    /// In an evaluation of changed cells, the arrays the last full
+    /// evaluation ran behind an array that comes after them in the sheet.
+    pub(crate) ran_behind: HashSet<CellKey, KeyBuild>,
     /// The defined names whose formulas are being evaluated, innermost
     /// last, to find a name whose formula uses itself
     /// (`Model::defined_formula`).
@@ -1281,6 +1288,8 @@ impl Default for Evaluation {
             contested: false,
             read_another_turn: false,
             fully_listed: HashSet::default(),
+            ran_ahead: HashSet::default(),
+            ran_behind: HashSet::default(),
             names_running: Vec::new(),
             shared: crate::shared_work::SharedWork::default(),
             anchor_ranks: HashMap::default(),
@@ -1635,6 +1644,13 @@ impl<'a> Model<'a> {
             .enumerate()
             .map(|(position, anchor)| (key(*anchor), position))
             .collect();
+        let (ahead, behind) = self.out_of_sheet_order(&natural);
+        if again.iter().any(|cell| behind.contains(cell)) {
+            self.evaluate();
+            return None;
+        }
+        self.evaluation.ran_ahead = ahead;
+        self.evaluation.ran_behind = behind;
         let mut gone: Vec<(CellKey, bool)> = Vec::new();
         for cell in changed {
             let still = self
@@ -1713,6 +1729,65 @@ impl<'a> Model<'a> {
                 .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
                 .collect(),
         )
+    }
+
+    /// The pairs of arrays whose order the last full evaluation learned from
+    /// the cells they occupy: `ahead`, each array it ran ahead of an array
+    /// that comes before it in the sheet, `natural`, and that reads its
+    /// spill or the cells its array needs, directly or through other
+    /// formulas; and `behind`, each such reader. A full evaluation starts in
+    /// sheet order and runs a later array ahead of an earlier one when the
+    /// earlier one's turn read a cell the later one then spilled into. The
+    /// earlier array read that cell empty first, so what it wants then, and
+    /// whether that leaves the later array room to spill, decide whether the
+    /// order changes again: the spill feeds back through the cells the
+    /// arrays occupy. An evaluation of changed cells keeps the order, so it
+    /// hands over to a full evaluation when an array `behind` runs again
+    /// (`evaluate_changed`, `follow_spill`) or the spill of an array `ahead`
+    /// changes (`follow_spill`). Arrays new since the last full evaluation
+    /// are left to `new_array_takes_a_turn`.
+    fn out_of_sheet_order(
+        &self,
+        natural: &[CellReferenceIndex],
+    ) -> (HashSet<CellKey, KeyBuild>, HashSet<CellKey, KeyBuild>) {
+        let place: HashMap<CellKey, usize, KeyBuild> = natural
+            .iter()
+            .enumerate()
+            .map(|(place, anchor)| (key(*anchor), place))
+            .collect();
+        let kept: Vec<(CellKey, usize)> = self
+            .evaluation
+            .anchor_order
+            .iter()
+            .map(|anchor| key(*anchor))
+            .filter(|anchor| self.evaluation.fully_listed.contains(anchor))
+            .filter_map(|anchor| Some((anchor, *place.get(&anchor)?)))
+            .collect();
+        let mut earliest_after = vec![usize::MAX; kept.len() + 1];
+        for (rank, (_, place)) in kept.iter().enumerate().rev() {
+            earliest_after[rank] = earliest_after[rank + 1].min(*place);
+        }
+        let mut ahead = HashSet::default();
+        let mut behind = HashSet::default();
+        for (rank, (later, later_place)) in kept.iter().enumerate() {
+            if earliest_after[rank + 1] >= *later_place {
+                continue;
+            }
+            let Some(output) = self.evaluation.dependencies.output(*later) else {
+                continue;
+            };
+            let readers = self
+                .evaluation
+                .dependencies
+                .dependents([output], Some(*later));
+            for (earlier, earlier_place) in &kept[rank + 1..] {
+                if earlier_place < later_place && readers.contains(earlier) {
+                    behind.insert(*earlier);
+                    ahead.insert(*later);
+                }
+            }
+        }
+        (ahead, behind)
     }
 
     /// Puts back what arrays wrote in an abandoned evaluation of changed
@@ -1834,13 +1909,19 @@ impl<'a> Model<'a> {
         if changed.is_empty() {
             return true;
         }
+        if self.evaluation.ran_ahead.contains(&key(anchor)) {
+            self.evaluation.restart = Some(Restart::PartialPass(anchor));
+            return false;
+        }
         let readers = self
             .evaluation
             .dependencies
             .dependents(changed, Some(key(anchor)));
         let mut joining: Vec<CellReferenceIndex> = Vec::new();
         for reader in readers {
-            if self.evaluation.cells.contains_key(&reader) || self.runs_before(reader, key(anchor))
+            if self.evaluation.cells.contains_key(&reader)
+                || self.runs_before(reader, key(anchor))
+                || self.evaluation.ran_behind.contains(&reader)
             {
                 self.evaluation.restart = Some(Restart::PartialPass(anchor));
                 return false;
