@@ -24,7 +24,7 @@
 //! each. A computation that read an array's cells, intersected a range with
 //! the formula's own row or column, met a loop, or was abandoned is not kept.
 //!
-//! The store lives for one pass.
+//! The store lives for one pass and is emptied when the pass ends.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -297,10 +297,18 @@ impl Spelling<'_, '_> {
         }
     }
 
-    /// A parameter of a LAMBDA, which the body binds, by name.
+    /// A parameter of a LAMBDA, which the body binds: by name and by whether
+    /// a call may leave it out.
     fn parameter(&mut self, parameter: &NamedVariable) -> Option<()> {
         self.local.push(parameter.name.to_lowercase());
-        write!(self.out, "{}:{},", parameter.name.len(), parameter.name).ok()
+        let optional = if parameter.is_optional { "?" } else { "" };
+        write!(
+            self.out,
+            "{}:{}{optional},",
+            parameter.name.len(),
+            parameter.name
+        )
+        .ok()
     }
 
     fn pair(&mut self, operator: &str, left: &Node, right: &Node) -> Option<()> {
@@ -340,7 +348,14 @@ impl Spelling<'_, '_> {
             CalcResult::Number(value) => write!(self.out, "N{}", value.to_bits()).ok(),
             CalcResult::String(text) => write!(self.out, "S{}:{text}", text.len()).ok(),
             CalcResult::Boolean(value) => write!(self.out, "B{value}").ok(),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => write!(self.out, "_").ok(),
+            CalcResult::EmptyCell => {
+                self.out.push('e');
+                Some(())
+            }
+            CalcResult::EmptyArg => {
+                self.out.push('o');
+                Some(())
+            }
             CalcResult::Lambda(lambda) => {
                 let lambda = *lambda;
                 if !self.lambdas.insert(lambda) {
