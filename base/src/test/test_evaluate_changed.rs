@@ -2519,10 +2519,13 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
 /// reads a later array's spill ran again with the order a full evaluation
 /// learned from an earlier spill; in 54012 and 82620 a second full
 /// evaluation of the stored workbook gave a loop's #CIRC! to another array,
-/// from what the first one left on the sheet.
-const VALUE_HISTORIES: [u64; 19] = [
+/// from what the first one left on the sheet; in 101424 `=SUM(D:D)` stopped
+/// at an error before the spill of the `SORT` it feeds, and whether the
+/// loop was found depended on how far down the column the used area
+/// reached.
+const VALUE_HISTORIES: [u64; 20] = [
     2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714, 22794, 23708,
-    25132, 31336, 32962, 54012, 82620,
+    25132, 31336, 32962, 54012, 82620, 101424,
 ];
 
 /// C1 is as tall as B3 says, up to 3 rows, and A3 as wide as A5 says, an
@@ -2579,7 +2582,9 @@ fn value_histories_with_a_contest_or_a_loop_give_one_answer() {
 /// cells another array took (1974, 11550), and a whole-column XLOOKUP of an
 /// empty cell whose answer depended on how far the sheet's used area reached
 /// (14512, 17407). They come from the comparison before it moved sheets.
-const STRUCTURAL_HISTORIES: [u64; 4] = [1974, 11550, 14512, 17407];
+/// In 22672 an edit made `=INDEX(A1:B4,3)` read, through a formula that did
+/// not run again, a formula that reads its spill.
+const STRUCTURAL_HISTORIES: [u64; 5] = [1974, 11550, 14512, 17407, 22672];
 
 #[test]
 fn structural_histories_settle_and_follow_the_used_area() {
