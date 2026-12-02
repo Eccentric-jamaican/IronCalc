@@ -674,17 +674,27 @@ fn input(random: &mut Random, mode: Mode) -> String {
 /// Whether a history compares evaluating with work shared between formulas
 /// against evaluating without (`Sharing::Compared`): its formulas then
 /// include expressions that formulas share, and its models share whatever
-/// they can, ranges of a single cell included.
+/// they can, ranges of a single cell included. Its models unwind the
+/// recursion after as many formulas as usual but never for the stack it
+/// uses (`UNBOUNDED_STACK`): taking a shared array uses less stack than
+/// computing it, and which cells of a loop store `#CIRC!` depends on where
+/// the recursion unwinds, with sharing or without.
 #[derive(Clone, Copy, PartialEq)]
 enum Sharing {
     Usual,
     Compared,
 }
 
+/// The stack the models of `Sharing::Compared` may use, in bytes: more than
+/// the histories need, run on a thread with `COMPARED_THREAD_STACK`.
+const UNBOUNDED_STACK: usize = 1 << 40;
+const COMPARED_THREAD_STACK: usize = 256 << 20;
+
 /// Has `model` share whatever it can under `Sharing::Compared`.
 fn share(model: &mut Model, sharing: Sharing) {
     if sharing == Sharing::Compared {
         model.evaluation.shared.fewest_cells = Some(1);
+        model.set_max_evaluation_stack(UNBOUNDED_STACK);
     }
 }
 
@@ -692,6 +702,7 @@ fn share(model: &mut Model, sharing: Sharing) {
 fn reloaded_unshared(model: &Model) -> Model<'static> {
     let mut unshared = reloaded(model);
     unshared.evaluation.shared.fewest_cells = None;
+    unshared.set_max_evaluation_stack(model.get_max_evaluation_stack());
     unshared
 }
 
@@ -2988,13 +2999,21 @@ fn a_store_that_would_pass_its_size_keeps_no_more_and_changes_no_result() {
 /// shared between formulas, which must agree (`Sharing::Compared`).
 #[test]
 fn sharing_work_between_formulas_never_changes_a_result() {
-    let (range, seeds) = seed_range();
-    let mut values = ValueCounts::default();
-    let mut structural = StructuralCounts::default();
-    for seed in range {
-        value_history(seed, Sharing::Compared, &mut values);
-        structural_history(seed, true, Sharing::Compared, &mut structural);
-    }
+    let (values, structural, seeds) = std::thread::Builder::new()
+        .stack_size(COMPARED_THREAD_STACK)
+        .spawn(|| {
+            let (range, seeds) = seed_range();
+            let mut values = ValueCounts::default();
+            let mut structural = StructuralCounts::default();
+            for seed in range {
+                value_history(seed, Sharing::Compared, &mut values);
+                structural_history(seed, true, Sharing::Compared, &mut structural);
+            }
+            (values, structural, seeds)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
     assert!(
         values.shared > seeds as usize && structural.shared > seeds as usize / 2,
         "only {} and {} arrays were shared",
