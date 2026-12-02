@@ -23,6 +23,10 @@
 //! runs every one of them again, and a spill into them restarts the pass for
 //! each. A computation that read an array's cells, intersected a range with
 //! the formula's own row or column, met a loop, or was abandoned is not kept.
+//! The areas go on record first and a cell they cover is not kept one by one,
+//! as for the formula that computed it: put on record cell by cell, the
+//! 32,600 cells of `Data!$C$2:$C$16301*Data!$D$2:$D$16301` cost each taker
+//! 271 ms.
 //!
 //! The store lives for one pass and is emptied when the pass ends.
 
@@ -451,13 +455,13 @@ impl Model<'_> {
         if let Some(shared) = self.evaluation.shared.arrays.get(&shared_key) {
             let array = shared.array.clone();
             let record = shared.record.clone();
-            for cell in record.cells {
-                self.evaluation.dependencies.add_cell(reader, cell);
-                self.evaluation.shared.read_cell(reader, cell);
-            }
             for area in record.areas {
                 self.evaluation.dependencies.add_area(reader, area);
                 self.evaluation.shared.read_area(reader, area);
+            }
+            for cell in record.cells {
+                self.evaluation.dependencies.add_cell(reader, cell);
+                self.evaluation.shared.read_cell(reader, cell);
             }
             for (sheet, row1, column1, row2, column2) in record.empty {
                 self.record_seen_empty_range(sheet, row1, column1, row2, column2);
@@ -477,7 +481,11 @@ impl Model<'_> {
             Some(_) => self.evaluate_node_with_reference(node, cell),
             None => self.evaluate_node_in_context(node, cell),
         };
-        let record = self.evaluation.shared.captures.pop().unwrap_or_default();
+        let mut record = self.evaluation.shared.captures.pop().unwrap_or_default();
+        let areas = &record.areas;
+        record
+            .cells
+            .retain(|cell| !areas.iter().any(|area| area.contains(*cell)));
         let kept = !record.own
             && self.evaluation.restart.is_none()
             && !self.evaluation.unwinding

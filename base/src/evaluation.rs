@@ -185,7 +185,7 @@ pub(crate) struct Area {
 }
 
 impl Area {
-    fn contains(&self, (sheet, row, column): CellKey) -> bool {
+    pub(crate) fn contains(&self, (sheet, row, column): CellKey) -> bool {
         sheet == self.sheet
             && (self.row1..=self.row2).contains(&row)
             && (self.column1..=self.column2).contains(&column)
