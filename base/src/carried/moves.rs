@@ -22,7 +22,7 @@
 //! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
 //! | threaded comment | `threadedComment@ref` | its cell is deleted |
 //! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
-//! | custom XML data | none it can move: a field whose whole value is a `Sheet!A1` reference, or a field named for a sheet whose value is a renamed or deleted sheet | the edit changes such a field |
+//! | custom XML binding | a `binding` element's `ref`, `range` or `cell`, with its `sheet` when it has one, as attributes or child elements | its cells or its sheet are deleted |
 //!
 //! After a drop, whatever depended on the dropped piece goes too (`prune`):
 //! the frame of a dropped chart, the pivot tables of a dropped cache, the
@@ -72,7 +72,7 @@ pub const KINDS: &[&str] = &[
     "pivot table",
     "threaded comment",
     "XML-mapped cell",
-    "custom XML data",
+    "custom XML binding",
 ];
 
 /// Elements that are dropped whole when a reference in them is lost.
@@ -923,16 +923,23 @@ impl CarriedText {
                     }
                 }
                 _ if is_custom_xml_item(&part.path, content_type) => {
-                    if names_moved_cells(&document.root, shift) {
+                    let mut lost = 0;
+                    document.root.walk_mut(&mut |element| {
+                        if element.local() == "binding" && !rebind(element, shift) {
+                            lost += 1;
+                        }
+                    });
+                    if lost > 0 {
                         gone_parts.insert(part.path.clone());
-                        dropped.push(Dropped {
-                            sheet: None,
-                            what: "custom XML data".to_string(),
-                            why: "it names cells or a sheet the edit changed, and it cannot be updated"
-                                .to_string(),
-                        });
+                        for _ in 0..lost {
+                            dropped.push(Dropped {
+                                sheet: None,
+                                what: "a custom XML binding".to_string(),
+                                why: "the cells or the sheet it binds were deleted".to_string(),
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 _ => continue,
             }
@@ -1191,42 +1198,90 @@ fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
     path.to_lowercase().starts_with("customxml/") && content_type != CUSTOM_XML_PROPERTIES
 }
 
-/// True if custom XML data, which IronCalc cannot read, binds cells the edit
-/// changes. Only a field shown to be a binding counts: one whose whole value
-/// is a `Sheet!A1` reference that moves or is lost, or one named for a sheet
-/// (`sheet`, `sheetName`) whose whole value is the name of a renamed or
-/// deleted sheet. Words that merely mention a sheet or a reference stay.
-fn names_moved_cells(root: &Element, shift: &Shift) -> bool {
-    let changed = |field: &str, value: &str| {
-        let value = value.trim();
-        if value.is_empty() {
-            return false;
+/// A field of a `binding` element: an attribute, or the text of a child
+/// element, whose name without prefix is `name`.
+fn binding_field(element: &Element, name: &str) -> Option<String> {
+    if let Some(value) = element.get_local(name) {
+        return Some(value.to_string());
+    }
+    element
+        .elements()
+        .find(|child| child.local() == name && child.elements().next().is_none())
+        .map(|child| {
+            child
+                .children
+                .iter()
+                .filter_map(|node| match node {
+                    Node::Text(text) | Node::CData(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        })
+}
+
+/// Writes a field of a `binding` element where it was read.
+fn set_binding_field(element: &mut Element, name: &str, value: &str) {
+    if let Some(key) = element
+        .attributes
+        .iter()
+        .find(|(key, _)| xml::local(key) == name)
+        .map(|(key, _)| key.clone())
+    {
+        element.set(&key, value);
+        return;
+    }
+    if let Some(child) = element
+        .elements_mut()
+        .find(|child| child.local() == name && child.elements().next().is_none())
+    {
+        child.set_text(value);
+    }
+}
+
+/// Moves a custom XML `binding` element, the one structure in custom XML
+/// that is taken to bind cells: its `ref`, `range` or `cell` names the cells,
+/// either as a whole `Sheet!A1` reference or, with a `sheet` field beside it,
+/// as `A1` on that sheet. Fields are attributes or child elements. Returns
+/// false when the bound cells or their sheet were deleted. Any other element,
+/// attribute or text in custom XML is never read as a reference.
+fn rebind(element: &mut Element, shift: &Shift) -> bool {
+    let sheet = binding_field(element, "sheet");
+    for name in ["ref", "range", "cell"] {
+        let Some(value) = binding_field(element, name) else {
+            continue;
+        };
+        let trimmed = value.trim();
+        match &sheet {
+            Some(sheet) => {
+                let Some(moved) = refs::range_text(shift, sheet.trim(), trimmed) else {
+                    return false;
+                };
+                if moved != trimmed {
+                    set_binding_field(element, name, &moved);
+                }
+            }
+            None if refs::is_sheet_reference(trimmed) => {
+                let moved = refs::formula(shift, None, trimmed);
+                if moved.lost {
+                    return false;
+                }
+                if moved.text != trimmed {
+                    set_binding_field(element, name, &moved.text);
+                }
+            }
+            None => {}
         }
-        if refs::is_sheet_reference(value) {
-            let moved = refs::formula(shift, None, value);
-            return moved.lost || moved.text != value;
+    }
+    if let Some(sheet) = sheet {
+        match refs::sheet_name(shift, sheet.trim()) {
+            None => return false,
+            Some(renamed) if renamed != sheet.trim() => {
+                set_binding_field(element, "sheet", &renamed);
+            }
+            Some(_) => {}
         }
-        let local = field.rsplit(':').next().unwrap_or(field);
-        local.to_lowercase().contains("sheet")
-            && matches!(shift, Shift::Rename { .. } | Shift::DeleteSheet { .. })
-            && refs::sheet_name(shift, value).as_deref() != Some(value)
-    };
-    let mut found = false;
-    root.walk(&mut |element| {
-        if found {
-            return;
-        }
-        found = element
-            .attributes
-            .iter()
-            .filter(|(name, _)| !name.starts_with("xmlns"))
-            .any(|(name, value)| changed(name, value))
-            || element.children.iter().any(|child| match child {
-                Node::Text(text) => changed(element.local(), text),
-                _ => false,
-            });
-    });
-    found
+    }
+    true
 }
 
 /// Relationship kinds whose target, once gone, takes what uses it along.
