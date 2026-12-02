@@ -671,6 +671,92 @@ fn input(random: &mut Random, mode: Mode) -> String {
     }
 }
 
+/// Whether a history compares evaluating with work shared between formulas
+/// against evaluating without (`Sharing::Compared`): its formulas then
+/// include expressions that formulas share, and its models share whatever
+/// they can, ranges of a single cell included.
+#[derive(Clone, Copy, PartialEq)]
+enum Sharing {
+    Usual,
+    Compared,
+}
+
+/// Has `model` share whatever it can under `Sharing::Compared`.
+fn share(model: &mut Model, sharing: Sharing) {
+    if sharing == Sharing::Compared {
+        model.evaluation.shared.fewest_cells = Some(1);
+    }
+}
+
+/// `model` stored and read back, evaluating without shared work.
+fn reloaded_unshared(model: &Model) -> Model<'static> {
+    let mut unshared = reloaded(model);
+    unshared.evaluation.shared.fewest_cells = None;
+    unshared
+}
+
+/// Absolute ranges of one column of the cells the histories use, on the
+/// formula's sheet or on `Sheet2`, and of the same rows in another column.
+/// They are few, so that formulas meet the same expressions.
+fn absolute_ranges(random: &mut Random) -> (String, String) {
+    let (x, y) = [
+        ("$A$1:$A$6", "$B$1:$B$6"),
+        ("Sheet2!$A$1:$A$6", "Sheet2!$B$1:$B$6"),
+        ("Sheet2!$C$1:$C$6", "Sheet1!$C$1:$C$6"),
+    ][random.below(3)];
+    (x.to_owned(), y.to_owned())
+}
+
+/// A formula with an expression other formulas may share: FILTER's data
+/// and arrays LET binds, over absolute ranges, with LAMBDA, ISOMITTED, an
+/// omitted argument against an empty cell, values of every type, errors,
+/// volatile functions and references to the other sheet.
+fn shareable(random: &mut Random) -> String {
+    let (x, y) = absolute_ranges(random);
+    let r = reference(random);
+    let k = random.below(6);
+    match random.below(16) {
+        0 => format!("=SUM(FILTER({x}+0,{y}>{k},0))"),
+        1 => format!("=SUM(FILTER({x}*2,{y}<>\"\",0))"),
+        2 => format!("=LET(v,{x}*1,SUM(IFERROR(v,0)))"),
+        3 => format!("=LET(val,,SUM(FILTER(IF(ISOMITTED(val),{x}*2,{x}*3),{y}={k},0)))"),
+        4 => format!(
+            "=LET(val,IF(FALSE,0,{r}),SUM(FILTER(IF(ISOMITTED(val),{x}*2,{x}*3),{y}={k},0)))"
+        ),
+        5 => format!(
+            "=LET(f,LAMBDA(a,b,IF(ISOMITTED(b),a*2,a+b)),SUM(IFERROR(FILTER(f({x},),{y}>0,0),0)))"
+        ),
+        6 => format!(
+            "=LET(f,LAMBDA(a,b,IF(ISOMITTED(b),a*2,a+b)),SUM(IFERROR(FILTER(f({x},{r}),{y}>0,0),0)))"
+        ),
+        7 => format!(
+            "=LET(v,IF(TRUE,{r}),SUM(IFERROR(FILTER(IF(ISTEXT(v),{x},IF(ISBLANK(v),{x}*3,IF(ISLOGICAL(v),{x}*5,{x}*2))),{y}<>0,0),0)))"
+        ),
+        8 => format!("=SUM(IFERROR(FILTER({x}+IF(RAND()>2,1,0),{y}>{k},0),-1))"),
+        9 => format!("=SUM(IFERROR(FILTER({x}+0,{y}>{k},0),-1))+IF(NOW()>0,0,1)"),
+        10 => format!("=LET(rows,{y}={r},ROWS(FILTER({x},rows,\"\")))"),
+        11 => format!("=INDEX(FILTER({x}&\"\",{y}>{k},\"-\"),1)"),
+        12 => format!("=SUM(IFERROR(FILTER(1/{x},{y}<>\"\",0),100))"),
+        13 => format!("=LET(e,1/{r},SUM(FILTER(IFERROR({x}/e,{x}),{y}>0,0)))"),
+        14 => format!("=FILTER({x}*1,{y}>{k},\"none\")"),
+        _ => format!("=SUM(FILTER(LAMBDA(a,a+{k})({x}),ISNUMBER({y}),0))"),
+    }
+}
+
+/// A cell input of a history: under `Sharing::Compared`, half the time a
+/// formula with work to share, else what `next` gives.
+fn input_sharing(
+    random: &mut Random,
+    mode: Mode,
+    sharing: Sharing,
+    next: fn(&mut Random, Mode) -> String,
+) -> String {
+    if sharing == Sharing::Compared && random.below(2) == 0 {
+        return shareable(random);
+    }
+    next(random, mode)
+}
+
 /// The text of a cell, and for a spill cell the array it belongs to: two
 /// arrays can spill the same values, and which one holds a cell decides
 /// what the next edit gives.
@@ -726,6 +812,7 @@ fn seed_range() -> (std::ops::RangeInclusive<u64>, u64) {
 /// contested arrays.
 #[derive(Default, Debug)]
 struct ValueCounts {
+    shared: usize,
     runs: usize,
     array_runs: usize,
     contested_runs: usize,
@@ -735,7 +822,7 @@ struct ValueCounts {
 /// steps of one or two cell edits, with a reload now and then, each evaluated
 /// by changed cells, by a full evaluation in memory and by a full evaluation
 /// of the stored workbook, which must all agree.
-fn value_history(seed: u64, counts: &mut ValueCounts) {
+fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mode = match seed % 4 {
         0 => Mode::Arrays,
@@ -747,6 +834,7 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
     let mut everything_model = new_empty_model();
     for model in [&mut changed_only, &mut everything_model] {
         model.new_sheet();
+        share(model, sharing);
     }
     let mut inputs: std::collections::BTreeMap<(u32, i32, i32), String> =
         std::collections::BTreeMap::new();
@@ -755,7 +843,12 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
         let sheet = random.below(SHEETS.len()) as u32;
         let row = 1 + random.below(ROWS as usize) as i32;
         let column = 1 + random.below(COLUMNS as usize) as i32;
-        cells.push((sheet, row, column, input(&mut random, mode)));
+        cells.push((
+            sheet,
+            row,
+            column,
+            input_sharing(&mut random, mode, sharing, input),
+        ));
     }
     for (sheet, row, column, value) in &cells {
         inputs.insert((*sheet, *row, *column), value.clone());
@@ -772,15 +865,17 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
     for step in 0..25 {
         if random.below(10) == 0 {
             changed_only = reloaded(&changed_only);
+            share(&mut changed_only, sharing);
             history.push(format!("step {step}: saved and reloaded"));
         }
         let mut cold = reloaded(&changed_only);
+        share(&mut cold, sharing);
         let mut changed = Vec::new();
         for _ in 0..1 + random.below(2) {
             let sheet = random.below(SHEETS.len()) as u32;
             let row = 1 + random.below(ROWS as usize) as i32;
             let column = 1 + random.below(COLUMNS as usize) as i32;
-            let value = input(&mut random, mode);
+            let value = input_sharing(&mut random, mode, sharing, input);
             changed_only
                 .set_user_input(sheet, row, column, value.clone())
                 .unwrap();
@@ -817,6 +912,24 @@ fn value_history(seed: u64, counts: &mut ValueCounts) {
             let column = (at % per_sheet) % width + 1;
             format!("sheet {sheet} R{row}C{column}")
         };
+        if sharing == Sharing::Compared {
+            let mut unshared = reloaded_unshared(&cold);
+            unshared.evaluate();
+            counts.shared += cold.evaluation.shared.taken;
+            let unshared = everything(&unshared);
+            let changes: Vec<String> = from_storage
+                .iter()
+                .zip(&unshared)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(at, (a, b))| format!("{} shared {a:?}, unshared {b:?}", place(at)))
+                .collect();
+            assert!(
+                changes.is_empty(),
+                "seed {seed}, step {step}, after {changed:?}: sharing work changes results: {changes:?}\ncells {cells:?}\n{}",
+                history.join("\n")
+            );
+        }
         cold.evaluate();
         let again = everything(&cold);
         let changes: Vec<String> = from_storage
@@ -880,9 +993,10 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     let (range, seeds) = seed_range();
     let mut counts = ValueCounts::default();
     for seed in range {
-        value_history(seed, &mut counts);
+        value_history(seed, Sharing::Usual, &mut counts);
     }
     let ValueCounts {
+        shared: _,
         runs: incremental_runs,
         array_runs: incremental_array_runs,
         contested_runs: incremental_contested_runs,
@@ -1123,6 +1237,109 @@ fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
 /// text in quotes, turned into `#REF!`, and each range with one end `#REF!`
 /// turned into `#REF!:#REF!`: what copying a formula to another row does to
 /// them, where moving it keeps the reference as Excel does.
+/// Whether the formula moving rows left in `from`'s column at row `to`,
+/// `moved`, differs from what writing it there gives, `copied`, only by
+/// references that had fallen off the sheet at `from`, where it read `old`.
+/// Token for token, each reference or range of `moved` that differs stands
+/// against a run of references, colons and at least one `#REF!` in
+/// `copied` (`#REF!`, `#REF!:#REF!`, `E1:#REF!`), every other token is the
+/// same, and `moved` copied back to `from` reads `old` again.
+fn fell_off(
+    model: &mut crate::UserModel,
+    from: CellReferenceIndex,
+    to: i32,
+    [moved, copied, old]: [&str; 3],
+) -> bool {
+    use crate::expressions::lexer::util::get_tokens;
+    use crate::expressions::token::{Error, TokenType};
+    let (moved_tokens, copied_tokens) = (get_tokens(moved), get_tokens(copied));
+    let cut_part = |token: &TokenType| {
+        matches!(
+            token,
+            TokenType::Reference { .. } | TokenType::Colon | TokenType::Error(Error::REF)
+        )
+    };
+    let mut cut = 0;
+    let mut at = 0;
+    for moved in &moved_tokens {
+        let Some(copied) = copied_tokens.get(at) else {
+            return false;
+        };
+        if moved.token == copied.token {
+            at += 1;
+            continue;
+        }
+        if !matches!(
+            moved.token,
+            TokenType::Reference { .. } | TokenType::Range { .. }
+        ) {
+            return false;
+        }
+        let run = copied_tokens[at..]
+            .iter()
+            .take_while(|token| cut_part(&token.token))
+            .count();
+        let tokens = &copied_tokens[at..at + run];
+        if !tokens
+            .iter()
+            .any(|token| token.token == TokenType::Error(Error::REF))
+        {
+            return false;
+        }
+        cut += 1;
+        at += run;
+    }
+    at == copied_tokens.len()
+        && cut > 0
+        && model
+            .extend_copied_value(moved, &CellReferenceIndex { row: to, ..from }, &from)
+            .is_ok_and(|back| back == old)
+}
+
+#[test]
+fn a_moved_formula_differs_from_its_copy_only_by_references_that_fell_off() {
+    let mut model = crate::UserModel::from_model(new_empty_model());
+    let from = CellReferenceIndex {
+        sheet: 0,
+        row: 2,
+        column: 2,
+    };
+    assert!(fell_off(
+        &mut model,
+        from,
+        7,
+        ["=A2+1", "=#REF!+1", "=#REF!+1"]
+    ));
+    assert!(!fell_off(
+        &mut model,
+        from,
+        7,
+        ["=A3&\"#REF!\"", "=A2&\"#REF!\"", "=#REF!&\"#REF!\""]
+    ));
+    assert!(!fell_off(
+        &mut model,
+        from,
+        7,
+        ["=A2+2", "=#REF!+1", "=#REF!+1"]
+    ));
+    assert!(!fell_off(
+        &mut model,
+        from,
+        7,
+        ["=A6+1", "=#REF!+1", "=#REF!+1"]
+    ));
+    assert!(fell_off(
+        &mut model,
+        from,
+        7,
+        [
+            "=COUNTBLANK(B1:B2)",
+            "=COUNTBLANK(#REF!:#REF!)",
+            "=COUNTBLANK(#REF!:#REF!)"
+        ]
+    ));
+}
+
 fn references_to_missing_sheets_cut(formula: &str, missing: &[&str]) -> String {
     let cut = missing_sheets_cut(formula, missing);
     let reference = |c: char| c.is_ascii_alphanumeric() || c == '$';
@@ -1226,6 +1443,7 @@ fn sorted_writes(model: &mut crate::UserModel, sort: &Sort) -> Vec<(i32, i32, St
 /// What `structural_history` counts over many seeds.
 #[derive(Default, Debug)]
 struct StructuralCounts {
+    shared: usize,
     incremental: usize,
     structural: usize,
     structural_incremental: usize,
@@ -1246,7 +1464,7 @@ struct StructuralCounts {
 /// and by a full evaluation of the stored workbook, which must all agree.
 /// `moves` lets the history move sheets; the histories of earlier versions
 /// of the comparison, pinned below, do not.
-fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
+fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut StructuralCounts) {
     use crate::UserModel;
     let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
     let mode = match seed % 4 {
@@ -1262,12 +1480,22 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
         let row = 1 + random.below(ROWS as usize) as i32;
         let column = 1 + random.below(COLUMNS as usize) as i32;
         start
-            .set_user_input(sheet, row, column, sheet_input(&mut random, mode))
+            .set_user_input(
+                sheet,
+                row,
+                column,
+                input_sharing(&mut random, mode, sharing, sheet_input),
+            )
             .unwrap();
     }
     start.evaluate();
-    let mut changed_only = UserModel::from_model(reloaded(&start));
-    let mut everything_model = UserModel::from_model(reloaded(&start));
+    let shared = |model: &Model| {
+        let mut model = reloaded(model);
+        share(&mut model, sharing);
+        UserModel::from_model(model)
+    };
+    let mut changed_only = shared(&start);
+    let mut everything_model = shared(&start);
     changed_only.pause_evaluation();
     everything_model.pause_evaluation();
     changed_only.evaluate();
@@ -1320,7 +1548,7 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 random.below(count) as u32,
                 1 + random.below(ROWS as usize) as i32,
                 1 + random.below(COLUMNS as usize) as i32,
-                sheet_input(&mut random, mode),
+                input_sharing(&mut random, mode, sharing, sheet_input),
             )),
         };
         let before_inputs = inputs_of(changed_only.get_model());
@@ -1471,7 +1699,16 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                                 .get_cell_input(sort.sheet, *row, *column)
                                 .unwrap();
                             let copied = references_to_missing_sheets_cut(&now, &missing);
-                            let fell_off = old_input.contains("#REF!") && input.contains("#REF!");
+                            let fell_off = fell_off(
+                                &mut changed_only,
+                                CellReferenceIndex {
+                                    sheet: sort.sheet,
+                                    row: *from,
+                                    column: *column,
+                                },
+                                *row,
+                                [&now, input, old_input],
+                            );
                             assert!(
                                 now == *input || (copied != now && copied == *input) || fell_off,
                                 "seed {seed}: moving rows gives {now:?} and writing them {input:?} at sheet {} R{row}C{column}, from row {from} where it read {old_input:?}\n{}",
@@ -1508,9 +1745,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 undo_stack.push((before_inputs.clone(), mine, theirs));
             }
             Step::Reload => {
-                changed_only = UserModel::from_model(reloaded(changed_only.get_model()));
+                changed_only = shared(changed_only.get_model());
                 changed_only.pause_evaluation();
-                everything_model = UserModel::from_model(reloaded(everything_model.get_model()));
+                everything_model = shared(everything_model.get_model());
                 everything_model.pause_evaluation();
                 undo_stack.clear();
                 redo_stack.clear();
@@ -1540,6 +1777,9 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
             }
         }
         let mut cold = reloaded(changed_only.get_model());
+        share(&mut cold, sharing);
+        let mut unshared =
+            (sharing == Sharing::Compared).then(|| reloaded_unshared(changed_only.get_model()));
         let partial = changed_only.evaluate_changed(&cells);
         if partial.is_some() {
             counts.incremental += 1;
@@ -1565,6 +1805,17 @@ fn structural_history(seed: u64, moves: bool, counts: &mut StructuralCounts) {
                 .take(8)
                 .collect()
         };
+        if let Some(unshared) = &mut unshared {
+            unshared.evaluate();
+            counts.shared += cold.evaluation.shared.taken;
+            let unshared = contents(unshared);
+            assert!(
+                unshared == from_storage,
+                "seed {seed}, step {step_number}: sharing work changes results, shared then unshared: {:?}\n{}",
+                differences(&from_storage, &unshared),
+                history.join("\n")
+            );
+        }
         assert!(
             settles(&mut cold, &from_storage, contents),
             "seed {seed}, step {step_number}: evaluating the stored workbook again changes it: {:?}\n{}",
@@ -1606,9 +1857,10 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let (range, seeds) = seed_range();
     let mut counts = StructuralCounts::default();
     for seed in range {
-        structural_history(seed, true, &mut counts);
+        structural_history(seed, true, Sharing::Usual, &mut counts);
     }
     let StructuralCounts {
+        shared: _,
         incremental,
         structural,
         structural_incremental,
@@ -2204,16 +2456,61 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
 /// it, or in which a reload gave other values than a full evaluation in
 /// memory: 22794 gave a contested cell to another array after a reload, and
 /// in 23708, 25132 and 31336 an array typed since the last full evaluation
-/// ran later than a full evaluation runs it.
-const VALUE_HISTORIES: [u64; 16] = [
+/// ran later than a full evaluation runs it; in 32962 an array whose size
+/// reads a later array's spill ran again with the order a full evaluation
+/// learned from an earlier spill.
+const VALUE_HISTORIES: [u64; 17] = [
     2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714, 22794, 23708,
-    25132, 31336,
+    25132, 31336, 32962,
 ];
+
+/// C1 is as tall as B3 says, up to 3 rows, and A3 as wide as A5 says, an
+/// empty A5 counting for 3 columns. Spilled 3 wide, A3 makes C1 two rows
+/// tall; unspilled, C1 is three rows tall and holds C3. Both are consistent;
+/// a full evaluation runs C1 first, with B3 empty.
+fn arrays_that_size_each_other(inputs: &[(&str, &str)]) -> Model<'static> {
+    let mut model = new_empty_model();
+    for (cell, input) in inputs {
+        model._set(cell, input);
+    }
+    model._set("A3", "=SEQUENCE(1,MAX(1,MIN(3,A5)))");
+    model._set("C1", "=SEQUENCE(MAX(1,MIN(3,B3)),MAX(1,MIN(3,B1)),2)");
+    model.evaluate();
+    model
+}
+
+#[test]
+fn an_array_that_read_a_later_arrays_spill_runs_again_as_a_fresh_evaluation_runs_it() {
+    let mut model = arrays_that_size_each_other(&[("E3", "0")]);
+    assert_eq!(model._get_text("B3"), "2");
+    assert_eq!(model._get_text("C2"), "5");
+    model._set("B1", "0");
+    ran(&mut model, &["B1"]);
+    let mut fresh = reloaded(&model);
+    fresh.evaluate();
+    assert_eq!(contents(&model), contents(&fresh));
+    assert_eq!(model._get_text("A3"), "#SPILL!");
+    assert_eq!(model._get_text("C3"), "4");
+}
+
+#[test]
+fn a_later_array_whose_spill_an_earlier_one_read_grows_as_a_fresh_evaluation_decides() {
+    let mut model = arrays_that_size_each_other(&[("B1", "0"), ("A5", "2")]);
+    assert_eq!(model._get_text("B3"), "2");
+    assert_eq!(model._get_text("C2"), "3");
+    model._set("A5", "");
+    ran(&mut model, &["A5"]);
+    let mut fresh = reloaded(&model);
+    fresh.evaluate();
+    assert_eq!(contents(&model), contents(&fresh));
+    assert_eq!(model._get_text("A3"), "#SPILL!");
+    assert_eq!(model._get_text("C3"), "4");
+}
 
 #[test]
 fn value_histories_with_a_contest_or_a_loop_give_one_answer() {
     for seed in VALUE_HISTORIES {
-        value_history(seed, &mut ValueCounts::default());
+        value_history(seed, Sharing::Usual, &mut ValueCounts::default());
     }
 }
 
@@ -2226,7 +2523,12 @@ const STRUCTURAL_HISTORIES: [u64; 4] = [1974, 11550, 14512, 17407];
 #[test]
 fn structural_histories_settle_and_follow_the_used_area() {
     for seed in STRUCTURAL_HISTORIES {
-        structural_history(seed, false, &mut StructuralCounts::default());
+        structural_history(
+            seed,
+            false,
+            Sharing::Usual,
+            &mut StructuralCounts::default(),
+        );
     }
 }
 
@@ -2576,6 +2878,82 @@ const HISTORIES_WITH_MOVES: [u64; 7] = [12011, 12191, 13845, 16907, 17027, 17057
 #[test]
 fn structural_histories_with_moves_give_one_answer() {
     for seed in HISTORIES_WITH_MOVES {
-        structural_history(seed, true, &mut StructuralCounts::default());
+        structural_history(seed, true, Sharing::Usual, &mut StructuralCounts::default());
     }
+}
+
+/// `=LET(val,,...)` leaves `val` out, `val` bound to an empty cell does
+/// not: ISOMITTED tells them apart, so their arrays are not one.
+const OMITTED: &str =
+    "=LET(val,,SUM(FILTER(IF(ISOMITTED(val),$K$1:$K$64*2,$K$1:$K$64*3),$L$1:$L$64=1)))";
+const EMPTY_CELL: &str = "=LET(val,IF(FALSE,0,$M$64),SUM(FILTER(IF(ISOMITTED(val),$K$1:$K$64*2,$K$1:$K$64*3),$L$1:$L$64=1)))";
+
+#[test]
+fn an_omitted_argument_and_an_empty_cell_are_not_shared_as_one() {
+    for (first, second) in [(OMITTED, EMPTY_CELL), (EMPTY_CELL, OMITTED)] {
+        let mut model = new_empty_model();
+        model._set("K1", "5");
+        model._set("L1", "1");
+        model._set("N8", first);
+        model._set("N9", second);
+        model.evaluate();
+        let expected = |formula: &str| if formula == OMITTED { "10" } else { "15" };
+        assert_eq!(model._get_text("N8"), expected(first), "{first} first");
+        assert_eq!(model._get_text("N9"), expected(second), "{first} first");
+        let mut unshared = reloaded_unshared(&model);
+        unshared.evaluate();
+        assert_eq!(contents(&unshared), contents(&model), "{first} first");
+    }
+    let mut control = new_empty_model();
+    control._set("K1", "5");
+    control._set("L1", "1");
+    control._set("N8", OMITTED);
+    control._set("N9", &EMPTY_CELL.replace('$', ""));
+    control.evaluate();
+    assert_eq!(control._get_text("N8"), "10");
+    assert_eq!(control._get_text("N9"), "15");
+}
+
+#[test]
+fn a_lambda_whose_parameter_may_be_left_out_is_not_shared_with_one_whose_must_not() {
+    let optional = "=SUM(FILTER(LAMBDA(a,[b],a*1)($A$1:$A$70),$A$1:$A$70>0,0))";
+    let required = "=SUM(FILTER(LAMBDA(a,b,a*1)($A$1:$A$70),$A$1:$A$70>0,0))";
+    for (first, second) in [(optional, required), (required, optional)] {
+        let mut model = new_empty_model();
+        for row in 1..=70 {
+            model._set(&format!("A{row}"), &row.to_string());
+        }
+        model._set("C1", first);
+        model._set("C2", second);
+        model.evaluate();
+        let mut unshared = reloaded_unshared(&model);
+        unshared.evaluate();
+        assert_eq!(contents(&model), contents(&unshared), "{first} first");
+        let (kept, refused) = if first == optional {
+            ("C1", "C2")
+        } else {
+            ("C2", "C1")
+        };
+        assert_eq!(model._get_text(kept), "2485", "{first} first");
+        assert!(model._get_text(refused).starts_with('#'), "{first} first");
+    }
+}
+
+/// Value and structural histories, each evaluated with and without work
+/// shared between formulas, which must agree (`Sharing::Compared`).
+#[test]
+fn sharing_work_between_formulas_never_changes_a_result() {
+    let (range, seeds) = seed_range();
+    let mut values = ValueCounts::default();
+    let mut structural = StructuralCounts::default();
+    for seed in range {
+        value_history(seed, Sharing::Compared, &mut values);
+        structural_history(seed, true, Sharing::Compared, &mut structural);
+    }
+    assert!(
+        values.shared > seeds as usize && structural.shared > seeds as usize / 2,
+        "only {} and {} arrays were shared",
+        values.shared,
+        structural.shared
+    );
 }
