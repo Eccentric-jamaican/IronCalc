@@ -22,7 +22,10 @@
 //! rectangles it read empty (`seen_ranges`), so an edit to one of those cells
 //! runs every one of them again, and a spill into them restarts the pass for
 //! each. A computation that read an array's cells, intersected a range with
-//! the formula's own row or column, met a loop, or was abandoned is not kept.
+//! the formula's own row or column, met a loop, read a formula whose
+//! evaluation met one (`Evaluation::met_loop`), or was abandoned is not
+//! kept: whether a loop is found while the computation runs, or earlier,
+//! depends on where the recursion unwinds.
 //! The areas go on record first and a cell they cover is not kept one by one,
 //! as for the formula that computed it: put on record cell by cell, the
 //! 32,600 cells of `Data!$C$2:$C$16301*Data!$D$2:$D$16301` cost each taker
@@ -557,6 +560,9 @@ impl Model<'_> {
         cell: CellReferenceIndex,
         binding: Option<usize>,
     ) -> Option<CalcResult> {
+        if self.evaluation.abandoning() {
+            return None;
+        }
         let reader = self.evaluation.stack.last().map(|cell| key(*cell))?;
         let mut shared_key = self.shared_key(node)?;
         shared_key.shrink_to_fit();
@@ -580,7 +586,6 @@ impl Model<'_> {
             }
             return Some(CalcResult::Array(array));
         }
-        let circular = self.evaluation.circular.len();
         self.evaluation.shared.captures.push(Capture {
             reader: Some(reader),
             ..Capture::default()
@@ -594,10 +599,15 @@ impl Model<'_> {
         record
             .cells
             .retain(|cell| !areas.iter().any(|area| area.contains(*cell)));
-        let kept = !record.own
-            && self.evaluation.restart.is_none()
-            && !self.evaluation.unwinding
-            && self.evaluation.circular.len() == circular;
+        record.cells.shrink_to_fit();
+        record.areas.shrink_to_fit();
+        record.empty.shrink_to_fit();
+        let met_loop = &self.evaluation.met_loop;
+        let read_a_loop = record.cells.iter().any(|cell| met_loop.contains(cell))
+            || met_loop
+                .iter()
+                .any(|cell| record.areas.iter().any(|area| area.contains(*cell)));
+        let kept = !record.own && !read_a_loop && !self.evaluation.abandoning();
         if let (true, CalcResult::Array(array)) = (kept, &value) {
             let bytes = stored_bytes(&shared_key, array, &record);
             let bound = binding.map_or(0, |_| bound_bytes(&shared_key));

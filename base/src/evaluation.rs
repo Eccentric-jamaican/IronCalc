@@ -48,7 +48,7 @@ use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::functions::binary_search::SearchValues;
 use crate::model::Model;
-use crate::types::{ArrayKind, Cell, Worksheet};
+use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -1164,6 +1164,19 @@ pub(crate) struct Evaluation {
     /// (`Model::spill_feeds_its_anchor`), or by the driver when anchors read
     /// each other's areas; the latter survive restarts within one evaluation.
     pub(crate) circular: HashSet<CellKey, KeyBuild>,
+    /// The anchors the driver marked circular before the pass started
+    /// (`RestartLog`). Only these are not run at all: a cell found on a loop
+    /// during the pass was running when it was found, and runs to its end,
+    /// as it does when the recursion unwinds and replays it, so the cells it
+    /// reads after that are evaluated in the same place whatever the depth.
+    pub(crate) known_circular: HashSet<CellKey, KeyBuild>,
+    /// Formulas whose evaluation met a loop in the current pass: every cell
+    /// on the stack when a loop was found, the formulas waiting for the ones
+    /// on it included. The stack holds the same cells whether or not the
+    /// recursion unwound on the way, so this is the same at every depth,
+    /// while the moment the loop is found is not. Shared work that read one
+    /// of them is not kept (`Model::shared_array_value`).
+    pub(crate) met_loop: HashSet<CellKey, KeyBuild>,
     /// What formulas saw at the positions they read in the current pass, and
     /// the root of the recursion the read was made in (the cell the driver was
     /// evaluating at the time), one record per kind.
@@ -1197,11 +1210,10 @@ pub(crate) struct Evaluation {
     /// to run when it started. They run once the roots have.
     pub(crate) pending: Vec<CellReferenceIndex>,
     /// In an evaluation of changed cells, every cell an array wrote or
-    /// cleared, with what it held before, first change first. If the pass is
-    /// abandoned they are put back, so that the full evaluation that follows
-    /// starts from the sheet as the edit left it: which array keeps contested
-    /// cells depends on what the sheet held.
-    pub(crate) array_writes: Vec<(CellKey, Option<Cell>)>,
+    /// cleared: they are among the cells the evaluation changed. If the pass
+    /// is abandoned nothing is put back, since the full evaluation that
+    /// follows starts from the inputs alone (`Model::start_from_inputs`).
+    pub(crate) array_writes: Vec<CellKey>,
     /// Cells changed since the last evaluation that the next evaluation of
     /// changed cells is not told about: those undo and redo wrote, and the
     /// formulas a structural edit found need to run again. Kept only while
@@ -1290,8 +1302,50 @@ fn default_max_depth() -> usize {
     DEFAULT_MAX_DEPTH
 }
 
+/// What a model's evaluation is told from outside: how deep it may recurse
+/// and what formulas may share. It is the only part of `Evaluation` a full
+/// evaluation keeps (`Evaluation::from_settings`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EvaluationSettings {
+    pub(crate) max_depth: usize,
+    pub(crate) max_stack: usize,
+    pub(crate) fewest_shared_cells: Option<i64>,
+    pub(crate) most_shared_bytes: usize,
+}
+
+impl Default for EvaluationSettings {
+    fn default() -> Self {
+        let shared = crate::shared_work::SharedWork::default();
+        EvaluationSettings {
+            max_depth: default_max_depth(),
+            max_stack: DEFAULT_MAX_STACK,
+            fewest_shared_cells: shared.fewest_cells,
+            most_shared_bytes: shared.most_bytes,
+        }
+    }
+}
+
 impl Default for Evaluation {
     fn default() -> Self {
+        Evaluation::from_settings(EvaluationSettings::default())
+    }
+}
+
+impl Evaluation {
+    /// The settings this evaluation was told (`EvaluationSettings`).
+    pub(crate) fn settings(&self) -> EvaluationSettings {
+        EvaluationSettings {
+            max_depth: self.max_depth,
+            max_stack: self.max_stack,
+            fewest_shared_cells: self.shared.fewest_cells,
+            most_shared_bytes: self.shared.most_bytes,
+        }
+    }
+
+    /// An evaluation that knows nothing but `settings`: no order, no record
+    /// of reads, no loop, no shared work, no journal. A full evaluation
+    /// starts from one (`Model::start_from_inputs`).
+    pub(crate) fn from_settings(settings: EvaluationSettings) -> Self {
         Evaluation {
             anchor_order: Vec::new(),
             contested: false,
@@ -1300,7 +1354,10 @@ impl Default for Evaluation {
             ran_ahead: HashSet::default(),
             ran_behind: HashSet::default(),
             names_running: Vec::new(),
-            shared: crate::shared_work::SharedWork::default(),
+            shared: crate::shared_work::SharedWork::with_settings(
+                settings.fewest_shared_cells,
+                settings.most_shared_bytes,
+            ),
             anchor_ranks: HashMap::default(),
             read_before: HashMap::default(),
             reached_by: HashMap::default(),
@@ -1308,6 +1365,8 @@ impl Default for Evaluation {
             stack: Vec::new(),
             root: None,
             circular: HashSet::default(),
+            known_circular: HashSet::default(),
+            met_loop: HashSet::default(),
             seen: HashMap::default(),
             seen_ranges: Vec::new(),
             used_areas: HashMap::new(),
@@ -1326,15 +1385,18 @@ impl Default for Evaluation {
             in_pass: false,
             restarts_in_last_evaluation: 0,
             depth: 0,
-            max_depth: default_max_depth(),
-            max_stack: DEFAULT_MAX_STACK,
+            max_depth: settings.max_depth,
+            max_stack: settings.max_stack,
             stack_base: 0,
             unwinding: false,
         }
     }
-}
 
-impl Evaluation {
+    /// Whether the pass is being abandoned or the recursion is unwinding:
+    /// nothing computed now is a value, and nothing read now is a read.
+    pub(crate) fn abandoning(&self) -> bool {
+        self.restart.is_some() || self.unwinding
+    }
     /// See `Model::record_seen`. Here so that a read can be put on record
     /// while the sheet it was made in is still borrowed.
     /// Keeps a lookup vector read in this pass for the next lookup over the
@@ -1349,7 +1411,7 @@ impl Evaluation {
     }
 
     pub(crate) fn record_seen(&mut self, position: CellReferenceIndex, seen: Seen) {
-        if !self.in_pass {
+        if !self.in_pass || self.abandoning() {
             return;
         }
         if let Some(root) = self.root {
@@ -1499,9 +1561,76 @@ impl<'a> Model<'a> {
             .collect();
     }
 
+    /// Puts the model where only its inputs say anything: the formulas,
+    /// values, defined names and sheets. Everything an evaluation computes
+    /// and a later one could read is dropped: the evaluation state goes back
+    /// to its settings alone (`Evaluation::from_settings`), every formula's
+    /// value is unevaluated, every dynamic anchor holds no area, and the
+    /// cells dynamic arrays spilled into, and spill cells whose array is
+    /// gone, are empty again. A CSE array keeps its area, which is an input,
+    /// and its cells, which its anchor writes before anyone reads them. LET
+    /// variables, LAMBDAs and links go too. A full evaluation starts here,
+    /// so it is a function of the inputs and of nothing an earlier
+    /// evaluation left.
+    pub(crate) fn start_from_inputs(&mut self) {
+        self.evaluation = Evaluation::from_settings(self.evaluation.settings());
+        self.clear_variable_stack();
+        self.clear_lambdas();
+        self.links.clear();
+        self.cf_cache.clear();
+        let sheets: Vec<u32> = self
+            .sheets_with_formulas()
+            .map(|(sheet, _)| sheet)
+            .collect();
+        for sheet in sheets {
+            let Ok(worksheet) = self.workbook.worksheet_mut(sheet) else {
+                continue;
+            };
+            let mut computed: Vec<(i32, i32)> = Vec::new();
+            let mut spilled: Vec<(i32, i32, (i32, i32))> = Vec::new();
+            for (row, column, cell) in worksheet.sheet_data.cells() {
+                match &*cell {
+                    Cell::CellFormula { .. } | Cell::ArrayFormula { .. } => {
+                        computed.push((row, column))
+                    }
+                    Cell::SpillCell { a, .. } => spilled.push((row, column, *a)),
+                    _ => {}
+                }
+            }
+            let empty: Vec<(i32, i32)> = spilled
+                .into_iter()
+                .filter(|(_, _, (anchor_row, anchor_column))| {
+                    !matches!(
+                        worksheet.cell(*anchor_row, *anchor_column).as_deref(),
+                        Some(Cell::ArrayFormula {
+                            kind: ArrayKind::Cse,
+                            ..
+                        })
+                    )
+                })
+                .map(|(row, column, _)| (row, column))
+                .collect();
+            for (row, column) in computed {
+                match worksheet.cell_mut(row, column) {
+                    Some(Cell::CellFormula { v, .. }) => *v = FormulaValue::Unevaluated,
+                    Some(Cell::ArrayFormula { r, kind, v, .. }) => {
+                        if matches!(kind, ArrayKind::Dynamic) {
+                            *r = (1, 1);
+                        }
+                        *v = FormulaValue::Unevaluated;
+                    }
+                    _ => {}
+                }
+            }
+            for (row, column) in empty {
+                let _ = worksheet.cell_clear_contents(row, column);
+            }
+        }
+    }
+
     /// Evaluates every formula in the workbook.
     ///
-    /// Every dynamic array's spill cells are removed first, so every
+    /// It starts from the inputs alone (`start_from_inputs`), so every
     /// evaluation starts from the same sheet: the formulas and values, with
     /// no array holding any cell. Then passes run from natural
     /// `(sheet, row, column)` order until one completes without a restart.
@@ -1524,6 +1653,7 @@ impl<'a> Model<'a> {
     /// order an earlier evaluation learned would save its restarts, but a
     /// loop found from natural order need not be found from it.
     pub fn evaluate(&mut self) {
+        self.start_from_inputs();
         let mut listed = self.dynamic_anchors_in_natural_order();
         let mut restarts = 0;
         loop {
@@ -1705,16 +1835,11 @@ impl<'a> Model<'a> {
         let roots: Vec<CellReferenceIndex> = anchors.into_iter().chain(formulas).collect();
         self.evaluation.array_writes.clear();
         if self.run_pass_over(roots, Some(again)).is_some() {
-            self.undo_array_writes();
             self.evaluate();
             return None;
         }
         let mut touched: Vec<CellKey> = self.evaluation.cells.keys().copied().collect();
-        touched.extend(
-            std::mem::take(&mut self.evaluation.array_writes)
-                .into_iter()
-                .map(|(cell, _)| cell),
-        );
+        touched.extend(std::mem::take(&mut self.evaluation.array_writes));
         touched.sort_unstable();
         touched.dedup();
         for kept in &mut self.evaluation.kept_sheets {
@@ -1799,36 +1924,13 @@ impl<'a> Model<'a> {
         (ahead, behind)
     }
 
-    /// Puts back what arrays wrote in an abandoned evaluation of changed
-    /// cells, last change first (`array_writes`).
-    fn undo_array_writes(&mut self) {
-        let writes = std::mem::take(&mut self.evaluation.array_writes);
-        for ((sheet, row, column), before) in writes.into_iter().rev() {
-            let Ok(worksheet) = self.workbook.worksheet_mut(sheet) else {
-                continue;
-            };
-            let _ = match before {
-                Some(cell) => worksheet.update_cell(row, column, cell),
-                None => worksheet.cell_clear_contents(row, column),
-            };
-        }
-    }
-
-    /// In an evaluation of changed cells, notes what a cell held before an
-    /// array writes or clears it (`array_writes`).
+    /// In an evaluation of changed cells, notes a cell an array writes or
+    /// clears (`array_writes`).
     pub(crate) fn note_array_write(&mut self, sheet: u32, row: i32, column: i32) {
         if self.evaluation.only.is_none() || !self.evaluation.in_pass {
             return;
         }
-        let before = self
-            .workbook
-            .worksheet(sheet)
-            .ok()
-            .and_then(|worksheet| worksheet.cell(row, column))
-            .map(|cell| cell.into_owned());
-        self.evaluation
-            .array_writes
-            .push(((sheet, row, column), before));
+        self.evaluation.array_writes.push((sheet, row, column));
     }
 
     /// Abandons the pass on behalf of the dynamic anchor at `anchor`, which
@@ -2303,6 +2405,7 @@ impl<'a> Model<'a> {
     /// the reason the pass had to be abandoned, if any.
     fn run_pass(&mut self, circular_anchors: &[CellKey]) -> Option<Restart> {
         self.evaluation.circular = circular_anchors.iter().copied().collect();
+        self.evaluation.known_circular = self.evaluation.circular.clone();
         self.evaluation.contested = false;
         self.evaluation.dependencies.clear();
         self.evaluation.reached_by.clear();
@@ -2324,9 +2427,11 @@ impl<'a> Model<'a> {
     ) -> Option<Restart> {
         if only.is_some() {
             self.evaluation.circular.clear();
+            self.evaluation.known_circular.clear();
         }
         let state = &mut self.evaluation;
         state.shared.clear();
+        state.met_loop.clear();
         state.cells.clear();
         state.stack.clear();
         state.seen.clear();
@@ -2645,7 +2750,7 @@ impl<'a> Model<'a> {
             self.links.remove(&key);
         }
         self.evaluation.depth += 1;
-        let result = if self.evaluation.circular.contains(&key) {
+        let result = if self.evaluation.known_circular.contains(&key) {
             // Known to be on a loop, the formula is not run: what it read on
             // its way into the loop stays on record.
             circular_reference(cell_reference)
@@ -2762,12 +2867,13 @@ impl<'a> Model<'a> {
         for cell in &self.evaluation.stack[start..] {
             self.evaluation.circular.insert(key(*cell));
         }
+        self.note_loop_met();
     }
 
     /// The formula on whose behalf a read is being made now, if a pass is
     /// running one.
     fn reader(&self) -> Option<CellKey> {
-        if !self.evaluation.in_pass {
+        if !self.evaluation.in_pass || self.evaluation.abandoning() {
             return None;
         }
         self.evaluation.stack.last().map(|cell| key(*cell))
@@ -2812,7 +2918,11 @@ impl<'a> Model<'a> {
         row2: i32,
         column2: i32,
     ) {
-        if !self.evaluation.in_pass || row1 > row2 || column1 > column2 {
+        if !self.evaluation.in_pass
+            || self.evaluation.abandoning()
+            || row1 > row2
+            || column1 > column2
+        {
             return;
         }
         if let Some(root) = self.evaluation.root {
@@ -2858,38 +2968,40 @@ impl<'a> Model<'a> {
         Ok((last_row, last_column))
     }
 
-    /// The last row and the last column of the sheet's used area. Finding it
-    /// walks every cell of the sheet. Inside a pass it is found once and kept,
-    /// and every cell the pass writes, an array formula's or a spill's, is
-    /// added to it (`note_cells_written`). A cell the pass removes is not
-    /// taken away: an area that is too large only makes a walk visit cells
-    /// that are empty. Outside a pass it is found every time.
+    /// The last row and the last column of the sheet's used area, the cells
+    /// that hold something (`content_extent`). Finding it walks every cell of
+    /// the sheet. Inside a pass it is found once and kept, and every cell the
+    /// pass writes, an array formula's or a spill's, is added to it
+    /// (`note_cells_written`). A cell the pass removes is not taken away: an
+    /// area that is too large only makes a walk visit cells that are empty.
+    /// Outside a pass, and while the pass is abandoned or the recursion
+    /// unwinds, it is found every time.
     pub(crate) fn used_area(&mut self, sheet: u32) -> Result<(i32, i32), String> {
-        if self.evaluation.in_pass {
+        let keep = self.evaluation.in_pass && !self.evaluation.abandoning();
+        if keep {
             if let Some(&area) = self.evaluation.used_areas.get(&sheet) {
                 return Ok(area);
             }
         }
-        let dimension = self
-            .workbook
-            .worksheet(sheet)
-            .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?
-            .dimension();
-        let area = (dimension.max_row, dimension.max_column);
-        if self.evaluation.in_pass {
+        let area = content_extent(
+            self.workbook
+                .worksheet(sheet)
+                .map_err(|_| format!("Invalid worksheet index: '{sheet}'"))?,
+        );
+        if keep {
             self.evaluation.used_areas.insert(sheet, area);
         }
         Ok(area)
     }
 
-    /// Whether `area` reaches every cell of the sheet. Checked for every used
-    /// area kept when a pass ends, rather than each time one is used, since
-    /// finding out walks every cell of the sheet.
+    /// Whether `area` reaches every cell of the sheet that holds something.
+    /// Checked for every used area kept when a pass ends, rather than each
+    /// time one is used, since finding out walks every cell of the sheet.
     fn used_area_covers(&self, sheet: u32, (max_row, max_column): (i32, i32)) -> bool {
         match self.workbook.worksheet(sheet) {
             Ok(worksheet) => {
-                let dimension = worksheet.dimension();
-                dimension.max_row <= max_row && dimension.max_column <= max_column
+                let (last_row, last_column) = content_extent(worksheet);
+                last_row <= max_row && last_column <= max_column
             }
             Err(_) => true,
         }
@@ -3030,9 +3142,39 @@ impl<'a> Model<'a> {
             self.evaluation.restart = Some(Restart::PartialPass(anchor));
         } else {
             self.evaluation.circular.insert(key(anchor));
+            self.note_loop_met();
         }
         true
     }
+
+    /// Notes that the formulas on the stack met a loop (`met_loop`), and
+    /// that the shared work in progress belongs to its formula alone.
+    fn note_loop_met(&mut self) {
+        let stack: Vec<CellKey> = self
+            .evaluation
+            .stack
+            .iter()
+            .map(|cell| key(*cell))
+            .collect();
+        self.evaluation.met_loop.extend(stack);
+        self.evaluation.shared.make_own();
+    }
+}
+
+/// The last row and the last column of the cells of `worksheet` that hold
+/// something, `(1, 1)` for a sheet with none. An empty cell, the place a
+/// spill or a cleared value left, or one that only carries a style, does not
+/// count: a formula reads it as it reads no cell at all, so where formulas
+/// stop walking a whole column depends on what the cells hold and not on
+/// what they held once.
+fn content_extent(worksheet: &Worksheet) -> (i32, i32) {
+    let mut last = (1, 1);
+    for (row, column, cell) in worksheet.sheet_data.cells() {
+        if !matches!(*cell, Cell::EmptyCell { .. }) {
+            last = (last.0.max(row), last.1.max(column));
+        }
+    }
+    last
 }
 
 pub(crate) fn circular_reference(cell_reference: CellReferenceIndex) -> CalcResult {
