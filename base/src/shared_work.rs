@@ -8,11 +8,15 @@
 //! pass computes it and the others take it (`Model::shared_array_value`).
 //!
 //! An expression is shared under a key that spells it out with every
-//! variable it uses replaced by its value: a range by its corners, a number
-//! or a text by itself, a LAMBDA by its parameters and body, an array that an
-//! earlier binding took from this store by that binding's key. LET and LAMBDA
-//! give their variables new numbers each time they run, so expressions are
-//! compared by what they say, not by where they are. An expression that
+//! variable it uses replaced by what it reads at that point. A variable the
+//! expression binds itself, a LET name or a LAMBDA parameter, is spelled as
+//! the binding it resolves to, found the way the evaluation finds it: a LET
+//! value sees the names bound before it, not its own, and the body sees them
+//! all. Any other variable is spelled by its value: a range by its corners, a
+//! number or a text by itself, a LAMBDA by its parameters and body, an array
+//! that an earlier binding took from this store by that binding's key. LET
+//! and LAMBDA give their variables new numbers each time they run, so
+//! expressions are compared by what they say, not by where they are. An expression that
 //! names a cell relative to the formula, asks where it is (`ROW`, `CELL`,
 //! `INDIRECT` and the like), changes on its own (`RAND`, `NOW`), uses a
 //! defined name or a table, or reads no cell at all is not shared.
@@ -281,7 +285,10 @@ struct Spelling<'m, 'a> {
     model: &'m Model<'a>,
     out: String,
     cells: i64,
-    /// Names bound inside the expression: LAMBDA parameters and LET names.
+    /// The bindings in scope that the expression made itself, LAMBDA
+    /// parameters and LET names, innermost last. A name the expression binds
+    /// is spelled as its place here, so two expressions that differ only in
+    /// what they call their own variables are the same.
     local: Vec<String>,
     lambdas: HashSet<usize>,
 }
@@ -330,17 +337,21 @@ impl Spelling<'_, '_> {
                 if *kind == Function::Let {
                     let declared = args.len().saturating_sub(1) / 2;
                     let before = self.local.len();
+                    let mut declaring: Option<&str> = None;
                     for (index, arg) in args.iter().enumerate() {
                         match arg {
                             NamedVariableKind { name, .. }
                                 if index % 2 == 0 && index / 2 < declared =>
                             {
-                                self.local.push(name.to_lowercase());
-                                write!(self.out, "D{}:{name},", name.len()).ok()?;
+                                declaring = Some(name);
+                                self.out.push_str("D,");
                             }
                             arg => {
                                 self.node(arg)?;
                                 self.out.push(',');
+                                if let Some(name) = declaring.take() {
+                                    self.local.push(name.to_owned());
+                                }
                             }
                         }
                     }
@@ -406,18 +417,13 @@ impl Spelling<'_, '_> {
         }
     }
 
-    /// A parameter of a LAMBDA, which the body binds: by name and by whether
-    /// a call may leave it out.
+    /// A parameter of a LAMBDA, which the body binds: by whether a call may
+    /// leave it out. The body spells it by its place (`variable`).
     fn parameter(&mut self, parameter: &NamedVariable) -> Option<()> {
-        self.local.push(parameter.name.to_lowercase());
-        let optional = if parameter.is_optional { "?" } else { "" };
-        write!(
-            self.out,
-            "{}:{}{optional},",
-            parameter.name.len(),
-            parameter.name
-        )
-        .ok()
+        self.local.push(parameter.name.clone());
+        self.out
+            .push_str(if parameter.is_optional { "P?," } else { "P," });
+        Some(())
     }
 
     fn pair(&mut self, operator: &str, left: &Node, right: &Node) -> Option<()> {
@@ -429,13 +435,19 @@ impl Spelling<'_, '_> {
         Some(())
     }
 
-    /// A variable: by name when the expression binds it, else by its value.
+    /// A variable, as the binding it reads. One that already has a number
+    /// was bound outside the expression, by a LET or a LAMBDA call that
+    /// enclosed it and gave the number to every use of the name it did not
+    /// shadow: it is spelled by its value. One without is bound inside the
+    /// expression, to the innermost binding of its exact name in scope,
+    /// which is how the evaluation will number it: it is spelled by that
+    /// binding's place. A name bound nowhere is not shared.
     fn variable(&mut self, name: &str, id: Option<u32>) -> Option<()> {
-        let lower = name.to_lowercase();
-        if self.local.contains(&lower) {
-            return write!(self.out, "V{}:{lower}", lower.len()).ok();
-        }
-        let id = id? as usize;
+        let Some(id) = id else {
+            let place = self.local.iter().rposition(|bound| bound == name)?;
+            return write!(self.out, "V{place}").ok();
+        };
+        let id = id as usize;
         if let Some(bound) = self.model.evaluation.shared.bound.get(&id) {
             return write!(self.out, "K{}:{bound}", bound.len()).ok();
         }
