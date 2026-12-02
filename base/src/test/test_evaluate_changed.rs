@@ -2940,6 +2940,36 @@ fn a_lambda_whose_parameter_may_be_left_out_is_not_shared_with_one_whose_must_no
 }
 
 #[test]
+fn a_formula_that_takes_a_shared_array_keeps_the_record_it_would_have_made() {
+    let mut model = new_empty_model();
+    for row in 1..=100 {
+        model._set(&format!("A{row}"), &row.to_string());
+        model._set(&format!("B{row}"), &(row % 7).to_string());
+        model._set(&format!("C{row}"), &(row % 3).to_string());
+    }
+    for row in 1..=3 {
+        model._set(&format!("D{row}"), &(row - 1).to_string());
+        model._set(
+            &format!("E{row}"),
+            &format!("=SUM(FILTER($A$1:$A$100*$B$1:$B$100,$C$1:$C$100=D{row},0))"),
+        );
+    }
+    model.evaluate();
+    assert!(model.evaluation.shared.taken >= 2);
+    let mut unshared = reloaded_unshared(&model);
+    unshared.evaluate();
+    assert_eq!(contents(&unshared), contents(&model));
+    for row in 1..=3 {
+        let formula = (0, row, 5);
+        assert_eq!(
+            model.evaluation.dependencies.single_cells_read(formula),
+            unshared.evaluation.dependencies.single_cells_read(formula),
+            "E{row}"
+        );
+    }
+}
+
+#[test]
 fn a_store_that_would_pass_its_size_keeps_no_more_and_changes_no_result() {
     let mut model = rows_filtering_shared_columns();
     let shared = contents(&model);
