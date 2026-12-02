@@ -69,12 +69,21 @@ const UNSHARED: [Function; 15] = [
 /// 256, while 1,024 lost 12,160 of its 19,509 takes.
 const FEWEST_SHARED_CELLS: i64 = 1;
 
-/// The most bytes the store of one pass holds, counted by `stored_bytes`:
-/// the elements of each array with their text, the key, and the record of
-/// what was read. A workbook with many different shared expressions would
-/// otherwise keep every one of them until the pass ends. Past it an array is
-/// computed and not kept, as with no sharing.
+/// The most bytes the store of one pass holds, counted by `stored_bytes` and
+/// `bound_bytes`: the elements of each array with their text, the key, the
+/// record of what was read, the copies of the key kept for LET bindings and
+/// the slots of the tables that hold them. A workbook with many different
+/// shared expressions would otherwise keep every one of them until the pass
+/// ends. Past it an array is computed and not kept, as with no sharing.
 const MOST_SHARED_BYTES: usize = 64 << 20;
+
+/// The bytes a hash table holds for each entry whose key and value take
+/// `entry` bytes: four slots of the entry and its control byte. A table
+/// starts with four slots and doubles once it is seven eighths full, so it
+/// never has more than four slots for each entry it holds.
+fn table_slot_bytes(entry: usize) -> usize {
+    4 * (entry + 1)
+}
 
 /// What the first formula that computed a shared array put on record.
 #[derive(Default, Clone)]
@@ -136,6 +145,26 @@ impl Default for SharedWork {
 }
 
 impl SharedWork {
+    /// An empty store that shares expressions reading `fewest_cells` cells
+    /// or more, none if `None`, and holds at most `most_bytes`.
+    pub(crate) fn with_settings(fewest_cells: Option<i64>, most_bytes: usize) -> Self {
+        SharedWork {
+            fewest_cells,
+            most_bytes,
+            ..SharedWork::default()
+        }
+    }
+
+    /// Keeps that the LET variable numbered `binding` took its array from
+    /// the store under `key`, and charges the copy of the key until the
+    /// variable goes (`unbind`).
+    fn bind(&mut self, binding: usize, key: &str) {
+        self.bytes += bound_bytes(key);
+        if let Some(earlier) = self.bound.insert(binding, key.to_owned()) {
+            self.bytes -= bound_bytes(&earlier);
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         #[cfg(test)]
         let last_pass = if self.arrays.is_empty() {
@@ -231,7 +260,9 @@ impl SharedWork {
     /// Forgets that the LET variable numbered `id` took its array from the
     /// store: the number is given to another variable next.
     pub(crate) fn unbind(&mut self, id: usize) {
-        self.bound.remove(&id);
+        if let Some(key) = self.bound.remove(&id) {
+            self.bytes -= bound_bytes(&key);
+        }
     }
 
     /// Marks every capture in progress as belonging to its formula alone.
@@ -454,25 +485,35 @@ impl Spelling<'_, '_> {
 }
 
 /// What keeping `array` under `key`, with `record`, costs the store, in
-/// bytes.
+/// bytes: what the allocations hold, with every buffer at its capacity, and
+/// the entry's slots in the table. `record` is compacted before it is kept,
+/// so its capacity is its length.
 fn stored_bytes(key: &str, array: &[Vec<ArrayNode>], record: &Capture) -> usize {
     let elements: usize = array
         .iter()
-        .flatten()
-        .map(|element| {
-            std::mem::size_of::<ArrayNode>()
-                + match element {
-                    ArrayNode::String(text) => text.len(),
-                    _ => 0,
-                }
+        .map(|row| {
+            row.capacity() * std::mem::size_of::<ArrayNode>()
+                + row
+                    .iter()
+                    .map(|element| match element {
+                        ArrayNode::String(text) => text.capacity(),
+                        _ => 0,
+                    })
+                    .sum::<usize>()
         })
         .sum();
     elements
         + std::mem::size_of_val(array)
         + key.len()
-        + record.cells.len() * std::mem::size_of::<CellKey>()
-        + record.areas.len() * std::mem::size_of::<Area>()
-        + record.empty.len() * std::mem::size_of::<(u32, i32, i32, i32, i32)>()
+        + record.cells.capacity() * std::mem::size_of::<CellKey>()
+        + record.areas.capacity() * std::mem::size_of::<Area>()
+        + record.empty.capacity() * std::mem::size_of::<(u32, i32, i32, i32, i32)>()
+        + table_slot_bytes(std::mem::size_of::<(String, Shared)>())
+}
+
+/// What keeping a copy of `key` for a LET binding costs the store, in bytes.
+fn bound_bytes(key: &str) -> usize {
+    key.len() + table_slot_bytes(std::mem::size_of::<(usize, String)>())
 }
 
 impl Model<'_> {
@@ -517,7 +558,8 @@ impl Model<'_> {
         binding: Option<usize>,
     ) -> Option<CalcResult> {
         let reader = self.evaluation.stack.last().map(|cell| key(*cell))?;
-        let shared_key = self.shared_key(node)?;
+        let mut shared_key = self.shared_key(node)?;
+        shared_key.shrink_to_fit();
         if let Some(shared) = self.evaluation.shared.arrays.get(&shared_key) {
             let array = shared.array.clone();
             let record = shared.record.clone();
@@ -534,7 +576,7 @@ impl Model<'_> {
             }
             self.evaluation.shared.taken += 1;
             if let Some(binding) = binding {
-                self.evaluation.shared.bound.insert(binding, shared_key);
+                self.evaluation.shared.bind(binding, &shared_key);
             }
             return Some(CalcResult::Array(array));
         }
@@ -558,13 +600,11 @@ impl Model<'_> {
             && self.evaluation.circular.len() == circular;
         if let (true, CalcResult::Array(array)) = (kept, &value) {
             let bytes = stored_bytes(&shared_key, array, &record);
-            if self.evaluation.shared.bytes + bytes <= self.evaluation.shared.most_bytes {
+            let bound = binding.map_or(0, |_| bound_bytes(&shared_key));
+            if self.evaluation.shared.bytes + bytes + bound <= self.evaluation.shared.most_bytes {
                 self.evaluation.shared.bytes += bytes;
                 if let Some(binding) = binding {
-                    self.evaluation
-                        .shared
-                        .bound
-                        .insert(binding, shared_key.clone());
+                    self.evaluation.shared.bind(binding, &shared_key);
                 }
                 self.evaluation.shared.arrays.insert(
                     shared_key,
