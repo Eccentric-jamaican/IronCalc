@@ -1838,6 +1838,10 @@ impl<'a> Model<'a> {
             self.evaluate();
             return None;
         }
+        if self.spills_feed_anchors() {
+            self.evaluate();
+            return None;
+        }
         let mut touched: Vec<CellKey> = self.evaluation.cells.keys().copied().collect();
         touched.extend(std::mem::take(&mut self.evaluation.array_writes));
         touched.sort_unstable();
@@ -1863,6 +1867,26 @@ impl<'a> Model<'a> {
                 .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
                 .collect(),
         )
+    }
+
+    /// After an evaluation of changed cells ran every formula it had to,
+    /// whether an array that ran reads a cell of its own spill, directly or
+    /// through other formulas, by the record of reads: a loop a full
+    /// evaluation finds when the array commits (`spill_feeds_its_anchor`).
+    /// Now the record is whole again: the formulas that ran hold what they
+    /// read now, the others what they read in the last full evaluation,
+    /// which is what they would read again. An array that did not run reads
+    /// nothing that changed, and a loop the edit made goes through a formula
+    /// that changed, which every array on it reads.
+    fn spills_feed_anchors(&self) -> bool {
+        let dependencies = &self.evaluation.dependencies;
+        self.evaluation.cells.keys().any(|anchor| {
+            let Some(output) = dependencies.output(*anchor) else {
+                return false;
+            };
+            let spill = spill_rectangles(*anchor, output.row2, output.column2);
+            !spill.is_empty() && dependencies.reaches(spill, *anchor)
+        })
     }
 
     /// The pairs of arrays whose order the last full evaluation learned from
@@ -3071,36 +3095,37 @@ impl<'a> Model<'a> {
     }
 
     /// Whether the dynamic anchor at `anchor`, about to spill over `writes`,
-    /// depends on one of them: its formula read it, or read a formula that
-    /// did, and so on (`Dependencies::reaches`). Its inputs then depend on its
-    /// own output, a loop, whichever formula read the cell first and whether
-    /// those formulas ran inside the anchor or before it, as their own roots.
-    /// So it is when a read made on the anchor's own behalf found one of them
-    /// empty, through whatever it read.
+    /// depends on one of them: a read made on its own behalf found one
+    /// empty, or the record of reads says its formula read one, or read a
+    /// formula that did, and so on (`Dependencies::reaches`). Its inputs then
+    /// depend on its own output, a loop. The record keeps every range a
+    /// formula read whole, however far a function walked it: a `SUM` that
+    /// stops at an error has still read its column, so the verdict does not
+    /// depend on which cells happened to be walked, which differs with the
+    /// used area an evaluation finds.
     ///
-    /// Asked before other arrays' spills block the anchor (`blocked_by_spills`),
-    /// so that the verdict does not depend on whether one holds a cell of the
-    /// area, which only some evaluations start with. In a full evaluation the
-    /// cells looked for are those read empty in this pass, and the anchor is
-    /// circular for the rest of the pass and stores `#CIRC!` instead of
-    /// spilling. Its reads stay on record, so an array that writes what it
-    /// read later in the pass restarts it, with that array first: the cell
-    /// was empty only because the array had not run yet. Marked for the whole
-    /// evaluation instead, the anchor would stay circular although in the
-    /// order the restarts arrive at it reads that array's spill and is blocked
-    /// by it, and the next evaluation, which starts with the spill in place,
-    /// would say `#SPILL!`.
+    /// A cell another array's spill holds (`held`) is not looked for in a
+    /// full evaluation: the anchor is blocked there and never writes it, so
+    /// reading it is no loop. A full evaluation starts with no array holding
+    /// a cell, so whoever holds one took it earlier in the same pass. Asked
+    /// before those spills block the anchor; a fed anchor is circular for
+    /// the rest of the pass and stores `#CIRC!` instead of spilling. Its reads stay on record, so an array that writes
+    /// what it read later in the pass restarts it, with that array first: the
+    /// cell was empty only because the array had not run yet. Marked for the
+    /// whole evaluation instead, the anchor would stay circular although in
+    /// the order the restarts arrive at it reads that array's spill and is
+    /// blocked by it.
     ///
     /// In an evaluation of changed cells, a loop is left to a full evaluation
-    /// (`Restart::PartialPass`). The formulas that did not run again read
-    /// nothing in this pass, so an anchor that other arrays' spills block
-    /// looks for every cell of its area in the record of reads. One that is
-    /// not blocked writes, and `follow_spill` finds the readers.
+    /// (`Restart::PartialPass`). Only a read made on the anchor's own behalf
+    /// counts here: a formula set to run again has no record until it runs,
+    /// and it may run after the anchor, as a new array does. The record is
+    /// followed once the pass has run every formula (`spills_feed_anchors`).
     pub(crate) fn spill_feeds_its_anchor(
         &mut self,
         anchor: CellReferenceIndex,
         writes: &[CellKey],
-        blocked_by_spills: bool,
+        held: &[CellReferenceIndex],
     ) -> bool {
         if !self.evaluation.in_pass {
             return false;
@@ -3108,36 +3133,26 @@ impl<'a> Model<'a> {
         let incremental = self.evaluation.only.is_some();
         let seen = &self.evaluation.seen;
         let ranges = &self.evaluation.seen_ranges;
-        let mut on_its_behalf = false;
-        let mut candidates: Vec<Area> = Vec::new();
-        for position in writes {
-            let mut roots = seen
-                .get(position)
-                .and_then(|record| record.empty)
-                .into_iter()
-                .chain(
-                    ranges
-                        .iter()
-                        .filter(|range| range.contains(*position))
-                        .map(|range| range.root),
-                )
-                .peekable();
-            if roots.peek().is_some() || (incremental && blocked_by_spills) {
-                candidates.push(Area::cell(*position));
-            }
-            if roots.any(|root| root == anchor) {
-                on_its_behalf = true;
-                break;
-            }
-        }
-        let look_up = !incremental || blocked_by_spills;
+        let on_its_behalf = writes.iter().any(|position| {
+            seen.get(position).and_then(|record| record.empty) == Some(anchor)
+                || ranges
+                    .iter()
+                    .any(|range| range.root == anchor && range.contains(*position))
+        });
+        let spill: Vec<Area> = if held.is_empty() {
+            spill_areas(anchor, writes)
+        } else {
+            let held: Vec<CellKey> = held.iter().map(|cell| key(*cell)).collect();
+            writes
+                .iter()
+                .filter(|cell| !held.contains(cell))
+                .map(|cell| Area::cell(*cell))
+                .collect()
+        };
         let fed = on_its_behalf
-            || (look_up
-                && !candidates.is_empty()
-                && self
-                    .evaluation
-                    .dependencies
-                    .reaches(candidates, key(anchor)));
+            || (!incremental
+                && !spill.is_empty()
+                && self.evaluation.dependencies.reaches(spill, key(anchor)));
         if !fed {
             return false;
         }
@@ -3178,6 +3193,44 @@ fn content_extent(worksheet: &Worksheet) -> (i32, i32) {
         }
     }
     last
+}
+
+/// The cells `writes` an anchor spills over, its own cell left out, as at
+/// most two rectangles (`spill_rectangles`).
+fn spill_areas(anchor: CellReferenceIndex, writes: &[CellKey]) -> Vec<Area> {
+    let (Some(last_row), Some(last_column)) = (
+        writes.iter().map(|(_, row, _)| *row).max(),
+        writes.iter().map(|(_, _, column)| *column).max(),
+    ) else {
+        return Vec::new();
+    };
+    spill_rectangles(key(anchor), last_row, last_column)
+}
+
+/// The spill of the anchor at `(sheet, row, column)` that reaches down to
+/// `last_row` and right to `last_column`, its own cell left out: the rest of
+/// its row and the rows below it.
+fn spill_rectangles((sheet, row, column): CellKey, last_row: i32, last_column: i32) -> Vec<Area> {
+    let mut areas = Vec::new();
+    if last_column > column {
+        areas.push(Area {
+            sheet,
+            row1: row,
+            column1: column + 1,
+            row2: row,
+            column2: last_column,
+        });
+    }
+    if last_row > row {
+        areas.push(Area {
+            sheet,
+            row1: row + 1,
+            column1: column,
+            row2: last_row,
+            column2: last_column,
+        });
+    }
+    areas
 }
 
 pub(crate) fn circular_reference(cell_reference: CellReferenceIndex) -> CalcResult {

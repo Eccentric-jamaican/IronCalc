@@ -1371,7 +1371,7 @@ impl<'a> Model<'a> {
         // on the order they ran in. Cells no array can give up block it for
         // good, and then it never writes what it read.
         if !blocked_for_good
-            && self.spill_feeds_its_anchor(anchor, &writes, !occupied_by_other_spills.is_empty())
+            && self.spill_feeds_its_anchor(anchor, &writes, &occupied_by_other_spills)
         {
             if self.evaluation.restart.is_some() {
                 return Ok(None);
