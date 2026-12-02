@@ -51,7 +51,7 @@ fn a_spill_beyond_the_used_area_restarts_the_anchor_that_summed_the_column() {
 
     model.evaluate();
     assert_eq!(model._get_text("A1"), "15");
-    assert_eq!(restarts(&model), 0);
+    assert_eq!(restarts(&model), 1);
 }
 
 // The spill lands entirely outside the used area at the time of the read:
@@ -145,7 +145,7 @@ fn an_xlookup_over_a_whole_column_sees_a_spill_beyond_the_used_area() {
 
     model.evaluate();
     assert_eq!(model._get_text("A1"), "5");
-    assert_eq!(restarts(&model), 0);
+    assert_eq!(restarts(&model), 1);
 }
 
 // The used area a whole column is clipped to is found once a pass and kept

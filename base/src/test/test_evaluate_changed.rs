@@ -674,27 +674,17 @@ fn input(random: &mut Random, mode: Mode) -> String {
 /// Whether a history compares evaluating with work shared between formulas
 /// against evaluating without (`Sharing::Compared`): its formulas then
 /// include expressions that formulas share, and its models share whatever
-/// they can, ranges of a single cell included. Its models unwind the
-/// recursion after as many formulas as usual but never for the stack it
-/// uses (`UNBOUNDED_STACK`): taking a shared array uses less stack than
-/// computing it, and which cells of a loop store `#CIRC!` depends on where
-/// the recursion unwinds, with sharing or without.
+/// they can, ranges of a single cell included.
 #[derive(Clone, Copy, PartialEq)]
 enum Sharing {
     Usual,
     Compared,
 }
 
-/// The stack the models of `Sharing::Compared` may use, in bytes: more than
-/// the histories need, run on a thread with `COMPARED_THREAD_STACK`.
-const UNBOUNDED_STACK: usize = 1 << 40;
-const COMPARED_THREAD_STACK: usize = 256 << 20;
-
 /// Has `model` share whatever it can under `Sharing::Compared`.
 fn share(model: &mut Model, sharing: Sharing) {
     if sharing == Sharing::Compared {
         model.evaluation.shared.fewest_cells = Some(1);
-        model.set_max_evaluation_stack(UNBOUNDED_STACK);
     }
 }
 
@@ -702,9 +692,18 @@ fn share(model: &mut Model, sharing: Sharing) {
 fn reloaded_unshared(model: &Model) -> Model<'static> {
     let mut unshared = reloaded(model);
     unshared.evaluation.shared.fewest_cells = None;
-    unshared.set_max_evaluation_stack(model.get_max_evaluation_stack());
     unshared
 }
+
+/// The recursion limit a history gives the model it evaluates from storage,
+/// from 1 to 8 formulas: the other models keep the usual one, and all of
+/// them must agree, so where the recursion unwinds changes nothing.
+fn shallow(model: &mut Model, seed: u64) {
+    model.set_max_evaluation_depth(1 + (seed % 8) as usize);
+}
+
+/// The stack of the threads that run models with no recursion limit at all.
+const UNBOUNDED_THREAD_STACK: usize = 256 << 20;
 
 /// Absolute ranges of one column of the cells the histories use, on the
 /// formula's sheet or on `Sheet2`, and of the same rows in another column.
@@ -726,7 +725,7 @@ fn shareable(random: &mut Random) -> String {
     let (x, y) = absolute_ranges(random);
     let r = reference(random);
     let k = random.below(6);
-    match random.below(16) {
+    match random.below(22) {
         0 => format!("=SUM(FILTER({x}+0,{y}>{k},0))"),
         1 => format!("=SUM(FILTER({x}*2,{y}<>\"\",0))"),
         2 => format!("=LET(v,{x}*1,SUM(IFERROR(v,0)))"),
@@ -750,7 +749,17 @@ fn shareable(random: &mut Random) -> String {
         12 => format!("=SUM(IFERROR(FILTER(1/{x},{y}<>\"\",0),100))"),
         13 => format!("=LET(e,1/{r},SUM(FILTER(IFERROR({x}/e,{x}),{y}>0,0)))"),
         14 => format!("=FILTER({x}*1,{y}>{k},\"none\")"),
-        _ => format!("=SUM(FILTER(LAMBDA(a,a+{k})({x}),ISNUMBER({y}),0))"),
+        15 => format!("=SUM(FILTER(LAMBDA(a,a+{k})({x}),ISNUMBER({y}),0))"),
+        16 => format!("=LET(k,{k},SUM(FILTER(LET(k,k+1,{x}*k),{y}<>\"\",0)))"),
+        17 => format!("=LET(k,{r},SUM(IFERROR(FILTER(LET(k,k*2,j,k+1,{x}*j),{y}>0,0),0)))"),
+        18 => format!(
+            "=LET(f,LAMBDA(k,{x}*k),k,{k},SUM(IFERROR(FILTER(f(k+1),{y}>0,0),0)))"
+        ),
+        19 => format!("=LET(k,{k},SUM(IFERROR(FILTER(LAMBDA(k,{x}+k)(k*3),{y}>0,0),0)))"),
+        20 => format!("=LET(a,{x},SUM(IFERROR(FILTER(LET(a,a*{k},b,a+1,b),{y}>0,0),0)))"),
+        _ => format!(
+            "=LET(a,{k},b,LET(a,a+1,a*2),SUM(IFERROR(FILTER(LET(b,b+a,{x}*b),{y}<>0,0),0)))"
+        ),
     }
 }
 
@@ -881,6 +890,7 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
         }
         let mut cold = reloaded(&changed_only);
         share(&mut cold, sharing);
+        shallow(&mut cold, seed);
         let mut changed = Vec::new();
         for _ in 0..1 + random.below(2) {
             let sheet = random.below(SHEETS.len()) as u32;
@@ -953,6 +963,21 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
         assert!(
             changes.is_empty(),
             "seed {seed}, step {step}, after {changed:?}: evaluating the stored workbook again changes it: {changes:?}\ncells {cells:?}\n{}",
+            history.join("\n")
+        );
+        let mut rebuilt = model_from(&inputs_and_names_of(&cold));
+        share(&mut rebuilt, sharing);
+        rebuilt.evaluate();
+        let changes: Vec<String> = from_storage
+            .iter()
+            .zip(&everything(&rebuilt))
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(at, (a, b))| format!("{} {a:?} then {b:?}", place(at)))
+            .collect();
+        assert!(
+            changes.is_empty(),
+            "seed {seed}, step {step}, after {changed:?}: evaluating the inputs of the evaluated workbook gives another: {changes:?}\ncells {cells:?}\n{}",
             history.join("\n")
         );
         if from_storage != expected {
@@ -1251,10 +1276,11 @@ fn sorted_order(model: &crate::UserModel, sort: &Sort) -> Vec<i32> {
 /// Whether the formula moving rows left in `from`'s column at row `to`,
 /// `moved`, differs from what writing it there gives, `copied`, only by
 /// references that had fallen off the sheet at `from`, where it read `old`.
-/// Token for token, each reference or range of `moved` that differs stands
-/// against a run of references, colons and at least one `#REF!` in
-/// `copied` (`#REF!`, `#REF!:#REF!`, `E1:#REF!`), every other token is the
-/// same, and `moved` copied back to `from` reads `old` again.
+/// Token for token, each reference of `moved` that differs stands against
+/// one `#REF!` in `copied`, and each range that differs against two
+/// endpoints and a colon, each endpoint `#REF!` or the range's own, at least
+/// one `#REF!` (`#REF!:#REF!`, `E1:#REF!`); every other token is the same,
+/// and `moved` copied back to `from` reads `old` again.
 fn fell_off(
     model: &mut crate::UserModel,
     from: CellReferenceIndex,
@@ -1263,12 +1289,20 @@ fn fell_off(
 ) -> bool {
     use crate::expressions::lexer::util::get_tokens;
     use crate::expressions::token::{Error, TokenType};
+    use crate::expressions::types::ParsedReference;
     let (moved_tokens, copied_tokens) = (get_tokens(moved), get_tokens(copied));
-    let cut_part = |token: &TokenType| {
-        matches!(
-            token,
-            TokenType::Reference { .. } | TokenType::Colon | TokenType::Error(Error::REF)
-        )
+    let fell = |token: &TokenType| *token == TokenType::Error(Error::REF);
+    let endpoint = |token: &TokenType, sheets: &[&Option<String>], end: &ParsedReference| {
+        fell(token)
+            || matches!(
+                token,
+                TokenType::Reference { sheet, row, column, absolute_column, absolute_row }
+                    if sheets.contains(&sheet)
+                        && *row == end.row
+                        && *column == end.column
+                        && *absolute_column == end.absolute_column
+                        && *absolute_row == end.absolute_row
+            )
     };
     let mut cut = 0;
     let mut at = 0;
@@ -1280,25 +1314,25 @@ fn fell_off(
             at += 1;
             continue;
         }
-        if !matches!(
-            moved.token,
-            TokenType::Reference { .. } | TokenType::Range { .. }
-        ) {
-            return false;
-        }
-        let run = copied_tokens[at..]
-            .iter()
-            .take_while(|token| cut_part(&token.token))
-            .count();
-        let tokens = &copied_tokens[at..at + run];
-        if !tokens
-            .iter()
-            .any(|token| token.token == TokenType::Error(Error::REF))
-        {
-            return false;
+        match &moved.token {
+            TokenType::Reference { .. } if fell(&copied.token) => at += 1,
+            TokenType::Range { sheet, left, right } => {
+                let [first, colon, last] = match copied_tokens.get(at..at + 3) {
+                    Some([first, colon, last]) => [&first.token, &colon.token, &last.token],
+                    _ => return false,
+                };
+                if *colon != TokenType::Colon
+                    || !(fell(first) || fell(last))
+                    || !endpoint(first, &[sheet], left)
+                    || !endpoint(last, &[sheet, &None], right)
+                {
+                    return false;
+                }
+                at += 3;
+            }
+            _ => return false,
         }
         cut += 1;
-        at += run;
     }
     at == copied_tokens.len()
         && cut > 0
@@ -1348,6 +1382,12 @@ fn a_moved_formula_differs_from_its_copy_only_by_references_that_fell_off() {
             "=COUNTBLANK(#REF!:#REF!)",
             "=COUNTBLANK(#REF!:#REF!)"
         ]
+    ));
+    assert!(!fell_off(
+        &mut model,
+        from,
+        7,
+        ["=A2+1", "=#REF!:#REF!+1", "=#REF!+1"]
     ));
 }
 
@@ -1789,6 +1829,7 @@ fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut Str
         }
         let mut cold = reloaded(changed_only.get_model());
         share(&mut cold, sharing);
+        shallow(&mut cold, seed);
         let mut unshared =
             (sharing == Sharing::Compared).then(|| reloaded_unshared(changed_only.get_model()));
         let partial = changed_only.evaluate_changed(&cells);
@@ -2000,12 +2041,12 @@ type SheetStepFn = fn(&mut crate::UserModel) -> Result<(), String>;
 
 /// Applies each of `steps` to `model`, then undoes them all and redoes them
 /// all, and after every one compares an evaluation of changed cells with a
-/// full evaluation of the stored workbook. `incremental` says whether each
-/// step must be evaluated without falling back to a full evaluation.
+/// full evaluation of the stored workbook. Every step must be evaluated
+/// without falling back to a full evaluation, except those named in `full`.
 fn sheet_steps_evaluate_as_everything_does(
     model: &Model,
     steps: &[(&str, SheetStepFn)],
-    incremental: bool,
+    full: &[&str],
 ) {
     use crate::UserModel;
     let mut user = UserModel::from_model(reloaded(model));
@@ -2020,7 +2061,7 @@ fn sheet_steps_evaluate_as_everything_does(
             contents(&cold),
             "after {what}, evaluating changed cells ({partial:?}) differs from evaluating everything"
         );
-        if incremental {
+        if !full.contains(&what) {
             assert!(partial.is_some(), "{what} evaluated everything");
         }
     };
@@ -2060,7 +2101,7 @@ fn a_name_or_lambda_that_asks_about_the_sheets_runs_again_after_every_sheet_chan
             ("renaming Sheet2", |user| user.rename_sheet(1, "Other")),
             ("deleting Data", |user| user.delete_sheet(2)),
         ],
-        true,
+        &[],
     );
 }
 
@@ -2116,6 +2157,13 @@ fn undoing_a_rename_brings_back_each_formula_as_it_was() {
     assert_eq!(other.get_model()._get_text("A1"), "#REF!");
 }
 
+/// Moving sheets runs again only what asks where sheets are. Undoing the
+/// move of Sheet1 to the end puts it back before Data, and its A4, which
+/// asks about sheets and so runs again, before `Data!A2`: the full
+/// evaluation ran `Data!A2` ahead of A4 because A4's turn read its area
+/// first, so A4 is one of a pair whose order came from the cells they
+/// occupy, and an evaluation of changed cells hands over to a full one
+/// (`Model::out_of_sheet_order`).
 #[test]
 fn moving_a_sheet_runs_again_only_what_asks_where_sheets_are() {
     let mut model = new_empty_model();
@@ -2141,7 +2189,7 @@ fn moving_a_sheet_runs_again_only_what_asks_where_sheets_are() {
             ("moving Data first", |user| user.move_sheet(1, 0)),
             ("moving Sheet2 to the middle", |user| user.move_sheet(2, 1)),
         ],
-        true,
+        &["undoing moving Sheet1 last"],
     );
 }
 
@@ -2469,10 +2517,12 @@ fn undoing_a_sheet_delete_runs_again_only_the_formulas_whose_reads_changed_meanw
 /// in 23708, 25132 and 31336 an array typed since the last full evaluation
 /// ran later than a full evaluation runs it; in 32962 an array whose size
 /// reads a later array's spill ran again with the order a full evaluation
-/// learned from an earlier spill.
-const VALUE_HISTORIES: [u64; 17] = [
+/// learned from an earlier spill; in 54012 and 82620 a second full
+/// evaluation of the stored workbook gave a loop's #CIRC! to another array,
+/// from what the first one left on the sheet.
+const VALUE_HISTORIES: [u64; 19] = [
     2810, 3626, 4782, 6162, 9022, 9778, 12186, 12270, 15230, 19538, 19658, 19714, 22794, 23708,
-    25132, 31336, 32962,
+    25132, 31336, 32962, 54012, 82620,
 ];
 
 /// C1 is as tall as B3 says, up to 3 rows, and A3 as wide as A5 says, an
@@ -2988,7 +3038,7 @@ fn a_store_that_would_pass_its_size_keeps_no_more_and_changes_no_result() {
     assert!(taken > 0);
     model.evaluation.shared.most_bytes = 1024;
     model.evaluate();
-    assert_eq!(model.evaluation.shared.taken, taken);
+    assert_eq!(model.evaluation.shared.taken, 0);
     assert_eq!(contents(&model), shared);
     let mut unshared = reloaded_unshared(&model);
     unshared.evaluate();
@@ -2999,25 +3049,333 @@ fn a_store_that_would_pass_its_size_keeps_no_more_and_changes_no_result() {
 /// shared between formulas, which must agree (`Sharing::Compared`).
 #[test]
 fn sharing_work_between_formulas_never_changes_a_result() {
-    let (values, structural, seeds) = std::thread::Builder::new()
-        .stack_size(COMPARED_THREAD_STACK)
-        .spawn(|| {
-            let (range, seeds) = seed_range();
-            let mut values = ValueCounts::default();
-            let mut structural = StructuralCounts::default();
-            for seed in range {
-                value_history(seed, Sharing::Compared, &mut values);
-                structural_history(seed, true, Sharing::Compared, &mut structural);
-            }
-            (values, structural, seeds)
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    let (range, seeds) = seed_range();
+    let mut values = ValueCounts::default();
+    let mut structural = StructuralCounts::default();
+    for seed in range {
+        value_history(seed, Sharing::Compared, &mut values);
+        structural_history(seed, true, Sharing::Compared, &mut structural);
+    }
     assert!(
         values.shared > seeds as usize && structural.shared > seeds as usize / 2,
         "only {} and {} arrays were shared",
         values.shared,
         structural.shared
+    );
+}
+
+/// What a workbook of the histories is made of: the input of every cell
+/// that holds one, spill cells left out, and the defined names.
+type Inputs = (Vec<(u32, i32, i32, String)>, Vec<(String, String)>);
+
+fn inputs_and_names_of(model: &Model) -> Inputs {
+    use crate::types::Cell;
+    let mut cells = Vec::new();
+    for (sheet, worksheet) in model.workbook.worksheets.iter().enumerate() {
+        for (row, column, cell) in worksheet.sheet_data.cells() {
+            if matches!(*cell, Cell::SpillCell { .. } | Cell::EmptyCell { .. }) {
+                continue;
+            }
+            let input = model
+                .get_cell_input(sheet as u32, row, column)
+                .unwrap_or_default();
+            cells.push((sheet as u32, row, column, input));
+        }
+    }
+    let names = model
+        .workbook
+        .defined_names
+        .iter()
+        .map(|name| (name.name.clone(), name.formula.clone()))
+        .collect();
+    (cells, names)
+}
+
+/// A new workbook of two sheets holding `inputs`, names first.
+fn model_from((cells, names): &Inputs) -> Model<'static> {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    for (name, formula) in names {
+        define(&mut model, name, formula);
+    }
+    for (sheet, row, column, input) in cells {
+        model
+            .set_user_input(*sheet, *row, *column, input.clone())
+            .unwrap();
+    }
+    model
+}
+
+/// Defined names the inputs of `function_of_the_inputs` use: a range, a
+/// LAMBDA and a formula.
+const NAMES: [(&str, &str); 3] = [
+    ("Pick", "Sheet1!$A$1:$B$3"),
+    ("Twice", "LAMBDA(x,x*2)"),
+    ("Tally", "COUNT(Sheet2!$A$1:$E$6)"),
+];
+
+fn named_input(random: &mut Random, mode: Mode) -> String {
+    let r = reference(random);
+    match random.below(10) {
+        0 => "=SUM(Pick)".to_owned(),
+        1 => format!("=Twice({r})"),
+        2 => "=Tally+1".to_owned(),
+        3 => "=INDEX(Pick,2,1)".to_owned(),
+        4 => shareable(random),
+        _ => input(random, mode),
+    }
+}
+
+/// Checks that a full evaluation of `model` reads only its inputs: a second
+/// full evaluation, a workbook made from the inputs it reads back, and the
+/// workbook saved and read back all give what the first gives, and
+/// evaluating changes no input.
+fn function_of_the_inputs(model: &mut Model, context: &str) {
+    model.evaluate();
+    let first = everything(model);
+    let inputs = inputs_and_names_of(model);
+    let differences = |found: &[String]| -> Vec<String> {
+        first
+            .iter()
+            .zip(found)
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| format!("{a:?} then {b:?}"))
+            .take(8)
+            .collect()
+    };
+    model.evaluate();
+    let again = everything(model);
+    assert!(
+        again == first,
+        "{context}: a second full evaluation gives {:?}",
+        differences(&again)
+    );
+    let mut rebuilt = model_from(&inputs);
+    rebuilt.evaluation.shared.fewest_cells = model.evaluation.shared.fewest_cells;
+    rebuilt.evaluate();
+    let from_inputs = everything(&rebuilt);
+    assert!(
+        from_inputs == first,
+        "{context}: evaluating the inputs of the evaluated workbook gives {:?}",
+        differences(&from_inputs)
+    );
+    assert_eq!(
+        inputs_and_names_of(&rebuilt),
+        inputs,
+        "{context}: evaluating changed the inputs"
+    );
+    let mut stored = reloaded(model);
+    stored.evaluate();
+    let from_storage = everything(&stored);
+    assert!(
+        from_storage == first,
+        "{context}: a saved and reloaded workbook gives {:?}",
+        differences(&from_storage)
+    );
+}
+
+/// A workbook of the histories with defined names and formulas that use
+/// them, then edits evaluated by changed cells, checked after each.
+fn input_history(seed: u64) {
+    let mut random = Random(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+    let mode = match seed % 4 {
+        0 => Mode::Arrays,
+        2 => Mode::Contested,
+        _ => Mode::Plain,
+    };
+    let mut model = new_empty_model();
+    model.new_sheet();
+    model.evaluation.shared.fewest_cells = Some(1);
+    for (name, formula) in NAMES {
+        define(&mut model, name, formula);
+    }
+    let cell = |random: &mut Random| {
+        (
+            random.below(SHEETS.len()) as u32,
+            1 + random.below(ROWS as usize) as i32,
+            1 + random.below(COLUMNS as usize) as i32,
+        )
+    };
+    let first_cells = if mode == Mode::Contested { 4 } else { 20 };
+    for _ in 0..first_cells {
+        let (sheet, row, column) = cell(&mut random);
+        let input = named_input(&mut random, mode);
+        model.set_user_input(sheet, row, column, input).unwrap();
+    }
+    model.evaluate();
+    for step in 0..12 {
+        let mut changed = Vec::new();
+        for _ in 0..1 + random.below(2) {
+            let (sheet, row, column) = cell(&mut random);
+            let input = named_input(&mut random, mode);
+            model.set_user_input(sheet, row, column, input).unwrap();
+            changed.push(CellReferenceIndex { sheet, row, column });
+        }
+        model.evaluate_changed(&changed);
+        function_of_the_inputs(&mut model, &format!("seed {seed}, step {step}"));
+    }
+}
+
+#[test]
+fn a_full_evaluation_is_a_function_of_the_inputs() {
+    let (range, _) = seed_range();
+    for seed in range.chain(VALUE_HISTORIES) {
+        input_history(seed);
+    }
+}
+
+/// Every value, and which cells of a loop store `#CIRC!`, are the same at
+/// every recursion limit, with no limit at all, and when the recursion
+/// unwinds at every formula for want of stack.
+#[test]
+fn a_full_evaluation_gives_the_same_at_every_recursion_limit() {
+    std::thread::Builder::new()
+        .stack_size(UNBOUNDED_THREAD_STACK)
+        .spawn(|| {
+            let (range, _) = seed_range();
+            for seed in range.chain(VALUE_HISTORIES) {
+                let mut random = Random(seed.wrapping_mul(0x9FB2_1C65_1E98_DF25) | 1);
+                let mode = match seed % 4 {
+                    0 => Mode::Arrays,
+                    2 => Mode::Contested,
+                    _ => Mode::Plain,
+                };
+                let mut model = new_empty_model();
+                model.new_sheet();
+                model.evaluation.shared.fewest_cells = Some(1);
+                for _ in 0..if mode == Mode::Contested { 6 } else { 24 } {
+                    let sheet = random.below(SHEETS.len()) as u32;
+                    let row = 1 + random.below(ROWS as usize) as i32;
+                    let column = 1 + random.below(COLUMNS as usize) as i32;
+                    let input = input_sharing(&mut random, mode, Sharing::Compared, input);
+                    model.set_user_input(sheet, row, column, input).unwrap();
+                }
+                let evaluated = |depth: usize, stack: usize| {
+                    let mut limited = reloaded(&model);
+                    limited.evaluation.shared.fewest_cells = Some(1);
+                    limited.set_max_evaluation_depth(depth);
+                    limited.set_max_evaluation_stack(stack);
+                    limited.evaluate();
+                    everything(&limited)
+                };
+                let unlimited = evaluated(usize::MAX, usize::MAX);
+                for (depth, stack) in (1..=8)
+                    .map(|depth| (depth, usize::MAX))
+                    .chain([(64, 256 * 1024), (64, 0)])
+                {
+                    let found = evaluated(depth, stack);
+                    let differences: Vec<String> = unlimited
+                        .iter()
+                        .zip(&found)
+                        .filter(|(a, b)| a != b)
+                        .map(|(a, b)| format!("{a:?} then {b:?}"))
+                        .take(8)
+                        .collect();
+                    assert!(
+                        differences.is_empty(),
+                        "seed {seed}: at a limit of {depth} formulas and {stack} bytes: {differences:?}\ninputs {:?}",
+                        inputs_and_names_of(&model).0
+                    );
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+const KAPPA_ONE: &str =
+    "=LET(kappa,1,SUM(FILTER(LET(kappa,kappa+1,$A$12:$A$13*kappa),$B$12:$B$13=1)))";
+const KAPPA_THREE: &str =
+    "=LET(kappa,3,SUM(FILTER(LET(kappa,kappa+1,$A$12:$A$13*kappa),$B$12:$B$13=1)))";
+
+#[test]
+fn a_nested_let_value_reads_the_binding_outside_it_whatever_the_names() {
+    for (first, second) in [(KAPPA_ONE, KAPPA_THREE), (KAPPA_THREE, KAPPA_ONE)] {
+        let mut model = new_empty_model();
+        model.evaluation.shared.fewest_cells = Some(1);
+        model._set("A12", "5");
+        model._set("A13", "7");
+        model._set("B12", "1");
+        model._set("B13", "1");
+        model._set("C12", first);
+        model._set("C13", second);
+        model.evaluate();
+        let expected = |formula: &str| if formula == KAPPA_ONE { "24" } else { "48" };
+        assert_eq!(model._get_text("C12"), expected(first), "{first} first");
+        assert_eq!(model._get_text("C13"), expected(second), "{first} first");
+        let mut unshared = reloaded_unshared(&model);
+        unshared.evaluate();
+        assert_eq!(contents(&unshared), contents(&model), "{first} first");
+    }
+}
+
+#[test]
+fn replacing_either_array_of_a_pair_ordered_by_their_spills_evaluates_as_a_fresh_evaluation() {
+    for (cell, formula) in [
+        ("C1", "=SEQUENCE(MAX(1,MIN(3,B3)),1,2)"),
+        ("C1", "=SEQUENCE(MAX(1,MIN(3,B3)),MAX(1,MIN(2,B1)),2)"),
+        ("A3", "=SEQUENCE(1,MAX(1,MIN(2,A5)))"),
+        ("A3", "=SEQUENCE(1,MAX(1,MIN(3,A5)),1,1)"),
+    ] {
+        let mut model = arrays_that_size_each_other(&[("E3", "0")]);
+        assert_eq!(model._get_text("B3"), "2");
+        model._set(cell, formula);
+        ran(&mut model, &[cell]);
+        let mut fresh = reloaded(&model);
+        fresh.evaluate();
+        assert_eq!(contents(&model), contents(&fresh), "{cell} {formula}");
+    }
+    let mut model = arrays_that_size_each_other(&[("E3", "0")]);
+    model._set("C1", "=SEQUENCE(MAX(1,MIN(3,B3)),1,2)");
+    ran(&mut model, &["C1"]);
+    assert_eq!(model._get_text("A3"), "#SPILL!");
+    assert_eq!(model._get_text("C3"), "4");
+}
+
+#[test]
+fn replacing_an_array_that_reads_a_pair_cell_through_a_name_evaluates_as_a_fresh_evaluation() {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    define(&mut model, "Peek", "Sheet2!$B$3");
+    model._set("Sheet2!E3", "0");
+    model._set("Sheet2!A3", "=SEQUENCE(1,MAX(1,MIN(3,A5)))");
+    model._set(
+        "Sheet2!C1",
+        "=SEQUENCE(MAX(1,MIN(3,Peek)),MAX(1,MIN(3,B1)),2)",
+    );
+    model.evaluate();
+    assert_eq!(model._get_text("Sheet2!B3"), "2");
+    assert_eq!(model._get_text("Sheet2!C2"), "5");
+    model._set("Sheet2!C1", "=SEQUENCE(MAX(1,MIN(3,Peek)),1,2)");
+    ran(&mut model, &["Sheet2!C1"]);
+    let mut fresh = reloaded(&model);
+    fresh.evaluate();
+    assert_eq!(contents(&model), contents(&fresh));
+    assert_eq!(model._get_text("Sheet2!A3"), "#SPILL!");
+    assert_eq!(model._get_text("Sheet2!C3"), "4");
+}
+
+#[test]
+fn the_shared_store_charges_at_least_what_it_keeps() {
+    let mut model = new_empty_model();
+    for row in 1..=2000 {
+        model._set(&format!("A{row}"), &row.to_string());
+        model._set(&format!("B{row}"), &(row % 9).to_string());
+    }
+    for row in 1..=4 {
+        model._set(&format!("D{row}"), &row.to_string());
+        model._set(
+            &format!("E{row}"),
+            &format!("=LET(v,$A$1:$A$2000*2,SUM(FILTER(v+$B$1:$B$2000,$B$1:$B$2000=D{row},0)))"),
+        );
+    }
+    model.evaluate();
+    assert!(model.evaluation.shared.taken >= 3);
+    let (charged, retained) = model.evaluation.shared.last_pass;
+    assert!(retained > 0);
+    assert!(
+        retained <= charged,
+        "the store kept {retained} bytes and was charged {charged}"
     );
 }

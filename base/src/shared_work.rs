@@ -113,6 +113,10 @@ pub(crate) struct SharedWork {
     /// How many times a formula took an array computed by another. For tests
     /// and tuning.
     pub(crate) taken: usize,
+    /// What the last store that held anything was charged when it was
+    /// emptied, and what its allocations held (`retained`).
+    #[cfg(test)]
+    pub(crate) last_pass: (usize, usize),
 }
 
 impl Default for SharedWork {
@@ -125,18 +129,76 @@ impl Default for SharedWork {
             captures: Vec::new(),
             bound: HashMap::new(),
             taken: 0,
+            #[cfg(test)]
+            last_pass: (0, 0),
         }
     }
 }
 
 impl SharedWork {
     pub(crate) fn clear(&mut self) {
+        #[cfg(test)]
+        let last_pass = if self.arrays.is_empty() {
+            self.last_pass
+        } else {
+            (self.bytes, self.retained())
+        };
         *self = SharedWork {
             fewest_cells: self.fewest_cells,
             most_bytes: self.most_bytes,
             taken: self.taken,
+            #[cfg(test)]
+            last_pass,
             ..SharedWork::default()
         };
+    }
+
+    /// What the store's allocations hold, in bytes: the slots of its tables,
+    /// at the capacity they grew to, and every buffer of what they hold, at
+    /// its capacity.
+    #[cfg(test)]
+    fn retained(&self) -> usize {
+        let slots = |capacity: usize| -> usize {
+            match capacity {
+                0 => 0,
+                1..=7 => (capacity + 1).next_power_of_two(),
+                _ => (capacity * 8).div_ceil(7).next_power_of_two(),
+            }
+        };
+        let entries: usize = self
+            .arrays
+            .iter()
+            .map(|(key, shared)| {
+                key.capacity()
+                    + shared.array.capacity() * std::mem::size_of::<Vec<ArrayNode>>()
+                    + shared
+                        .array
+                        .iter()
+                        .map(|row| {
+                            row.capacity() * std::mem::size_of::<ArrayNode>()
+                                + row
+                                    .iter()
+                                    .map(|element| match element {
+                                        ArrayNode::String(text) => text.capacity(),
+                                        _ => 0,
+                                    })
+                                    .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                    + shared.record.cells.capacity() * std::mem::size_of::<CellKey>()
+                    + shared.record.areas.capacity() * std::mem::size_of::<Area>()
+                    + shared.record.empty.capacity()
+                        * std::mem::size_of::<(u32, i32, i32, i32, i32)>()
+            })
+            .sum();
+        let bound: usize = self
+            .bound
+            .values()
+            .map(|key| key.capacity() + 4 * (std::mem::size_of::<(usize, String)>() + 1))
+            .sum();
+        slots(self.arrays.capacity()) * (std::mem::size_of::<(String, Shared)>() + 1)
+            + entries
+            + bound
     }
 
     /// Notes that `reader` read `cell`, for every capture made on its behalf.

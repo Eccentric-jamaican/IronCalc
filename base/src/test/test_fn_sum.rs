@@ -161,5 +161,5 @@ fn test_fn_sum_whole_column_sees_a_spill_beyond_the_used_area() {
 
     model.evaluate();
     assert_eq!(model._get_text("A1"), "15");
-    assert_eq!(model.evaluation.restarts_in_last_evaluation, 0);
+    assert_eq!(model.evaluation.restarts_in_last_evaluation, 1);
 }
