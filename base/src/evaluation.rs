@@ -1078,6 +1078,16 @@ impl RestartLog {
         order.splice(reader_position..reader_position, moved);
     }
 
+    /// Marks circular the arrays a complete pass found reading their own
+    /// spill (`Model::arrays_fed_by_their_spills`), one restart.
+    fn mark_fed(&mut self, fed: &[CellReferenceIndex]) {
+        self.restarts += 1;
+        let mut newly_circular = Vec::new();
+        for anchor in fed {
+            self.mark(*anchor, &mut newly_circular);
+        }
+    }
+
     /// Marks an anchor circular. A marked anchor neither writes nor reads:
     /// its facts are spent.
     fn mark(&mut self, cell: CellReferenceIndex, newly_circular: &mut Vec<CellReferenceIndex>) {
@@ -1686,8 +1696,16 @@ impl<'a> Model<'a> {
             self.restore_dynamic_spills(&anchors);
             self.evaluation.anchor_order = listed.clone();
             let mut log = RestartLog::new();
-            while let Some(restart) = self.run_pass(&log.circular) {
-                log.record(&restart, &mut self.evaluation.anchor_order);
+            loop {
+                while let Some(restart) = self.run_pass(&log.circular) {
+                    log.record(&restart, &mut self.evaluation.anchor_order);
+                    self.restore_dynamic_spills(&anchors);
+                }
+                let fed = self.arrays_fed_by_their_spills();
+                if fed.is_empty() {
+                    break;
+                }
+                log.mark_fed(&fed);
                 self.restore_dynamic_spills(&anchors);
             }
             restarts += log.restarts;
@@ -1900,14 +1918,55 @@ impl<'a> Model<'a> {
     /// nothing that changed, and a loop the edit made goes through a formula
     /// that changed, which every array on it reads.
     fn spills_feed_anchors(&self) -> bool {
+        self.evaluation
+            .cells
+            .keys()
+            .any(|anchor| self.fed_by_its_spill(*anchor))
+    }
+
+    /// Whether the array at `anchor` read a cell of the spill it holds,
+    /// directly or through other formulas, by the record of reads.
+    fn fed_by_its_spill(&self, anchor: CellKey) -> bool {
         let dependencies = &self.evaluation.dependencies;
-        self.evaluation.cells.keys().any(|anchor| {
-            let Some(output) = dependencies.output(*anchor) else {
-                return false;
-            };
-            let spill = spill_rectangles(*anchor, output.row2, output.column2);
-            !spill.is_empty() && dependencies.reaches(spill, *anchor)
-        })
+        let Some(output) = dependencies.output(anchor) else {
+            return false;
+        };
+        let spill = spill_rectangles(anchor, output.row2, output.column2);
+        !spill.is_empty() && dependencies.reaches(spill, anchor)
+    }
+
+    /// After a full pass that ran every formula, the dynamic arrays whose
+    /// spill they read, directly or through other formulas, by the record of
+    /// reads, in sheet order. An array checks its spill when it commits
+    /// (`spill_feeds_its_anchor`), and the formulas that have not run yet by
+    /// then have no record: `=INDEX(A2:B5,1)` in B3 spills into C3 before
+    /// `=COUNTBLANK(C:C)` in B5 has run, and whether B3 was found on a loop
+    /// depended on whether another formula that reads column C ran first.
+    /// Now the record is whole, so the verdict depends on the references
+    /// alone. The evaluation marks them circular and runs again.
+    fn arrays_fed_by_their_spills(&self) -> Vec<CellReferenceIndex> {
+        let mut fed: Vec<CellKey> = self
+            .evaluation
+            .dependencies
+            .outputs
+            .keys()
+            .copied()
+            .filter(|anchor| {
+                let (sheet, row, column) = *anchor;
+                matches!(
+                    self.fetch_cell(CellReferenceIndex { sheet, row, column })
+                        .as_deref(),
+                    Some(Cell::ArrayFormula {
+                        kind: ArrayKind::Dynamic,
+                        ..
+                    })
+                ) && self.fed_by_its_spill(*anchor)
+            })
+            .collect();
+        fed.sort_unstable();
+        fed.into_iter()
+            .map(|(sheet, row, column)| CellReferenceIndex { sheet, row, column })
+            .collect()
     }
 
     /// The pairs of arrays whose order the last full evaluation learned from
