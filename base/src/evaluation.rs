@@ -3182,27 +3182,25 @@ impl<'a> Model<'a> {
         }
         let incremental = self.evaluation.only.is_some();
         let seen = &self.evaluation.seen;
-        let ranges = &self.evaluation.seen_ranges;
+        let own_ranges: Vec<&SeenRange> = self
+            .evaluation
+            .seen_ranges
+            .iter()
+            .filter(|range| range.root == anchor)
+            .collect();
         let on_its_behalf = writes.iter().any(|position| {
             seen.get(position).and_then(|record| record.empty) == Some(anchor)
-                || ranges
-                    .iter()
-                    .any(|range| range.root == anchor && range.contains(*position))
+                || own_ranges.iter().any(|range| range.contains(*position))
         });
-        let spill: Vec<Area> = if held.is_empty() {
-            spill_areas(anchor, writes)
-        } else {
-            let held: Vec<CellKey> = held.iter().map(|cell| key(*cell)).collect();
-            writes
-                .iter()
-                .filter(|cell| !held.contains(cell))
-                .map(|cell| Area::cell(*cell))
-                .collect()
-        };
         let fed = on_its_behalf
-            || (!incremental
-                && !spill.is_empty()
-                && self.evaluation.dependencies.reaches(spill, key(anchor)));
+            || (!incremental && {
+                let spill = if held.is_empty() {
+                    spill_areas(anchor, writes)
+                } else {
+                    unheld_runs(writes, held)
+                };
+                !spill.is_empty() && self.evaluation.dependencies.reaches(spill, key(anchor))
+            });
         if !fed {
             return false;
         }
@@ -3255,6 +3253,31 @@ fn spill_areas(anchor: CellReferenceIndex, writes: &[CellKey]) -> Vec<Area> {
         return Vec::new();
     };
     spill_rectangles(key(anchor), last_row, last_column)
+}
+
+/// The cells of `writes` that `held` leaves out, as runs along a row. Both
+/// list cells row by row and left to right, as `Model::spill_dynamic_array`
+/// walks an anchor's area, so one walk along each finds them.
+fn unheld_runs(writes: &[CellKey], held: &[CellReferenceIndex]) -> Vec<Area> {
+    let in_order = |a: &CellKey, b: &CellKey| (a.1, a.2) < (b.1, b.2);
+    debug_assert!(writes.windows(2).all(|pair| in_order(&pair[0], &pair[1])));
+    debug_assert!(held
+        .windows(2)
+        .all(|pair| in_order(&key(pair[0]), &key(pair[1]))));
+    let mut held = held.iter().map(|cell| key(*cell)).peekable();
+    let mut runs: Vec<Area> = Vec::new();
+    for &write in writes {
+        while held.next_if(|cell| in_order(cell, &write)).is_some() {}
+        if held.next_if(|cell| *cell == write).is_some() {
+            continue;
+        }
+        let (sheet, row, column) = write;
+        match runs.last_mut() {
+            Some(run) if run.row1 == row && run.column2 + 1 == column => run.column2 = column,
+            _ => runs.push(Area::cell((sheet, row, column))),
+        }
+    }
+    runs
 }
 
 /// The spill of the anchor at `(sheet, row, column)` that reaches down to
