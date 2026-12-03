@@ -466,6 +466,24 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
             props("4C5D6E7F-8091-42A3-9C4D-5E6F7A8B9CAD"),
         ),
         (
+            "customXml/item6.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><binding sheet=\"Sales\"><memo>Ask the desk before changing Sales</memo></binding>".to_string(),
+        ),
+        ("customXml/_rels/item6.xml.rels", item_rels("itemProps6.xml")),
+        (
+            "customXml/itemProps6.xml",
+            props("5D6E7F80-91A2-43B4-8D5E-6F7A8B9CADBE"),
+        ),
+        (
+            "customXml/item7.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding ref=\"Sales!$B$2\"/><memo>Kept with the part</memo></data>".to_string(),
+        ),
+        ("customXml/_rels/item7.xml.rels", item_rels("itemProps7.xml")),
+        (
+            "customXml/itemProps7.xml",
+            props("6E7F8091-A2B3-44C5-9E6F-7A8B9CADBECF"),
+        ),
+        (
             "xl/tables/tableSingleCells1.xml",
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
 <singleXmlCells xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
@@ -492,7 +510,9 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
 <Relationship Id=\"rId92\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item2.xml\"/>\
 <Relationship Id=\"rId93\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item3.xml\"/>\
 <Relationship Id=\"rId94\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item4.xml\"/>\
-<Relationship Id=\"rId95\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item5.xml\"/></Relationships>",
+<Relationship Id=\"rId95\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item5.xml\"/>\
+<Relationship Id=\"rId96\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item6.xml\"/>\
+<Relationship Id=\"rId97\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item7.xml\"/></Relationships>",
                 )
                 .into_bytes(),
             "xl/worksheets/_rels/sheet1.xml.rels" => text
@@ -509,6 +529,8 @@ fn with_custom_xml(bytes: &[u8]) -> Vec<u8> {
 <Override PartName=\"/customXml/itemProps3.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/customXml/itemProps4.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/customXml/itemProps5.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/customXml/itemProps6.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
+<Override PartName=\"/customXml/itemProps7.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>\
 <Override PartName=\"/xl/tables/tableSingleCells1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.tableSingleCells+xml\"/></Types>",
                 )
                 .into_bytes(),
@@ -543,6 +565,8 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
         "customXml/item3.xml",
         "customXml/item4.xml",
         "customXml/item5.xml",
+        "customXml/item6.xml",
+        "customXml/item7.xml",
     ];
     assert_eq!(custom_items(&untouched), all);
     no_dangling_relationships(&untouched);
@@ -550,7 +574,9 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
         "customXml/item2.xml",
         "customXml/item3.xml",
         "customXml/item4.xml",
+        "customXml/item6.xml",
     ];
+    let memo = "<memo>Kept with the part</memo>";
     let kept_as_read = |download: &[u8], when: &str| {
         for name in unbound {
             assert_eq!(
@@ -578,6 +604,9 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
     kept_as_read(&moved, "insert");
     let binding = part(&moved, "customXml/item1.xml").unwrap();
     assert!(binding.contains("ref=\"Sales!$B$3:$B$5\""), "{binding}");
+    let beside = part(&moved, "customXml/item7.xml").unwrap();
+    assert!(beside.contains("ref=\"Sales!$B$3\""), "{beside}");
+    assert!(beside.contains(memo), "{beside}");
     let record = part(&moved, "customXml/item5.xml").unwrap();
     assert!(record.contains("<b:cell>A2</b:cell>"), "{record}");
     assert!(record.contains("<b:sheet>Sales</b:sheet>"), "{record}");
@@ -601,10 +630,16 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
             "customXml/item2.xml",
             "customXml/item3.xml",
             "customXml/item4.xml",
-            "customXml/item5.xml"
+            "customXml/item5.xml",
+            "customXml/item6.xml",
+            "customXml/item7.xml"
         ]
     );
     kept_as_read(&deleted, "delete rows");
+    let beside = part(&deleted, "customXml/item7.xml").unwrap();
+    assert!(!beside.contains("binding"), "{beside}");
+    assert!(beside.contains(memo), "{beside}");
+    assert!(part(&deleted, "customXml/itemProps7.xml").is_some());
     assert!(part(&deleted, "customXml/itemProps1.xml").is_none());
     let workbook_rels = part(&deleted, "xl/_rels/workbook.xml.rels").unwrap();
     assert!(!workbook_rels.contains("item1.xml"), "{workbook_rels}");
@@ -614,7 +649,7 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
     no_dangling_relationships(&deleted);
     let dropped = whats(&model);
     assert!(
-        dropped.contains(&"a custom XML binding".to_string()),
+        dropped.contains(&"2 custom XML bindings".to_string()),
         "{dropped:?}"
     );
     assert!(
@@ -629,6 +664,9 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
     kept_as_read(&renamed, "rename");
     let binding = part(&renamed, "customXml/item1.xml").unwrap();
     assert!(binding.contains("ref=\"Revenue!$B$2:$B$4\""), "{binding}");
+    let beside = part(&renamed, "customXml/item7.xml").unwrap();
+    assert!(beside.contains("ref=\"Revenue!$B$2\""), "{beside}");
+    assert!(beside.contains(memo), "{beside}");
     let record = part(&renamed, "customXml/item5.xml").unwrap();
     assert!(record.contains("<b:sheet>Revenue</b:sheet>"), "{record}");
     assert!(record.contains("<b:cell>A1</b:cell>"), "{record}");
@@ -637,11 +675,23 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
 
     model.delete_sheet(0).unwrap();
     let gone = written(model.get_model());
-    assert_eq!(custom_items(&gone), unbound);
+    assert_eq!(
+        custom_items(&gone),
+        [
+            "customXml/item2.xml",
+            "customXml/item3.xml",
+            "customXml/item4.xml",
+            "customXml/item6.xml",
+            "customXml/item7.xml"
+        ]
+    );
     kept_as_read(&gone, "delete sheet");
+    let beside = part(&gone, "customXml/item7.xml").unwrap();
+    assert!(!beside.contains("binding"), "{beside}");
+    assert!(beside.contains(memo), "{beside}");
     no_dangling_relationships(&gone);
     assert!(
-        whats(&model).contains(&"2 custom XML bindings".to_string()),
+        whats(&model).contains(&"3 custom XML bindings".to_string()),
         "{:?}",
         whats(&model)
     );
