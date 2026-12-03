@@ -1479,11 +1479,25 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Keeps the record of a deleted sheet for its undo (`KeptSheet`).
-    pub(crate) fn keep_sheet(&mut self, kept: Option<KeptSheet>) {
+    /// Keeps the record of a deleted sheet for its undo (`KeptSheet`), in
+    /// place of any record kept for an earlier sheet with the same
+    /// `sheet_id`. A new sheet can take the id of a deleted one, so that
+    /// record could be taken for the wrong sheet; with none kept, undoing
+    /// the earlier delete runs every formula of its sheet again.
+    pub(crate) fn keep_sheet(&mut self, sheet_id: u32, kept: Option<KeptSheet>) {
+        self.forget_kept_sheet(sheet_id);
         if let Some(kept) = kept.filter(|_| self.evaluation.dependencies.complete) {
             self.evaluation.kept_sheets.push(kept);
         }
+    }
+
+    /// Drops the kept record of a deleted sheet whose `sheet_id` is given.
+    /// Undoing the add of a sheet deletes it, and no undo puts that sheet
+    /// back through its record (`KeptSheet`).
+    pub(crate) fn forget_kept_sheet(&mut self, sheet_id: u32) {
+        self.evaluation
+            .kept_sheets
+            .retain(|kept| kept.sheet_id != sheet_id);
     }
 
     /// Takes the kept record of the deleted sheet `sheet_id`, if it still

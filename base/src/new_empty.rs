@@ -641,7 +641,7 @@ impl<'a> Model<'a> {
         let words = self.names_about_sheets(&names, Some((deleted.sheet_id, &names[0])));
         let dirty = self.formulas_about_sheets(&names, &words);
         self.displace_evaluation(&SheetShift::Deleted(sheet_index), dirty);
-        self.keep_sheet(kept);
+        self.keep_sheet(sheet_id, kept);
         Ok(())
     }
 
