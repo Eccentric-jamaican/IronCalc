@@ -1593,20 +1593,17 @@ impl<'a> Model<'a> {
     /// cells dynamic arrays spilled into, and spill cells whose array is
     /// gone, are empty again. A CSE array keeps its area, which is an input,
     /// and its cells, which its anchor writes before anyone reads them. LET
-    /// variables, LAMBDAs and links go too. A full evaluation starts here,
-    /// so it is a function of the inputs and of nothing an earlier
-    /// evaluation left.
+    /// variables, LAMBDAs and links go too. Every sheet is walked: a sheet
+    /// without formulas can still hold spill cells a saved file left, whose
+    /// array is gone. A full evaluation starts here, so it is a function of
+    /// the inputs and of nothing an earlier evaluation left.
     pub(crate) fn start_from_inputs(&mut self) {
         self.evaluation = Evaluation::from_settings(self.evaluation.settings());
         self.clear_variable_stack();
         self.clear_lambdas();
         self.links.clear();
         self.cf_cache.clear();
-        let sheets: Vec<u32> = self
-            .sheets_with_formulas()
-            .map(|(sheet, _)| sheet)
-            .collect();
-        for sheet in sheets {
+        for sheet in 0..self.workbook.worksheets.len() as u32 {
             let Ok(worksheet) = self.workbook.worksheet_mut(sheet) else {
                 continue;
             };
