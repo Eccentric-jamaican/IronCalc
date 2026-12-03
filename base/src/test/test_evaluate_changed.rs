@@ -3910,8 +3910,10 @@ fn an_array_is_on_a_loop_through_a_formula_that_runs_after_it_whatever_runs_firs
 /// Structural histories with the names of `LOOP_NAMES`: undoing a column
 /// delete that cut a name used through another name (3), and an array on a
 /// loop through a formula that runs after it, which a full evaluation found
-/// only once another formula stopped reaching the array first (27949).
-const HISTORIES_WITH_LOOP_NAMES: [u64; 2] = [3, 27949];
+/// only once another formula stopped reaching the array first (27949), and
+/// undoing a sheet delete that took the record of a later sheet given the
+/// same id (187269).
+const HISTORIES_WITH_LOOP_NAMES: [u64; 3] = [3, 27949, 187269];
 
 #[test]
 fn structural_histories_with_loop_names_give_one_answer() {
@@ -3924,4 +3926,40 @@ fn structural_histories_with_loop_names_give_one_answer() {
             &mut StructuralCounts::default(),
         );
     }
+}
+
+#[test]
+fn undoing_a_delete_never_takes_the_record_of_a_later_sheet_with_the_same_id() {
+    use crate::UserModel;
+    let mut model = new_empty_model();
+    model.new_sheet();
+    for (cell, input) in [
+        ("Sheet2!B2", "=INDIRECT(\"E4\")"),
+        ("Sheet2!E4", "=VLOOKUP(C2,B1:B5,1,FALSE)"),
+        ("Sheet2!C2", "8"),
+        ("Sheet2!C1", "=IF(B2>3,D3,1)"),
+        ("Sheet2!C4", "=C1"),
+    ] {
+        model._set(cell, input);
+    }
+    let mut user = UserModel::from_model(reloaded(&model));
+    user.pause_evaluation();
+    user.evaluate();
+    let sheet2_id = user.get_model().workbook.worksheets[1].sheet_id;
+    user.delete_sheet(1).unwrap();
+    user.evaluate_changed(&[]);
+    user.add_sheet("Sheet3").unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(user.get_model().workbook.worksheets[1].sheet_id, sheet2_id);
+    for _ in 0..2 {
+        user.undo().unwrap();
+        user.evaluate_changed(&[]);
+    }
+    assert_eq!(user.get_model()._get_text("Sheet2!B2"), "#CIRC!");
+    user.delete_columns(1, 1, 1).unwrap();
+    user.evaluate_changed(&[]);
+    let mut fresh = reloaded(user.get_model());
+    fresh.evaluate();
+    assert_eq!(contents(user.get_model()), contents(&fresh));
+    assert_eq!(user.get_model()._get_text("Sheet2!B1"), "1");
 }
