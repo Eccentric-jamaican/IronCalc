@@ -37,7 +37,9 @@ use crate::{
     utils as common,
 };
 
-use crate::evaluation::{circular_reference, CellKey, Evaluation, FormulaCell, Seen};
+use crate::evaluation::{
+    circular_reference, key, CellKey, Evaluation, FormulaCell, RunningName, Seen,
+};
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -3011,8 +3013,10 @@ impl<'a> Model<'a> {
 
     /// The value of the defined name `name` in `scope` whose formula is
     /// `formula`, evaluated for `cell`, or the reference it stands for when
-    /// `as_reference`. A name whose formula uses itself, directly or through
-    /// other names, is a loop and gives `#CIRC!`.
+    /// `as_reference`. The name is a step of the evaluation's path, as a
+    /// cell is (`RunningName`): a name whose formula uses itself for the
+    /// same cell, through other names alone, gives `#CIRC!`, and the
+    /// formulas waiting for it met a loop (`Model::mark_name_loop`).
     pub(crate) fn defined_formula(
         &mut self,
         name: &str,
@@ -3021,8 +3025,23 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         as_reference: bool,
     ) -> CalcResult {
-        let running = (scope, name.to_lowercase());
-        if self.evaluation.names_running.contains(&running) {
+        if self.evaluation.abandoning() {
+            return CalcResult::EmptyCell;
+        }
+        let running = RunningName {
+            scope,
+            name: name.to_lowercase(),
+            cell: key(cell),
+            cells_below: self.evaluation.stack.len(),
+        };
+        let earlier = self
+            .evaluation
+            .names_running
+            .iter()
+            .find(|earlier| earlier.repeats(&running))
+            .map(|earlier| earlier.cells_below);
+        if let Some(cells_below) = earlier {
+            self.mark_name_loop(cells_below);
             return circular_reference(cell);
         }
         self.evaluation.names_running.push(running);

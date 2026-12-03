@@ -1114,6 +1114,27 @@ impl RestartLog {
     }
 }
 
+/// A defined name whose formula is being evaluated. A name stands for its
+/// formula inside the formula that uses it, evaluated for that formula's
+/// cell, whose relative references it follows. The same name evaluated for
+/// another cell is another step of the path, as another cell would be.
+/// `cells_below` is how many cells `Evaluation::stack` held when it started:
+/// the cells above that are waiting for it.
+pub(crate) struct RunningName {
+    pub(crate) scope: Option<u32>,
+    pub(crate) name: String,
+    pub(crate) cell: CellKey,
+    pub(crate) cells_below: usize,
+}
+
+impl RunningName {
+    /// Whether `other` evaluates the same name for the same cell: then the
+    /// name's formula uses itself, and the path is a loop.
+    pub(crate) fn repeats(&self, other: &RunningName) -> bool {
+        self.cell == other.cell && self.scope == other.scope && self.name == other.name
+    }
+}
+
 /// Everything the evaluation needs besides the workbook itself.
 pub(crate) struct Evaluation {
     /// The dynamic anchors, in the order in which they are evaluated. A full
@@ -1137,9 +1158,9 @@ pub(crate) struct Evaluation {
     /// evaluation ran behind an array that comes after them in the sheet.
     pub(crate) ran_behind: HashSet<CellKey, KeyBuild>,
     /// The defined names whose formulas are being evaluated, innermost
-    /// last, to find a name whose formula uses itself
-    /// (`Model::defined_formula`).
-    pub(crate) names_running: Vec<(Option<u32>, String)>,
+    /// last, each with the cell it is evaluated for and its place among the
+    /// cells of `stack` (`Model::defined_formula`).
+    pub(crate) names_running: Vec<RunningName>,
     /// The arrays formulas share within the pass (`crate::shared_work`).
     pub(crate) shared: crate::shared_work::SharedWork,
     /// In an evaluation of changed cells, the place of each anchor in
@@ -2894,6 +2915,32 @@ impl<'a> Model<'a> {
         let Some(start) = self.evaluation.stack.iter().rposition(|c| *c == from) else {
             return;
         };
+        self.mark_stack_from(start);
+    }
+
+    /// A defined name's formula used itself: the name started when the
+    /// stack held `cells_below` cells. The cells pushed since are on the
+    /// loop and are marked as `mark_cycle` marks the cells of a loop of
+    /// cells. A name that is evaluated for a cell takes that cell's place, so
+    /// a loop that passes through another cell reaches that cell again and
+    /// is found there first; a loop found here runs through names alone, and
+    /// no cell is on it. Either way the formulas on the stack met a loop.
+    pub(crate) fn mark_name_loop(&mut self, cells_below: usize) {
+        let start = cells_below;
+        if start >= self.evaluation.stack.len() {
+            self.note_loop_met();
+            return;
+        }
+        if self.evaluation.only.is_some() {
+            self.evaluation.restart = Some(Restart::PartialPass(self.evaluation.stack[start]));
+            return;
+        }
+        self.mark_stack_from(start);
+    }
+
+    /// Marks every cell of the stack from `start` to the top circular, and
+    /// notes that the formulas on the stack met a loop.
+    fn mark_stack_from(&mut self, start: usize) {
         for cell in &self.evaluation.stack[start..] {
             self.evaluation.circular.insert(key(*cell));
         }
