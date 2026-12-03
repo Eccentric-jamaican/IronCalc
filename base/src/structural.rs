@@ -21,7 +21,7 @@ use crate::expressions::parser::stringify::{to_string_displaced, DisplaceData};
 use crate::expressions::parser::Node;
 use crate::expressions::types::{CellReferenceIndex, CellReferenceRC};
 use crate::functions::Function;
-use crate::model::Model;
+use crate::model::{Model, ParsedDefinedName};
 use crate::types::{ArrayKind, Cell, FormulaValue};
 
 /// Functions whose result depends on where cells are, not only on what they
@@ -435,9 +435,11 @@ fn uses_names(node: &Node, names: &HashSet<String>) -> bool {
     use Node::*;
     match node {
         DefinedNameKind((name, _, _)) => names.contains(&name.to_uppercase()),
-        FunctionKind { args, .. } | NamedFunctionKind { args, .. } => {
-            args.iter().any(|arg| uses_names(arg, names))
+        NamedFunctionKind { name, args, id } => {
+            (id.is_none() && names.contains(&name.to_uppercase()))
+                || args.iter().any(|arg| uses_names(arg, names))
         }
+        FunctionKind { args, .. } => args.iter().any(|arg| uses_names(arg, names)),
         OpRangeKind { left, right }
         | OpConcatenateKind { left, right }
         | OpSumKind { left, right, .. }
@@ -471,11 +473,14 @@ fn is_dynamic(node: &Node) -> bool {
 
 impl Model<'_> {
     /// Puts on the journal every formula that uses one of `names`, given in
-    /// upper case.
+    /// upper case, directly or through defined names that use them: a
+    /// formula that uses a name whose formula uses a changed one reads what
+    /// the changed one reads.
     pub(crate) fn note_formulas_using(&mut self, names: &HashSet<String>) {
         if names.is_empty() {
             return;
         }
+        let names = &self.names_using(names);
         let mut cells = Vec::new();
         for (sheet, worksheet) in self.workbook.worksheets.iter().enumerate() {
             let Some(parsed) = self.parsed_formulas.get(sheet) else {
@@ -502,6 +507,33 @@ impl Model<'_> {
         }
         for cell in cells {
             self.note_changed(cell);
+        }
+    }
+
+    /// `names` and every defined name whose formula uses one of them,
+    /// directly or through other names, in upper case.
+    fn names_using(&self, names: &HashSet<String>) -> HashSet<String> {
+        let mut found = names.clone();
+        loop {
+            let more: Vec<String> = self
+                .parsed_defined_names
+                .iter()
+                .filter(|((_, name), parsed)| {
+                    !found.contains(&name.to_uppercase())
+                        && match parsed {
+                            ParsedDefinedName::Formula(node) => uses_names(node, &found),
+                            ParsedDefinedName::LambdaDefinition(_, body) => {
+                                uses_names(body, &found)
+                            }
+                            _ => false,
+                        }
+                })
+                .map(|((_, name), _)| name.to_uppercase())
+                .collect();
+            if more.is_empty() {
+                return found;
+            }
+            found.extend(more);
         }
     }
 
