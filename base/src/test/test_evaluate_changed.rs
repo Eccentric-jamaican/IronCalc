@@ -3870,3 +3870,58 @@ fn undoing_a_delete_that_cut_a_name_runs_the_formulas_that_use_it_through_other_
     cold.evaluate();
     assert_eq!(contents(&cold), contents(user.get_model()));
 }
+
+#[test]
+fn an_array_is_on_a_loop_through_a_formula_that_runs_after_it_whatever_runs_first() {
+    let loop_cells = [("B3", "=INDEX(A2:B5,1)"), ("B5", "=COUNTBLANK(C:C)")];
+    let others: [&[(&str, &str)]; 5] = [
+        &[],
+        &[("D1", "=INDEX(B:B,3)")],
+        &[("A3", "=INDEX(C:C,1)")],
+        &[("A3", "=INDEX(C:C,1)"), ("D1", "=INDEX(B:B,3)")],
+        &[("D1", "=SUM(B:B)")],
+    ];
+    for other in others {
+        let cells: Vec<(&str, &str)> = loop_cells.iter().chain(other.iter()).copied().collect();
+        let model = named_workbook(&[], &cells);
+        shows_at_every_depth(
+            &model,
+            &["B3", "C3", "B5"],
+            &["#CIRC!", "", "1048576"],
+            &format!("{other:?}"),
+        );
+    }
+    let mut model = named_workbook(
+        &[],
+        &[loop_cells[0], loop_cells[1], ("D1", "=INDEX(B:B,3)")],
+    );
+    model.evaluate();
+    model._set("D1", "=SUMPRODUCT(E6:E11,E6:E11)");
+    model.evaluate_changed(&[CellReferenceIndex {
+        sheet: 0,
+        row: 1,
+        column: 4,
+    }]);
+    let mut fresh = reloaded(&model);
+    fresh.evaluate();
+    assert_eq!(contents(&model), contents(&fresh));
+}
+
+/// Structural histories with the names of `LOOP_NAMES`: undoing a column
+/// delete that cut a name used through another name (3), and an array on a
+/// loop through a formula that runs after it, which a full evaluation found
+/// only once another formula stopped reaching the array first (27949).
+const HISTORIES_WITH_LOOP_NAMES: [u64; 2] = [3, 27949];
+
+#[test]
+fn structural_histories_with_loop_names_give_one_answer() {
+    for seed in HISTORIES_WITH_LOOP_NAMES {
+        structural_history(
+            seed,
+            true,
+            Sharing::Usual,
+            Names::Loops,
+            &mut StructuralCounts::default(),
+        );
+    }
+}
