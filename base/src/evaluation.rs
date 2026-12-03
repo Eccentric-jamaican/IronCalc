@@ -1311,6 +1311,8 @@ pub(crate) struct EvaluationSettings {
     pub(crate) max_stack: usize,
     pub(crate) fewest_shared_cells: Option<i64>,
     pub(crate) most_shared_bytes: usize,
+    #[cfg(test)]
+    pub(crate) shared_watched: bool,
 }
 
 impl Default for EvaluationSettings {
@@ -1321,6 +1323,8 @@ impl Default for EvaluationSettings {
             max_stack: DEFAULT_MAX_STACK,
             fewest_shared_cells: shared.fewest_cells,
             most_shared_bytes: shared.most_bytes,
+            #[cfg(test)]
+            shared_watched: false,
         }
     }
 }
@@ -1339,6 +1343,8 @@ impl Evaluation {
             max_stack: self.max_stack,
             fewest_shared_cells: self.shared.fewest_cells,
             most_shared_bytes: self.shared.most_bytes,
+            #[cfg(test)]
+            shared_watched: self.shared.watched,
         }
     }
 
@@ -1354,10 +1360,7 @@ impl Evaluation {
             ran_ahead: HashSet::default(),
             ran_behind: HashSet::default(),
             names_running: Vec::new(),
-            shared: crate::shared_work::SharedWork::with_settings(
-                settings.fewest_shared_cells,
-                settings.most_shared_bytes,
-            ),
+            shared: crate::shared_work::SharedWork::with_settings(&settings),
             anchor_ranks: HashMap::default(),
             read_before: HashMap::default(),
             reached_by: HashMap::default(),

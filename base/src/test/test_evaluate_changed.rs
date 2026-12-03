@@ -763,6 +763,76 @@ fn shareable(random: &mut Random) -> String {
     }
 }
 
+/// Whether a history's workbook has the defined names of `LOOP_NAMES` and
+/// formulas that use them (`named_loop_input`). The histories pinned before
+/// names were drawn have none.
+#[derive(Clone, Copy, PartialEq)]
+enum Names {
+    Without,
+    Loops,
+}
+
+/// Defined names that formulas of the histories put on loops: directly, as
+/// `=LoopName` in Sheet1!B1 is; through other names, LET, a LAMBDA, or
+/// another sheet; and through names alone.
+const LOOP_NAMES: [(&str, &str); 10] = [
+    ("LoopName", "Sheet1!$B$1+1"),
+    ("ChainName", "ChainLink*2"),
+    ("ChainLink", "Sheet1!$D$2+1"),
+    ("LetName", "LET(x,Sheet2!$A$3,x+1)"),
+    ("LambdaName", "LAMBDA(v,v+Sheet2!$E$4)"),
+    ("CallName", "LAMBDA(v,v*2)(Sheet1!$C$5)"),
+    ("Across", "Sheet2!$C$2+Sheet1!$E$1"),
+    ("SelfName", "SelfName+1"),
+    ("PingName", "PongName+1"),
+    ("PongName", "PingName+1"),
+];
+
+/// Defines `LOOP_NAMES` in `model` under `Names::Loops`.
+fn define_loop_names(model: &mut Model, names: Names) {
+    if names == Names::Loops {
+        for (name, formula) in LOOP_NAMES {
+            define(model, name, formula);
+        }
+    }
+}
+
+/// A formula that uses the names of `LOOP_NAMES`.
+fn named_loop_input(random: &mut Random) -> String {
+    let r = reference(random);
+    let n = random.below(9);
+    match random.below(12) {
+        0 => format!("=IFERROR(LoopName,{n})"),
+        1 => "=LoopName".to_owned(),
+        2 => format!("=IFERROR(ChainName,{n})"),
+        3 => format!("=LetName+{r}"),
+        4 => format!("=IFERROR(LambdaName({r}),{n})"),
+        5 => format!("=IFERROR(CallName,{n})"),
+        6 => "=Across*2".to_owned(),
+        7 => format!("=IFERROR(SelfName,{n})"),
+        8 => format!("=IFERROR(PingName,{n})+{r}"),
+        9 => "=SUM(LoopName,ChainName)".to_owned(),
+        10 => format!("=LET(q,LoopName,IFERROR(q,{n}))"),
+        _ => format!("=LAMBDA(z,IFERROR(z+Across,{n}))(ChainName)"),
+    }
+}
+
+/// A cell input of a history: under `Names::Loops`, a fifth of the time a
+/// formula that uses the names of `LOOP_NAMES`, else what `input_sharing`
+/// gives.
+fn drawn(
+    random: &mut Random,
+    mode: Mode,
+    sharing: Sharing,
+    names: Names,
+    next: fn(&mut Random, Mode) -> String,
+) -> String {
+    if names == Names::Loops && random.below(5) == 0 {
+        return named_loop_input(random);
+    }
+    input_sharing(random, mode, sharing, next)
+}
+
 /// A cell input of a history: under `Sharing::Compared`, half the time a
 /// formula with work to share, else what `next` gives.
 fn input_sharing(
@@ -796,7 +866,7 @@ fn shown(model: &Model, sheet: u32, row: i32, column: i32) -> String {
 
 fn everything(model: &Model) -> Vec<String> {
     let mut texts = Vec::new();
-    for sheet in 0..SHEETS.len() as u32 {
+    for sheet in 0..model.workbook.worksheets.len() as u32 {
         for row in 1..=ROWS + 6 {
             for column in 1..=COLUMNS + ROWS + 1 {
                 texts.push(shown(model, sheet, row, column));
@@ -842,7 +912,7 @@ struct ValueCounts {
 /// steps of one or two cell edits, with a reload now and then, each evaluated
 /// by changed cells, by a full evaluation in memory and by a full evaluation
 /// of the stored workbook, which must all agree.
-fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
+fn value_history(seed: u64, sharing: Sharing, names: Names, counts: &mut ValueCounts) {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mode = match seed % 4 {
         0 => Mode::Arrays,
@@ -855,6 +925,7 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
     for model in [&mut changed_only, &mut everything_model] {
         model.new_sheet();
         share(model, sharing);
+        define_loop_names(model, names);
     }
     let mut inputs: std::collections::BTreeMap<(u32, i32, i32), String> =
         std::collections::BTreeMap::new();
@@ -867,7 +938,7 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
             sheet,
             row,
             column,
-            input_sharing(&mut random, mode, sharing, input),
+            drawn(&mut random, mode, sharing, names, input),
         ));
     }
     for (sheet, row, column, value) in &cells {
@@ -896,7 +967,7 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
             let sheet = random.below(SHEETS.len()) as u32;
             let row = 1 + random.below(ROWS as usize) as i32;
             let column = 1 + random.below(COLUMNS as usize) as i32;
-            let value = input_sharing(&mut random, mode, sharing, input);
+            let value = drawn(&mut random, mode, sharing, names, input);
             changed_only
                 .set_user_input(sheet, row, column, value.clone())
                 .unwrap();
@@ -989,6 +1060,7 @@ fn value_history(seed: u64, sharing: Sharing, counts: &mut ValueCounts) {
         if found != expected {
             let mut fresh = new_empty_model();
             fresh.new_sheet();
+            define_loop_names(&mut fresh, names);
             for ((sheet, row, column), value) in &inputs {
                 fresh
                     .set_user_input(*sheet, *row, *column, value.clone())
@@ -1029,7 +1101,7 @@ fn evaluating_changed_cells_gives_what_evaluating_everything_gives() {
     let (range, seeds) = seed_range();
     let mut counts = ValueCounts::default();
     for seed in range {
-        value_history(seed, Sharing::Usual, &mut counts);
+        value_history(seed, Sharing::Usual, Names::Loops, &mut counts);
     }
     let ValueCounts {
         shared: _,
@@ -1515,7 +1587,13 @@ struct StructuralCounts {
 /// and by a full evaluation of the stored workbook, which must all agree.
 /// `moves` lets the history move sheets; the histories of earlier versions
 /// of the comparison, pinned below, do not.
-fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut StructuralCounts) {
+fn structural_history(
+    seed: u64,
+    moves: bool,
+    sharing: Sharing,
+    names: Names,
+    counts: &mut StructuralCounts,
+) {
     use crate::UserModel;
     let mut random = Random(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1);
     let mode = match seed % 4 {
@@ -1525,6 +1603,7 @@ fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut Str
     };
     let mut start = new_empty_model();
     start.new_sheet();
+    define_loop_names(&mut start, names);
     let first_cells = if mode == Mode::Contested { 4 } else { 20 };
     for _ in 0..first_cells {
         let sheet = random.below(SHEETS.len()) as u32;
@@ -1535,7 +1614,7 @@ fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut Str
                 sheet,
                 row,
                 column,
-                input_sharing(&mut random, mode, sharing, sheet_input),
+                drawn(&mut random, mode, sharing, names, sheet_input),
             )
             .unwrap();
     }
@@ -1599,7 +1678,7 @@ fn structural_history(seed: u64, moves: bool, sharing: Sharing, counts: &mut Str
                 random.below(count) as u32,
                 1 + random.below(ROWS as usize) as i32,
                 1 + random.below(COLUMNS as usize) as i32,
-                input_sharing(&mut random, mode, sharing, sheet_input),
+                drawn(&mut random, mode, sharing, names, sheet_input),
             )),
         };
         let before_inputs = inputs_of(changed_only.get_model());
@@ -1909,7 +1988,7 @@ fn structural_edits_and_their_undo_evaluate_as_evaluating_everything_does() {
     let (range, seeds) = seed_range();
     let mut counts = StructuralCounts::default();
     for seed in range {
-        structural_history(seed, true, Sharing::Usual, &mut counts);
+        structural_history(seed, true, Sharing::Usual, Names::Loops, &mut counts);
     }
     let StructuralCounts {
         shared: _,
@@ -2574,7 +2653,12 @@ fn a_later_array_whose_spill_an_earlier_one_read_grows_as_a_fresh_evaluation_dec
 #[test]
 fn value_histories_with_a_contest_or_a_loop_give_one_answer() {
     for seed in VALUE_HISTORIES {
-        value_history(seed, Sharing::Usual, &mut ValueCounts::default());
+        value_history(
+            seed,
+            Sharing::Usual,
+            Names::Without,
+            &mut ValueCounts::default(),
+        );
     }
 }
 
@@ -2593,6 +2677,7 @@ fn structural_histories_settle_and_follow_the_used_area() {
             seed,
             false,
             Sharing::Usual,
+            Names::Without,
             &mut StructuralCounts::default(),
         );
     }
@@ -2944,7 +3029,13 @@ const HISTORIES_WITH_MOVES: [u64; 7] = [12011, 12191, 13845, 16907, 17027, 17057
 #[test]
 fn structural_histories_with_moves_give_one_answer() {
     for seed in HISTORIES_WITH_MOVES {
-        structural_history(seed, true, Sharing::Usual, &mut StructuralCounts::default());
+        structural_history(
+            seed,
+            true,
+            Sharing::Usual,
+            Names::Without,
+            &mut StructuralCounts::default(),
+        );
     }
 }
 
@@ -3058,8 +3149,8 @@ fn sharing_work_between_formulas_never_changes_a_result() {
     let mut values = ValueCounts::default();
     let mut structural = StructuralCounts::default();
     for seed in range {
-        value_history(seed, Sharing::Compared, &mut values);
-        structural_history(seed, true, Sharing::Compared, &mut structural);
+        value_history(seed, Sharing::Compared, Names::Loops, &mut values);
+        structural_history(seed, true, Sharing::Compared, Names::Loops, &mut structural);
     }
     assert!(
         values.shared > seeds as usize && structural.shared > seeds as usize / 2,
@@ -3096,10 +3187,15 @@ fn inputs_and_names_of(model: &Model) -> Inputs {
     (cells, names)
 }
 
-/// A new workbook of two sheets holding `inputs`, names first.
+/// A new workbook of two sheets, or as many as `inputs` has cells on,
+/// holding `inputs`, names first.
 fn model_from((cells, names): &Inputs) -> Model<'static> {
     let mut model = new_empty_model();
     model.new_sheet();
+    let sheets = cells.iter().map(|(sheet, ..)| *sheet as usize + 1).max();
+    while model.workbook.worksheets.len() < sheets.unwrap_or(0) {
+        model.new_sheet();
+    }
     for (name, formula) in names {
         define(&mut model, name, formula);
     }
@@ -3179,8 +3275,40 @@ fn function_of_the_inputs(model: &mut Model, context: &str) {
     );
 }
 
+/// The sheet `input_history` adds to the two of the histories: it holds a
+/// text and spill cells a saved file left, and never a formula.
+const SAVED_SHEET: u32 = 2;
+
+/// Puts spill cells on `SAVED_SHEET` as a saved file can leave them, whose
+/// array is gone: their anchor is an empty cell or the text in A1. Where is
+/// drawn from `random`.
+fn leave_saved_spill_cells(model: &mut Model, random: &mut Random) {
+    use crate::types::{Cell, SpillValue};
+    let worksheet = model.workbook.worksheet_mut(SAVED_SHEET).unwrap();
+    for _ in 0..1 + random.below(4) {
+        let row = 2 + random.below(ROWS as usize + 4) as i32;
+        let column = 1 + random.below(COLUMNS as usize) as i32;
+        let anchor = if random.below(2) == 0 {
+            (1, 1)
+        } else {
+            (row - 1, column)
+        };
+        if anchor != (1, 1) && worksheet.cell(anchor.0, anchor.1).is_some() {
+            continue;
+        }
+        let spilled = Cell::SpillCell {
+            s: 0,
+            a: anchor,
+            v: SpillValue::Number(random.below(9) as f64),
+        };
+        worksheet.update_cell(row, column, spilled).unwrap();
+    }
+}
+
 /// A workbook of the histories with defined names and formulas that use
-/// them, then edits evaluated by changed cells, checked after each.
+/// them, and a sheet without formulas that holds spill cells a saved file
+/// left (`leave_saved_spill_cells`), then edits evaluated by changed cells,
+/// checked after each.
 fn input_history(seed: u64) {
     let mut random = Random(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
     let mode = match seed % 4 {
@@ -3188,9 +3316,14 @@ fn input_history(seed: u64) {
         2 => Mode::Contested,
         _ => Mode::Plain,
     };
+    let mut saved = Random(seed.wrapping_mul(0x8CB9_2BA7_2F3D_8DD7) | 1);
     let mut model = new_empty_model();
     model.new_sheet();
+    model.new_sheet();
     model.evaluation.shared.fewest_cells = Some(1);
+    model
+        .set_user_input(SAVED_SHEET, 1, 1, "saved".to_owned())
+        .unwrap();
     for (name, formula) in NAMES {
         define(&mut model, name, formula);
     }
@@ -3207,6 +3340,7 @@ fn input_history(seed: u64) {
         let input = named_input(&mut random, mode);
         model.set_user_input(sheet, row, column, input).unwrap();
     }
+    leave_saved_spill_cells(&mut model, &mut saved);
     model.evaluate();
     for step in 0..12 {
         let mut changed = Vec::new();
@@ -3217,6 +3351,7 @@ fn input_history(seed: u64) {
             changed.push(CellReferenceIndex { sheet, row, column });
         }
         model.evaluate_changed(&changed);
+        leave_saved_spill_cells(&mut model, &mut saved);
         function_of_the_inputs(&mut model, &format!("seed {seed}, step {step}"));
     }
 }
@@ -3248,11 +3383,12 @@ fn a_full_evaluation_gives_the_same_at_every_recursion_limit() {
                 let mut model = new_empty_model();
                 model.new_sheet();
                 model.evaluation.shared.fewest_cells = Some(1);
+                define_loop_names(&mut model, Names::Loops);
                 for _ in 0..if mode == Mode::Contested { 6 } else { 24 } {
                     let sheet = random.below(SHEETS.len()) as u32;
                     let row = 1 + random.below(ROWS as usize) as i32;
                     let column = 1 + random.below(COLUMNS as usize) as i32;
-                    let input = input_sharing(&mut random, mode, Sharing::Compared, input);
+                    let input = drawn(&mut random, mode, Sharing::Compared, Names::Loops, input);
                     model.set_user_input(sheet, row, column, input).unwrap();
                 }
                 let evaluated = |depth: usize, stack: usize| {
@@ -3383,4 +3519,354 @@ fn the_shared_store_charges_at_least_what_it_keeps() {
         retained <= charged,
         "the store kept {retained} bytes and was charged {charged}"
     );
+}
+
+/// A workbook of two sheets with `names` defined and `cells` typed in.
+fn named_workbook(names: &[(&str, &str)], cells: &[(&str, &str)]) -> Model<'static> {
+    let mut model = new_empty_model();
+    model.new_sheet();
+    for (name, formula) in names {
+        define(&mut model, name, formula);
+    }
+    for (cell, input) in cells {
+        model._set(cell, input);
+    }
+    model
+}
+
+/// What the cells `expected` names show when the workbook `model` is opened
+/// from storage and evaluated at a recursion limit of `depth` formulas, and
+/// after a second full evaluation, both in a thread with room for no limit
+/// at all.
+fn shown_at_depth(model: &Model, depth: usize, cells: &[&str]) -> [Vec<String>; 2] {
+    let json = serde_json::to_string(&model.workbook).unwrap();
+    let cells: Vec<String> = cells.iter().map(|cell| cell.to_string()).collect();
+    std::thread::Builder::new()
+        .stack_size(UNBOUNDED_THREAD_STACK)
+        .spawn(move || {
+            let mut opened =
+                Model::from_workbook(serde_json::from_str(&json).unwrap(), "en").unwrap();
+            opened.set_max_evaluation_depth(depth);
+            if depth == usize::MAX {
+                opened.set_max_evaluation_stack(usize::MAX);
+            }
+            opened.evaluate();
+            let fresh: Vec<String> = cells.iter().map(|cell| opened._get_text(cell)).collect();
+            opened.evaluate();
+            let again: Vec<String> = cells.iter().map(|cell| opened._get_text(cell)).collect();
+            [fresh, again]
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+}
+
+/// The recursion limits a pinned loop is evaluated at: one formula, the
+/// usual limit, and none.
+const PINNED_DEPTHS: [usize; 3] = [1, 64, usize::MAX];
+
+/// Checks that `cells` of the workbook show `expected` at every limit of
+/// `PINNED_DEPTHS`, opened from storage and after a second full evaluation.
+fn shows_at_every_depth(model: &Model, cells: &[&str], expected: &[&str], context: &str) {
+    for depth in PINNED_DEPTHS {
+        let [fresh, again] = shown_at_depth(model, depth, cells);
+        assert_eq!(fresh, expected, "{context}, opened at a limit of {depth}");
+        assert_eq!(
+            again, expected,
+            "{context}, evaluated again at a limit of {depth}"
+        );
+    }
+}
+
+/// A workbook to evaluate: its defined names, its inputs, the cells to look
+/// at and what they must show.
+type PinnedLoop<'a> = (
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'a str)],
+    &'a [&'a str],
+    &'a [&'a str],
+);
+
+#[test]
+fn a_name_on_a_loop_gives_the_same_whichever_cell_reads_it_first() {
+    let cases: [PinnedLoop; 5] = [
+        (
+            &[("LoopName", "Sheet1!$B$1+1")],
+            &[
+                ("A1", "=IFERROR(LoopName,11)"),
+                ("B1", "=IFERROR(LoopName,22)"),
+            ],
+            &["A1", "B1"],
+            &["11", "#CIRC!"],
+        ),
+        (
+            &[("LoopName", "Sheet1!$A$1+1")],
+            &[
+                ("A1", "=IFERROR(LoopName,22)"),
+                ("B1", "=IFERROR(LoopName,11)"),
+            ],
+            &["A1", "B1"],
+            &["#CIRC!", "11"],
+        ),
+        (
+            &[("ChainName", "Sheet1!$D$1+1")],
+            &[
+                ("D1", "=IFERROR(ChainName,22)"),
+                ("E1", "=IFERROR(ChainName,11)"),
+            ],
+            &["D1", "E1"],
+            &["#CIRC!", "11"],
+        ),
+        (
+            &[("ChainName", "Sheet1!$E$1+1")],
+            &[
+                ("D1", "=IFERROR(ChainName,11)"),
+                ("E1", "=IFERROR(ChainName,22)"),
+            ],
+            &["D1", "E1"],
+            &["11", "#CIRC!"],
+        ),
+        (
+            &[("ChainName", "ChainLink+1"), ("ChainLink", "Sheet1!$B$1*1")],
+            &[
+                ("A1", "=IFERROR(ChainName,11)"),
+                ("B1", "=IFERROR(ChainName,22)"),
+            ],
+            &["A1", "B1"],
+            &["11", "#CIRC!"],
+        ),
+    ];
+    for (names, inputs, cells, expected) in cases {
+        let model = named_workbook(names, inputs);
+        shows_at_every_depth(&model, cells, expected, &format!("{names:?} {inputs:?}"));
+    }
+}
+
+#[test]
+fn a_name_reaches_a_loop_through_let_lambda_and_another_sheet_as_a_cell_would() {
+    let names = [
+        ("LetName", "LET(x,Sheet2!$A$1,x+1)"),
+        ("LambdaName", "LAMBDA(v,v+Sheet2!$B$2)"),
+        ("CallName", "LAMBDA(v,v*2)(Sheet1!$C$3)"),
+        ("Across", "Sheet2!$C$2+LetName"),
+    ];
+    let inputs = [
+        ("Sheet1!A1", "=IFERROR(LetName,11)"),
+        ("Sheet2!A1", "=IFERROR(LetName,22)"),
+        ("Sheet1!B2", "=IFERROR(LambdaName(1),33)"),
+        ("Sheet2!B2", "=IFERROR(LambdaName(1),44)"),
+        ("Sheet1!C2", "=IFERROR(CallName,55)"),
+        ("Sheet1!C3", "=IFERROR(CallName,66)"),
+        ("Sheet1!D4", "=IFERROR(Across,77)"),
+        ("Sheet2!C2", "=IFERROR(Across,88)"),
+    ];
+    let cells = [
+        "Sheet1!A1",
+        "Sheet2!A1",
+        "Sheet1!B2",
+        "Sheet2!B2",
+        "Sheet1!C2",
+        "Sheet1!C3",
+        "Sheet1!D4",
+        "Sheet2!C2",
+    ];
+    let expected = [
+        "11", "#CIRC!", "33", "#CIRC!", "55", "#CIRC!", "77", "#CIRC!",
+    ];
+    let swapped = |text: &str| {
+        text.replace("Sheet1", "Sheet0")
+            .replace("Sheet2", "Sheet1")
+            .replace("Sheet0", "Sheet2")
+    };
+    for swap in [false, true] {
+        let to = |text: &str| if swap { swapped(text) } else { text.to_owned() };
+        let names: Vec<(String, String)> =
+            names.iter().map(|(n, f)| (n.to_string(), to(f))).collect();
+        let inputs: Vec<(String, String)> = inputs.iter().map(|(c, i)| (to(c), to(i))).collect();
+        let cells: Vec<String> = cells.iter().map(|cell| to(cell)).collect();
+        let names: Vec<(&str, &str)> = names
+            .iter()
+            .map(|(n, f)| (n.as_str(), f.as_str()))
+            .collect();
+        let inputs: Vec<(&str, &str)> = inputs
+            .iter()
+            .map(|(c, i)| (c.as_str(), i.as_str()))
+            .collect();
+        let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
+        let model = named_workbook(&names, &inputs);
+        shows_at_every_depth(&model, &cells, &expected, &format!("sheets swapped {swap}"));
+    }
+}
+
+#[test]
+fn a_name_that_uses_itself_through_names_alone_gives_circ_to_the_formula_that_uses_it() {
+    let names = [
+        ("SelfName", "SelfName+1"),
+        ("PingName", "PongName+1"),
+        ("PongName", "PingName+1"),
+        ("Beside", "Sheet1!B1+1"),
+    ];
+    let inputs = [
+        ("A1", "=IFERROR(SelfName,5)"),
+        ("A2", "=SelfName"),
+        ("A3", "=IFERROR(PingName,6)"),
+        ("A4", "=LET(p,PongName,IFERROR(p,7))"),
+        ("C1", "=Beside"),
+        ("D1", "=Beside"),
+        ("E1", "40"),
+    ];
+    let model = named_workbook(&names, &inputs);
+    shows_at_every_depth(
+        &model,
+        &["A1", "A2", "A3", "A4", "C1", "D1"],
+        &["5", "#CIRC!", "6", "7", "42", "41"],
+        "names alone",
+    );
+}
+
+#[test]
+fn a_saved_spill_cell_on_a_sheet_without_formulas_is_gone_after_a_full_evaluation() {
+    use crate::types::{Cell, SpillValue};
+    let mut model = new_empty_model();
+    model
+        .workbook
+        .worksheet_mut(0)
+        .unwrap()
+        .update_cell(
+            100,
+            1,
+            Cell::SpillCell {
+                s: 0,
+                a: (99, 1),
+                v: SpillValue::Number(7.0),
+            },
+        )
+        .unwrap();
+    let mut opened = reloaded(&model);
+    assert_eq!(opened._get_text("A100"), "7");
+    opened.evaluate();
+    assert_eq!(opened._get_text("A100"), "");
+    assert!(matches!(
+        opened
+            .workbook
+            .worksheet(0)
+            .unwrap()
+            .cell(100, 1)
+            .as_deref(),
+        None | Some(Cell::EmptyCell { .. })
+    ));
+}
+
+/// How long the fastest of five full evaluations of a workbook takes in
+/// which `=SEQUENCE(n+1,2)` in B1 spills over B2:B(n+1), which
+/// `=SEQUENCE(n,2)` in A2 wants: A2 is blocked by n cells of B1's spill.
+fn blocked_by_a_long_spill(n: usize) -> std::time::Duration {
+    let mut model = new_empty_model();
+    model._set("B1", &format!("=SEQUENCE({},2)", n + 1));
+    model._set("A2", &format!("=SEQUENCE({n},2)"));
+    let mut fastest = std::time::Duration::MAX;
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        model.evaluate();
+        fastest = fastest.min(started.elapsed());
+    }
+    assert_eq!(model._get_text("A2"), "#SPILL!");
+    assert_eq!(
+        model._get_text(&format!("C{}", n + 1)),
+        (2 * n + 2).to_string()
+    );
+    fastest
+}
+
+#[test]
+fn an_array_blocked_by_a_long_spill_takes_time_in_proportion_to_its_length() {
+    let short = blocked_by_a_long_spill(2_000);
+    let long = blocked_by_a_long_spill(16_000);
+    assert!(
+        long < short * 24,
+        "eight times the rows took {long:?} against {short:?}"
+    );
+}
+
+#[test]
+fn the_shared_store_charges_what_it_holds_while_let_variables_hold_a_cached_array() {
+    let variables = 40;
+    let bindings: String = (0..variables)
+        .map(|n| format!("var_{n},$A$1:$A$2*2,"))
+        .collect();
+    let uses: Vec<String> = (0..variables).map(|n| format!("var_{n}")).collect();
+    let many = format!("=LET({bindings}SUM({}))", uses.join(","));
+    let cached = "=LET(v,$A$1:$A$2*2,SUM(v))";
+    let measured = |most_bytes: usize, cells: &[(&str, &str)]| {
+        let mut model = new_empty_model();
+        model._set("A1", "1");
+        model._set("A2", "2");
+        for (cell, input) in cells {
+            model._set(cell, input);
+        }
+        model.evaluation.shared.most_bytes = most_bytes;
+        model.evaluation.shared.watched = true;
+        model.evaluate();
+        model
+    };
+    let alone = measured(usize::MAX, &[("C1", cached)]);
+    let one_entry = alone.evaluation.shared.peak.charged;
+    assert!(one_entry > 0);
+    for most_bytes in [one_entry, one_entry + 256, one_entry + 1024, usize::MAX] {
+        let model = measured(most_bytes, &[("C1", cached), ("C2", &many)]);
+        let peak = model.evaluation.shared.peak;
+        assert!(
+            peak.charged <= most_bytes,
+            "charged {} with a limit of {most_bytes}",
+            peak.charged
+        );
+        assert_eq!(peak.uncharged, 0, "{peak:?} with a limit of {most_bytes}");
+        assert_eq!(model._get_text("C2"), (variables * 6).to_string());
+        let mut unshared = reloaded_unshared(&model);
+        unshared.evaluate();
+        assert_eq!(contents(&unshared), contents(&model));
+    }
+    let taken = measured(usize::MAX, &[("C1", cached), ("C2", &many)])
+        .evaluation
+        .shared
+        .taken;
+    assert!(taken >= variables, "only {taken} bindings took the array");
+}
+
+#[test]
+fn undoing_a_delete_that_cut_a_name_runs_the_formulas_that_use_it_through_other_names() {
+    use crate::UserModel;
+    let model = named_workbook(
+        &[
+            ("ChainName", "ChainLink*2"),
+            ("ChainLink", "Sheet1!$D$2+1"),
+            ("Bump", "LAMBDA(v,v+Sheet1!$D$3)"),
+            ("ViaBump", "Bump(1)"),
+        ],
+        &[
+            ("D2", "4"),
+            ("D3", "5"),
+            ("A1", "=IFERROR(ChainName,-1)"),
+            ("A2", "=IFERROR(Bump(2),-1)"),
+            ("A3", "=IFERROR(ViaBump,-1)"),
+        ],
+    );
+    let mut user = UserModel::from_model(reloaded(&model));
+    user.pause_evaluation();
+    user.evaluate();
+    let shown = |user: &UserModel| -> Vec<String> {
+        (1..=3)
+            .map(|row| user.get_model()._get_text_at(0, row, 1))
+            .collect()
+    };
+    assert_eq!(shown(&user), ["10", "7", "6"]);
+    user.delete_columns(0, 4, 1).unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(shown(&user), ["-1", "-1", "-1"]);
+    user.undo().unwrap();
+    user.evaluate_changed(&[]);
+    assert_eq!(shown(&user), ["10", "7", "6"]);
+    let mut cold = reloaded(user.get_model());
+    cold.evaluate();
+    assert_eq!(contents(&cold), contents(user.get_model()));
 }

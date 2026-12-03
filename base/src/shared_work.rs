@@ -133,6 +133,23 @@ pub(crate) struct SharedWork {
     /// emptied, and what its allocations held (`retained`).
     #[cfg(test)]
     pub(crate) last_pass: (usize, usize),
+    /// Set by a test to have the store check, after every change, what it
+    /// is charged against what its allocations hold (`peak`).
+    #[cfg(test)]
+    pub(crate) watched: bool,
+    /// The most the store was charged and held at once while watched, and
+    /// the most it held beyond its charge.
+    #[cfg(test)]
+    pub(crate) peak: Peak,
+}
+
+/// See `SharedWork::peak`.
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct Peak {
+    pub(crate) charged: usize,
+    pub(crate) retained: usize,
+    pub(crate) uncharged: usize,
 }
 
 impl Default for SharedWork {
@@ -147,18 +164,41 @@ impl Default for SharedWork {
             taken: 0,
             #[cfg(test)]
             last_pass: (0, 0),
+            #[cfg(test)]
+            watched: false,
+            #[cfg(test)]
+            peak: Peak::default(),
         }
     }
 }
 
 impl SharedWork {
-    /// An empty store that shares expressions reading `fewest_cells` cells
-    /// or more, none if `None`, and holds at most `most_bytes`.
-    pub(crate) fn with_settings(fewest_cells: Option<i64>, most_bytes: usize) -> Self {
+    /// An empty store that shares expressions reading
+    /// `fewest_shared_cells` cells or more, none if `None`, and holds at
+    /// most `most_shared_bytes`.
+    pub(crate) fn with_settings(settings: &crate::evaluation::EvaluationSettings) -> Self {
         SharedWork {
-            fewest_cells,
-            most_bytes,
+            fewest_cells: settings.fewest_shared_cells,
+            most_bytes: settings.most_shared_bytes,
+            #[cfg(test)]
+            watched: settings.shared_watched,
             ..SharedWork::default()
+        }
+    }
+
+    /// Under test, when watched, notes what the store is charged against
+    /// what it holds (`peak`).
+    fn watch(&mut self) {
+        #[cfg(test)]
+        if self.watched {
+            let charged = self.bytes;
+            let retained = self.retained();
+            self.peak.charged = self.peak.charged.max(charged);
+            self.peak.retained = self.peak.retained.max(retained);
+            self.peak.uncharged = self
+                .peak
+                .uncharged
+                .max(retained.saturating_sub(charged));
         }
     }
 
@@ -170,6 +210,7 @@ impl SharedWork {
         if let Some(earlier) = self.bound.insert(binding, key.to_owned()) {
             self.bytes -= bound_bytes(&earlier);
         }
+        self.watch();
     }
 
     pub(crate) fn clear(&mut self) {
@@ -185,6 +226,10 @@ impl SharedWork {
             taken: self.taken,
             #[cfg(test)]
             last_pass,
+            #[cfg(test)]
+            watched: self.watched,
+            #[cfg(test)]
+            peak: self.peak,
             ..SharedWork::default()
         };
     }
@@ -635,6 +680,7 @@ impl Model<'_> {
                         record,
                     },
                 );
+                self.evaluation.shared.watch();
             }
         }
         Some(value)
