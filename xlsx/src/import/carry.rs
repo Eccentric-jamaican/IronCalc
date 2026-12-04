@@ -7,7 +7,7 @@ use std::io::Read;
 use ironcalc_base::carried::xml::{self, Element};
 use ironcalc_base::carried::{
     Attributes, BinaryPart, Carried, CarriedProperties, CarriedSheet, CarriedStyles, CarriedText,
-    CarriedTheme, Fragment, OtherSheet, Rel, TextPart,
+    CarriedTheme, ExcelType, Fragment, OtherSheet, Rel, TextPart,
 };
 use ironcalc_base::types::Theme;
 use quick_xml::events::Event;
@@ -578,8 +578,7 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
         }
     }
     let workbook_type = types.of("xl/workbook.xml");
-    if workbook_type != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
-    {
+    if workbook_type != ExcelType::Xlsx.main_type() {
         text.workbook.content_type = workbook_type;
     }
 
