@@ -28,16 +28,41 @@ impl Carried {
     pub fn has_macros(&self) -> bool {
         self.binaries
             .iter()
-            .any(|part| part.content_type == MACROS_CONTENT_TYPE)
-            || self
-                .text
-                .parts
-                .iter()
-                .any(|part| part.content_type == MACROS_CONTENT_TYPE)
+            .any(|part| part.content_type == MACROS_CONTENT_TYPE || self.is_vba_project(&part.path))
+            || self.text.parts.iter().any(|part| {
+                part.content_type == MACROS_CONTENT_TYPE || self.is_vba_project(&part.path)
+            })
+    }
+
+    pub fn is_vba_project(&self, path: &str) -> bool {
+        self.text
+            .workbook
+            .rels
+            .iter()
+            .any(|rel| !rel.external && rel.kind.ends_with(VBA_PROJECT_REL) && rel.target == path)
+    }
+
+    pub fn workbook_type(&self) -> &str {
+        let read = match self.text.workbook.content_type.as_str() {
+            "" => WORKBOOK_TYPE,
+            read => read,
+        };
+        match (self.has_macros(), read) {
+            (true, TEMPLATE_TYPE) => MACRO_TEMPLATE_TYPE,
+            (true, read) if !read.contains(".macroEnabled.") => MACRO_WORKBOOK_TYPE,
+            (_, read) => read,
+        }
     }
 }
 
 pub const MACROS_CONTENT_TYPE: &str = "application/vnd.ms-office.vbaProject";
+const VBA_PROJECT_REL: &str = "/vbaProject";
+pub const WORKBOOK_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
+pub const MACRO_WORKBOOK_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
+const TEMPLATE_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml";
+const MACRO_TEMPLATE_TYPE: &str = "application/vnd.ms-excel.template.macroEnabled.main+xml";
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedText {
