@@ -1904,3 +1904,88 @@ fn a_package_typed_as_a_workbook_without_macros_that_holds_macros_is_written_mac
         no_dangling_relationships(&download);
     }
 }
+
+#[test]
+fn every_excel_package_type_is_read_and_written_by_its_row_of_the_table() {
+    use ironcalc_base::carried::ExcelType;
+    let main_types = [
+        (
+            ExcelType::Xlsx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xlsx",
+            ExcelType::Xlsm,
+        ),
+        (
+            ExcelType::Xlsm,
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            "application/vnd.ms-excel.sheet.macroEnabled.12",
+            "xlsm",
+            ExcelType::Xlsm,
+        ),
+        (
+            ExcelType::Xltx,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+            "xltx",
+            ExcelType::Xltm,
+        ),
+        (
+            ExcelType::Xltm,
+            "application/vnd.ms-excel.template.macroEnabled.main+xml",
+            "application/vnd.ms-excel.template.macroEnabled.12",
+            "xltm",
+            ExcelType::Xltm,
+        ),
+        (
+            ExcelType::Xlam,
+            "application/vnd.ms-excel.addin.macroEnabled.main+xml",
+            "application/vnd.ms-excel.addin.macroEnabled.12",
+            "xlam",
+            ExcelType::Xlam,
+        ),
+    ];
+    assert_eq!(ExcelType::ALL.len(), main_types.len());
+    for (excel, main, mime, extension, with_macros) in main_types {
+        assert_eq!(excel.main_type(), main, "{excel:?}");
+        assert_eq!(excel.mime(), mime, "{excel:?}");
+        assert_eq!(excel.extension(), extension, "{excel:?}");
+        assert_eq!(excel.with_macros(), with_macros, "{excel:?}");
+        assert_eq!(ExcelType::of_main_type(main), Some(excel), "{excel:?}");
+        assert_eq!(ExcelType::of_extension(extension), Some(excel), "{excel:?}");
+        assert_eq!(ExcelType::of_mime(mime), Some(excel), "{excel:?}");
+        let bare = with_parts_replaced(
+            &written(&Model::new_empty("m", "en", "UTC", "en").unwrap()),
+            &[],
+        );
+        let typed = {
+            let types = part(&bare, "[Content_Types].xml").unwrap().replace(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                main,
+            );
+            with_parts_replaced(&bare, &[("[Content_Types].xml", &types)])
+        };
+        for (source, holds, wanted) in [
+            (typed, false, excel),
+            (with_macros_in(main, true), true, with_macros),
+        ] {
+            let model = opened(&source);
+            assert_eq!(model.workbook.carried.has_macros(), holds, "{excel:?}");
+            assert_eq!(model.workbook.carried.excel_type(), wanted, "{excel:?}");
+            let download = written(&model);
+            let types = part(&download, "[Content_Types].xml").unwrap();
+            assert!(
+                types.contains(&format!(
+                    "PartName=\"/xl/workbook.xml\" ContentType=\"{}\"",
+                    wanted.main_type()
+                )),
+                "{excel:?} macros {holds}: {types}"
+            );
+            assert_eq!(
+                opened(&download).workbook.carried.excel_type(),
+                wanted,
+                "{excel:?} macros {holds} read again"
+            );
+        }
+    }
+}
