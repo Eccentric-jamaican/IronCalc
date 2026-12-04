@@ -42,27 +42,124 @@ impl Carried {
             .any(|rel| !rel.external && rel.kind.ends_with(VBA_PROJECT_REL) && rel.target == path)
     }
 
-    pub fn workbook_type(&self) -> &str {
+    pub fn excel_type(&self) -> ExcelType {
         let read = match self.text.workbook.content_type.as_str() {
-            "" => WORKBOOK_TYPE,
-            read => read,
+            "" => ExcelType::Xlsx,
+            read => ExcelType::of_main_type(read).unwrap_or(ExcelType::Xlsx),
         };
-        match (self.has_macros(), read) {
-            (true, TEMPLATE_TYPE) => MACRO_TEMPLATE_TYPE,
-            (true, read) if !read.contains(".macroEnabled.") => MACRO_WORKBOOK_TYPE,
-            (_, read) => read,
+        if self.has_macros() {
+            read.with_macros()
+        } else {
+            read
         }
+    }
+
+    pub fn workbook_type(&self) -> &'static str {
+        self.excel_type().main_type()
     }
 }
 
 pub const MACROS_CONTENT_TYPE: &str = "application/vnd.ms-office.vbaProject";
 const VBA_PROJECT_REL: &str = "/vbaProject";
-pub const WORKBOOK_TYPE: &str =
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml";
-pub const MACRO_WORKBOOK_TYPE: &str = "application/vnd.ms-excel.sheet.macroEnabled.main+xml";
-const TEMPLATE_TYPE: &str =
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml";
-const MACRO_TEMPLATE_TYPE: &str = "application/vnd.ms-excel.template.macroEnabled.main+xml";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExcelType {
+    Xlsx,
+    Xlsm,
+    Xltx,
+    Xltm,
+    Xlam,
+}
+
+struct PackageType {
+    extension: &'static str,
+    main_type: &'static str,
+    mime: &'static str,
+    with_macros: ExcelType,
+}
+
+impl ExcelType {
+    pub const ALL: [ExcelType; 5] = [
+        ExcelType::Xlsx,
+        ExcelType::Xlsm,
+        ExcelType::Xltx,
+        ExcelType::Xltm,
+        ExcelType::Xlam,
+    ];
+
+    const fn package(self) -> PackageType {
+        match self {
+            ExcelType::Xlsx => PackageType {
+                extension: "xlsx",
+                main_type:
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                with_macros: ExcelType::Xlsm,
+            },
+            ExcelType::Xlsm => PackageType {
+                extension: "xlsm",
+                main_type: "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+                mime: "application/vnd.ms-excel.sheet.macroEnabled.12",
+                with_macros: ExcelType::Xlsm,
+            },
+            ExcelType::Xltx => PackageType {
+                extension: "xltx",
+                main_type:
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+                mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+                with_macros: ExcelType::Xltm,
+            },
+            ExcelType::Xltm => PackageType {
+                extension: "xltm",
+                main_type: "application/vnd.ms-excel.template.macroEnabled.main+xml",
+                mime: "application/vnd.ms-excel.template.macroEnabled.12",
+                with_macros: ExcelType::Xltm,
+            },
+            ExcelType::Xlam => PackageType {
+                extension: "xlam",
+                main_type: "application/vnd.ms-excel.addin.macroEnabled.main+xml",
+                mime: "application/vnd.ms-excel.addin.macroEnabled.12",
+                with_macros: ExcelType::Xlam,
+            },
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        self.package().extension
+    }
+
+    pub const fn main_type(self) -> &'static str {
+        self.package().main_type
+    }
+
+    pub const fn mime(self) -> &'static str {
+        self.package().mime
+    }
+
+    pub const fn with_macros(self) -> ExcelType {
+        self.package().with_macros
+    }
+
+    pub fn macro_enabled(self) -> bool {
+        self.with_macros() == self
+    }
+
+    pub fn of_main_type(main_type: &str) -> Option<ExcelType> {
+        Self::ALL
+            .into_iter()
+            .find(|excel| excel.main_type() == main_type)
+    }
+
+    pub fn of_mime(mime: &str) -> Option<ExcelType> {
+        Self::ALL.into_iter().find(|excel| excel.mime() == mime)
+    }
+
+    pub fn of_extension(extension: &str) -> Option<ExcelType> {
+        Self::ALL
+            .into_iter()
+            .find(|excel| excel.extension().eq_ignore_ascii_case(extension))
+    }
+}
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedText {
