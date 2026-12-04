@@ -22,7 +22,7 @@ use std::{
     io::{Seek, Write},
 };
 
-use ironcalc_base::carried::{left_out, CarriedText, Rel};
+use ironcalc_base::carried::{left_out, CarriedText, Rel, MACROS_CONTENT_TYPE};
 use ironcalc_base::expressions::utils::number_to_column;
 use ironcalc_base::types::{SheetState, Workbook, Worksheet};
 use ironcalc_base::{get_milliseconds_since_epoch, Model};
@@ -40,11 +40,7 @@ fn get_content_types_xml(
     text: &CarriedText,
     written: &[(String, String)],
 ) -> String {
-    let main_type = if text.workbook.content_type.is_empty() {
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
-    } else {
-        text.workbook.content_type.as_str()
-    };
+    let main_type = workbook.carried.workbook_type();
     // A list of all files in the zip
     let mut content = vec![
         r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">"#.to_string(),
@@ -159,7 +155,12 @@ pub fn save_xlsx_to_writer<W: Write + Seek>(model: &Model, writer: W) -> Result<
     }
     for part in &workbook.carried.binaries {
         if reachable.contains(&part.path) {
-            written_parts.push((part.path.clone(), part.content_type.clone()));
+            let content_type = if workbook.carried.is_vba_project(&part.path) {
+                MACROS_CONTENT_TYPE.to_string()
+            } else {
+                part.content_type.clone()
+            };
+            written_parts.push((part.path.clone(), content_type));
         }
     }
     let present = |rel: &Rel| rel.external || reachable.contains(&rel.target);
