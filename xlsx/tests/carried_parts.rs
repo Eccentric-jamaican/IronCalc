@@ -697,6 +697,199 @@ fn a_custom_xml_binding_moves_with_its_cells_and_other_custom_xml_stays_as_it_wa
     );
 }
 
+fn with_custom_items(bytes: &[u8], items: &[(&str, &str)]) -> Vec<u8> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let mut workbook_rels = String::new();
+    let mut overrides = String::new();
+    let mut added: Vec<(String, String)> = Vec::new();
+    for (index, (number, xml)) in items.iter().enumerate() {
+        workbook_rels.push_str(&format!(
+            "<Relationship Id=\"rId8{index}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\" Target=\"../customXml/item{number}.xml\"/>"
+        ));
+        overrides.push_str(&format!(
+            "<Override PartName=\"/customXml/itemProps{number}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/>"
+        ));
+        added.push((format!("customXml/item{number}.xml"), xml.to_string()));
+        added.push((
+            format!("customXml/_rels/item{number}.xml.rels"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\" Target=\"itemProps{number}.xml\"/>\
+</Relationships>"
+            ),
+        ));
+        added.push((
+            format!("customXml/itemProps{number}.xml"),
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\
+<ds:datastoreItem ds:itemID=\"{{7A0B1C2D-3E4F-4061-8273-94A5B6C7D8{index:02}}}\" xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\"><ds:schemaRefs/></ds:datastoreItem>"
+            ),
+        ));
+    }
+    for index in 0..archive.len() {
+        let mut file = archive.by_index(index).unwrap();
+        if file.is_dir() {
+            continue;
+        }
+        let name = file.name().unwrap().to_string();
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).unwrap();
+        let text = String::from_utf8(data.clone()).unwrap_or_default();
+        let data = match name.as_str() {
+            "xl/_rels/workbook.xml.rels" => text
+                .replace(
+                    "</Relationships>",
+                    &format!("{workbook_rels}</Relationships>"),
+                )
+                .into_bytes(),
+            "[Content_Types].xml" => text
+                .replace("</Types>", &format!("{overrides}</Types>"))
+                .into_bytes(),
+            _ => data,
+        };
+        writer.start_file(name.as_str(), options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    for (name, text) in added {
+        writer.start_file(name, options).unwrap();
+        writer.write_all(text.as_bytes()).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+fn spaced_item(reference: &str, sheet: &str, cell: &str, binding: bool) -> String {
+    let element = if binding {
+        format!("<binding  ref = '{reference}'  id=\"7\" />")
+    } else {
+        String::new()
+    };
+    format!(
+        "<?xml version='1.0' encoding='UTF-8'?>\n<!-- kept as uploaded -->\n<data  xmlns:x = 'urn:example:x' >\n  <memo kind = 'note'>&#65;&amp;B &#x42; &apos;</memo>\n  {element}\n  <?keep this?>\n  <x:binding><x:sheet >{sheet}</x:sheet ><x:cell>{cell}</x:cell></x:binding>\n</data >\n"
+    )
+}
+
+#[test]
+fn an_edited_custom_xml_item_keeps_every_byte_it_does_not_move_or_remove() {
+    let spaced = spaced_item("Sales!$B$2", "Sales", "A1", true);
+    let source = with_custom_items(
+        CARRY,
+        &[
+            ("8", spaced.as_str()),
+            (
+                "9",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding ref=\"Sales!$B$2\"/><!-- keep me --></data>",
+            ),
+            (
+                "10",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><?app keep?><binding ref=\"Sales!$B$2\"/></data>",
+            ),
+            (
+                "11",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding sheet=\"Sales\" ref=\"Sales!$B$2\"/><binding sheet=\"Pivot\" ref=\"Sales!$B$5\"/></data>",
+            ),
+        ],
+    );
+    let mut model = UserModel::from_model(opened(&source));
+    let untouched = written(model.get_model());
+    assert_eq!(
+        part(&untouched, "customXml/item8.xml"),
+        Some(spaced.clone())
+    );
+
+    model.insert_rows(0, 1, 1).unwrap();
+    let moved = written(model.get_model());
+    assert_eq!(
+        part(&moved, "customXml/item8.xml"),
+        Some(spaced_item("Sales!$B$3", "Sales", "A2", true))
+    );
+    assert_eq!(
+        part(&moved, "customXml/item11.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding sheet=\"Sales\" ref=\"Sales!$B$3\"/><binding sheet=\"Pivot\" ref=\"Sales!$B$6\"/></data>"
+    );
+    model.undo().unwrap();
+
+    model.rename_sheet(0, "Q1's").unwrap();
+    let renamed = written(model.get_model());
+    assert_eq!(
+        part(&renamed, "customXml/item8.xml"),
+        Some(spaced_item(
+            "&apos;Q1&apos;&apos;s&apos;!$B$2",
+            "Q1's",
+            "A1",
+            true
+        ))
+    );
+    assert_eq!(
+        part(&renamed, "customXml/item11.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding sheet=\"Q1's\" ref=\"'Q1''s'!$B$2\"/><binding sheet=\"Pivot\" ref=\"'Q1''s'!$B$5\"/></data>"
+    );
+    model.undo().unwrap();
+
+    model.delete_rows(0, 2, 3).unwrap();
+    let deleted = written(model.get_model());
+    assert_eq!(
+        part(&deleted, "customXml/item8.xml"),
+        Some(spaced_item("", "Sales", "A1", false))
+    );
+    assert_eq!(
+        part(&deleted, "customXml/item9.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><!-- keep me --></data>"
+    );
+    assert_eq!(
+        part(&deleted, "customXml/item10.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><?app keep?></data>"
+    );
+    assert_eq!(
+        part(&deleted, "customXml/item11.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding sheet=\"Pivot\" ref=\"Sales!$B$2\"/></data>"
+    );
+    for number in ["8", "9", "10", "11"] {
+        assert!(
+            part(&deleted, &format!("customXml/itemProps{number}.xml")).is_some(),
+            "{number}"
+        );
+        let rels = part(&deleted, "xl/_rels/workbook.xml.rels").unwrap();
+        assert!(
+            rels.contains(&format!("customXml/item{number}.xml")),
+            "{rels}"
+        );
+    }
+    no_dangling_relationships(&deleted);
+    model.undo().unwrap();
+
+    model.delete_sheet(1).unwrap();
+    let without_pivot = written(model.get_model());
+    assert_eq!(
+        part(&without_pivot, "customXml/item11.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><binding sheet=\"Sales\" ref=\"Sales!$B$2\"/></data>"
+    );
+    assert_eq!(
+        part(&without_pivot, "customXml/item8.xml"),
+        Some(spaced.clone())
+    );
+    model.undo().unwrap();
+
+    model.delete_sheet(0).unwrap();
+    let gone = written(model.get_model());
+    assert!(part(&gone, "customXml/item11.xml").is_none());
+    assert!(part(&gone, "customXml/itemProps11.xml").is_none());
+    assert_eq!(
+        part(&gone, "customXml/item8.xml"),
+        Some(
+            "<?xml version='1.0' encoding='UTF-8'?>\n<!-- kept as uploaded -->\n<data  xmlns:x = 'urn:example:x' >\n  <memo kind = 'note'>&#65;&amp;B &#x42; &apos;</memo>\n  \n  <?keep this?>\n  \n</data >\n"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        part(&gone, "customXml/item9.xml").unwrap(),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><data><!-- keep me --></data>"
+    );
+    no_dangling_relationships(&gone);
+}
+
 fn with_prefixed_custom_properties(bytes: &[u8]) -> Vec<u8> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
     let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));

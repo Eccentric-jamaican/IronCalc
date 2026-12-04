@@ -54,6 +54,25 @@ fn xml_is_written_back_as_it_was_read() {
 }
 
 #[test]
+fn an_edited_document_keeps_every_byte_no_edit_touched() {
+    let text = "\u{feff}<?xml version='1.0'?>\r\n<!DOCTYPE r>\r\n<r  a = 'x &amp; y'\tb=\"2\" >\r\n  <k v='&#65;'/>\r\n  <gone/><!-- c -->\r\n  <t>1 &lt; 2</t>\r\n</r >\r\n";
+    let mut document = xml::parse_document(text).unwrap();
+    assert_eq!(document.to_xml(), text);
+    document.root.set("b", "3");
+    document.root.set("a", "it's");
+    document
+        .root
+        .retain_elements(|element| element.local() != "gone");
+    document.root.child_mut("t").unwrap().set_text("2 < 3");
+    assert_eq!(
+        document.to_xml(),
+        "\u{feff}<?xml version='1.0'?>\r\n<!DOCTYPE r>\r\n<r  a = 'it&apos;s'\tb=\"3\" >\r\n  <k v='&#65;'/>\r\n  <!-- c -->\r\n  <t>2 &lt; 3</t>\r\n</r >\r\n"
+    );
+    let fragment = xml::parse_element("<v  x = '1'/>").unwrap();
+    assert_eq!(fragment.to_xml(), "<v  x = '1'/>");
+}
+
+#[test]
 fn formulas_move_the_way_excel_moves_them() {
     let cases: &[(Shift, Option<&str>, &str, &str, bool)] = &[
         (
