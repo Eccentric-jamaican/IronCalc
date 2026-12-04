@@ -1800,3 +1800,107 @@ fn document_properties_come_back_as_the_source_wrote_them_empty_fields_included(
         }
     }
 }
+
+fn with_macros_in(main_type: &str, bin_default: bool) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, data) in parts(&written(&Model::new_empty("m", "en", "UTC", "en").unwrap())) {
+        let data = if name == "[Content_Types].xml" {
+            let text = String::from_utf8(data).unwrap().replace(
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                main_type,
+            );
+            if bin_default {
+                text.replace(
+                    "<Default Extension=\"rels\"",
+                    "<Default Extension=\"bin\" ContentType=\"application/vnd.ms-office.vbaProject\"/><Default Extension=\"rels\"",
+                )
+                .into_bytes()
+            } else {
+                text.into_bytes()
+            }
+        } else if name == "xl/_rels/workbook.xml.rels" {
+            String::from_utf8(data)
+                .unwrap()
+                .replace("</Relationships>", "<Relationship Id=\"rId99\" Type=\"http://schemas.microsoft.com/office/2006/relationships/vbaProject\" Target=\"vbaProject.bin\"/></Relationships>")
+                .into_bytes()
+        } else {
+            data
+        };
+        zip.start_file(name, options).unwrap();
+        zip.write_all(&data).unwrap();
+    }
+    zip.start_file("xl/vbaProject.bin", options).unwrap();
+    zip.write_all(&[0xd0, 0xcf, 0x11, 0xe0, 4, 5, 6]).unwrap();
+    zip.finish().unwrap().into_inner()
+}
+
+#[test]
+fn a_package_typed_as_a_workbook_without_macros_that_holds_macros_is_written_macro_enabled() {
+    let cases = [
+        (
+            "workbook, macros registered by extension",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            true,
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        ),
+        (
+            "workbook, macros found by relationship only",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+            false,
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        ),
+        (
+            "template",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+            true,
+            "application/vnd.ms-excel.template.macroEnabled.main+xml",
+        ),
+        (
+            "already macro-enabled",
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+            false,
+            "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
+        ),
+    ];
+    for (kind, main_type, bin_default, expected) in cases {
+        let model = opened(&with_macros_in(main_type, bin_default));
+        assert!(model.workbook.carried.has_macros(), "{kind}");
+        let download = written(&model);
+        let types = part(&download, "[Content_Types].xml").unwrap();
+        let declared = ironcalc_base::carried::xml::parse_document(&types).unwrap();
+        let type_of = |path: &str, extension: &str| {
+            let entries: Vec<_> = declared.root.elements().collect();
+            entries
+                .iter()
+                .find(|entry| entry.local() == "Override" && entry.get("PartName") == Some(path))
+                .or_else(|| {
+                    entries.iter().find(|entry| {
+                        entry.local() == "Default" && entry.get("Extension") == Some(extension)
+                    })
+                })
+                .and_then(|entry| entry.get("ContentType"))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            type_of("/xl/workbook.xml", "xml").as_deref(),
+            Some(expected),
+            "{kind}: {types}"
+        );
+        assert_eq!(
+            type_of("/xl/vbaProject.bin", "bin").as_deref(),
+            Some("application/vnd.ms-office.vbaProject"),
+            "{kind}: {types}"
+        );
+        let macros = parts(&download)
+            .into_iter()
+            .find(|(name, _)| name == "xl/vbaProject.bin")
+            .map(|(_, data)| data);
+        assert_eq!(
+            macros,
+            Some(vec![0xd0, 0xcf, 0x11, 0xe0, 4, 5, 6]),
+            "{kind}"
+        );
+        no_dangling_relationships(&download);
+    }
+}
