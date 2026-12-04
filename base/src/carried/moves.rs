@@ -928,6 +928,7 @@ impl CarriedText {
                         && rebind(&mut document.root, shift) == Rebound::Gone;
                     if root_gone {
                         lost += 1;
+                        document.root = bare_root(&document.root);
                     } else {
                         unbind(&mut document.root, shift, &mut lost);
                     }
@@ -938,7 +939,7 @@ impl CarriedText {
                             why: "the cells or the sheet it binds were deleted".to_string(),
                         });
                     }
-                    if root_gone || (lost > 0 && holds_nothing(&document)) {
+                    if lost > 0 && holds_nothing(&document) {
                         gone_parts.insert(part.path.clone());
                         continue;
                     }
@@ -1221,23 +1222,40 @@ fn binding_field(element: &Element, name: &str) -> Option<String> {
         })
 }
 
-/// Writes a field of a `binding` element where it was read.
 fn set_binding_field(element: &mut Element, name: &str, value: &str) {
+    let Some(read) = binding_field(element, name) else {
+        return;
+    };
+    let trimmed = read.trim_start_matches(xml::is_xml_space);
+    let start = read.len() - trimmed.len();
+    let end = start + trimmed.trim_end_matches(xml::is_xml_space).len();
+    let value = format!("{}{value}{}", &read[..start], &read[end..]);
     if let Some(key) = element
         .attributes
         .iter()
         .find(|(key, _)| xml::local(key) == name)
         .map(|(key, _)| key.clone())
     {
-        element.set(&key, value);
+        element.set(&key, &value);
         return;
     }
     if let Some(child) = element
         .elements_mut()
         .find(|child| child.local() == name && child.elements().next().is_none())
     {
-        child.set_text(value);
+        child.set_text(&value);
     }
+}
+
+fn bare_root(root: &Element) -> Element {
+    let mut bare = Element::new(&root.name);
+    bare.attributes = root
+        .attributes
+        .iter()
+        .filter(|(key, _)| key == "xmlns" || key.starts_with("xmlns:"))
+        .cloned()
+        .collect();
+    bare
 }
 
 /// What an edit did to a custom XML `binding` element.
@@ -1251,16 +1269,12 @@ enum Rebound {
     Gone,
 }
 
-/// The cell fields of a binding that name cells: `ref`, `range` or `cell`
-/// holding a whole `Sheet!A1` reference whatever a `sheet` field beside it
-/// says, or, with a `sheet` field beside them, a plain `A1` or `A1:C9` on
-/// that sheet. The flag is true for a whole reference.
 fn cell_fields(element: &Element, sheet: Option<&str>) -> Vec<(&'static str, String, bool)> {
     ["ref", "range", "cell"]
         .into_iter()
         .filter_map(|name| {
             let value = binding_field(element, name)?;
-            let trimmed = value.trim();
+            let trimmed = value.trim_matches(xml::is_xml_space);
             if refs::is_sheet_reference(trimmed) {
                 return Some((name, trimmed.to_string(), true));
             }
@@ -1270,16 +1284,9 @@ fn cell_fields(element: &Element, sheet: Option<&str>) -> Vec<(&'static str, Str
         .collect()
 }
 
-/// Moves a custom XML `binding` element, the one structure in custom XML
-/// that is taken to bind cells. It binds cells only when a `ref`, `range` or
-/// `cell` field names them, either as a whole `Sheet!A1` reference or, with
-/// a `sheet` field beside it, as `A1` on that sheet. Fields are attributes or
-/// child elements. A binding with no such field is not touched, not even its
-/// `sheet`. Any other element, attribute or text in custom XML is never read
-/// as a reference. The fields move together: when any of them loses its
-/// cells or its sheet, the binding goes and none of them is rewritten.
 fn rebind(element: &mut Element, shift: &Shift) -> Rebound {
-    let sheet = binding_field(element, "sheet").map(|sheet| sheet.trim().to_string());
+    let sheet = binding_field(element, "sheet")
+        .map(|sheet| sheet.trim_matches(xml::is_xml_space).to_string());
     let fields = cell_fields(element, sheet.as_deref());
     if fields.is_empty() {
         return Rebound::NoCells;
@@ -1330,26 +1337,19 @@ fn unbind(element: &mut Element, shift: &Shift, lost: &mut usize) {
     });
 }
 
-/// True when a custom XML item left after removing bindings holds nothing:
-/// its root has no element, text, comment or processing instruction and no
-/// attribute other than a namespace declaration, and only the XML
-/// declaration and white space sit outside the root.
 fn holds_nothing(document: &xml::Document) -> bool {
     let root = &document.root;
-    let declaration = |node: &Node| match node {
-        Node::Instruction(text) => text.trim_start().starts_with("xml ") || text.trim() == "xml",
-        Node::Text(text) => text.trim().is_empty(),
+    let declaration_or_space = |node: &Node| match node {
+        Node::Instruction(text) => xml::is_xml_declaration(text),
+        Node::Text(text) => text.chars().all(xml::is_xml_space),
         _ => false,
     };
     document
         .before
         .iter()
         .chain(&document.after)
-        .all(declaration)
-        && root
-            .children
-            .iter()
-            .all(|node| matches!(node, Node::Text(text) if text.trim().is_empty()))
+        .all(declaration_or_space)
+        && root.is_blank()
         && root
             .attributes
             .iter()

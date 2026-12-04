@@ -19,6 +19,7 @@ pub enum Node {
     Comment(String),
     /// A processing instruction, as written between `<?` and `?>`.
     Instruction(String),
+    Doctype(String),
 }
 
 /// An element: its name as written (with its prefix), its attributes in
@@ -162,9 +163,72 @@ impl Element {
         text
     }
 
-    /// Replaces the text inside the element, which must hold no element.
     pub fn set_text(&mut self, text: &str) {
-        self.children = vec![Node::Text(text.to_string())];
+        let old: Vec<char> = self.text().chars().collect();
+        let new: Vec<char> = text.chars().collect();
+        if old == new {
+            return;
+        }
+        let (prefix, suffix) = common_ends(&old, &new);
+        let cut = prefix..old.len() - suffix;
+        let insert: String = new[prefix..new.len() - suffix].iter().collect();
+        let last = self
+            .children
+            .iter()
+            .rposition(|node| matches!(node, Node::Text(_) | Node::CData(_)));
+        let Some(last) = last else {
+            self.children.push(Node::Text(text.to_string()));
+            return;
+        };
+        let mut offset = 0;
+        let mut inserted = false;
+        for (index, node) in self.children.iter_mut().enumerate() {
+            let (Node::Text(part) | Node::CData(part)) = node else {
+                continue;
+            };
+            let chars: Vec<char> = part.chars().collect();
+            let start = offset;
+            let end = offset + chars.len();
+            offset = end;
+            let from = cut.start.clamp(start, end) - start;
+            let to = cut.end.clamp(start, end) - start;
+            let here = !inserted && (cut.start < end || index == last);
+            if from == to && !here {
+                continue;
+            }
+            let mut next: String = chars[..from].iter().collect();
+            if here {
+                next.push_str(&insert);
+                inserted = true;
+            }
+            next.extend(&chars[to..]);
+            *part = next;
+        }
+    }
+
+    pub fn is_blank(&self) -> bool {
+        let spans = self.source.0.as_deref();
+        let mut position = spans.and_then(|spans| spans.content_start).unwrap_or(0);
+        self.children.iter().all(|node| {
+            let Node::Text(value) = node else {
+                return false;
+            };
+            let raw = spans.and_then(|spans| {
+                spans.children.iter().find_map(|span| match span {
+                    ChildSpan::Node(range, found) if range.start >= position && found == node => {
+                        Some((range.end, &spans.text[range.clone()]))
+                    }
+                    _ => None,
+                })
+            });
+            match raw {
+                Some((end, raw)) => {
+                    position = end;
+                    raw.chars().all(is_xml_space)
+                }
+                None => value.chars().all(is_xml_space),
+            }
+        })
     }
 
     /// Calls `visit` on the element and every element below it, parents first.
@@ -193,6 +257,65 @@ impl Element {
 /// The part of a name after its prefix.
 pub fn local(name: &str) -> &str {
     name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+pub fn is_xml_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+pub fn is_xml_declaration(instruction: &str) -> bool {
+    instruction
+        .strip_prefix("xml")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_xml_space))
+}
+
+fn common_ends(old: &[char], new: &[char]) -> (usize, usize) {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    (prefix, suffix)
+}
+
+fn raw_starts(raw: &str) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while let Some(c) = raw[at..].chars().next() {
+        starts.push(at);
+        at += match c {
+            '&' => raw[at..].find(';').map_or(1, |end| end + 1),
+            '\r' if raw[at + 1..].starts_with('\n') => 2,
+            _ => c.len_utf8(),
+        };
+    }
+    starts
+}
+
+fn patched(
+    raw: &str,
+    old: &str,
+    new: &str,
+    attribute: bool,
+    escape: impl Fn(&str, &mut String),
+) -> Option<String> {
+    let starts = raw_starts(raw);
+    let old: Vec<char> = old.chars().collect();
+    let new_chars: Vec<char> = new.chars().collect();
+    if starts.len() != old.len() {
+        return None;
+    }
+    let (prefix, suffix) = common_ends(&old, &new_chars);
+    let at = |unit: usize| starts.get(unit).copied().unwrap_or(raw.len());
+    let mut out = raw[..at(prefix)].to_string();
+    let insert: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+    escape(&insert, &mut out);
+    out.push_str(&raw[at(old.len() - suffix)..]);
+    (unescape(&out, attribute).ok()?.as_ref() == new).then_some(out)
 }
 
 /// A document: what comes before the root element (the declaration and any
@@ -309,6 +432,11 @@ fn write_node(node: &Node, out: &mut String) {
             out.push_str(text);
             out.push_str("?>");
         }
+        Node::Doctype(text) => {
+            out.push_str("<!");
+            out.push_str(text);
+            out.push('>');
+        }
     }
 }
 
@@ -362,7 +490,13 @@ fn write_in_place(element: &Element, spans: &Spans, out: &mut String) {
                 Some(span) if span.value == *value => out.push_str(&text[span.whole.clone()]),
                 Some(span) => {
                     out.push_str(&text[span.whole.start..span.value_start]);
-                    escape_quoted(value, span.quote, out);
+                    let raw = &text[span.value_start..span.whole.end - span.quote.len_utf8()];
+                    let escape =
+                        |part: &str, out: &mut String| escape_quoted(part, span.quote, out);
+                    match patched(raw, &span.value, value, true, escape) {
+                        Some(raw) => out.push_str(&raw),
+                        None => escape_quoted(value, span.quote, out),
+                    }
                     out.push(span.quote);
                 }
                 None => {
@@ -424,12 +558,30 @@ fn write_children_in_place(element: &Element, spans: &Spans, out: &mut String) {
                     }
                     _ => None,
                 });
-                match found {
-                    Some(range) => {
+                let edited = match (found.is_none(), other) {
+                    (true, Node::Text(value)) => {
+                        spans.children.iter().find_map(|span| match span {
+                            ChildSpan::Node(range, Node::Text(old)) if range.start >= position => {
+                                Some((
+                                    range.end,
+                                    patched(&text[range.clone()], old, value, false, escape_text)?,
+                                ))
+                            }
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                match (found, edited) {
+                    (Some(range), _) => {
                         out.push_str(&text[range.clone()]);
                         position = range.end;
                     }
-                    None => write_node(other, out),
+                    (None, Some((end, raw))) => {
+                        out.push_str(&raw);
+                        position = end;
+                    }
+                    (None, None) => write_node(other, out),
                 }
             }
         }
@@ -468,6 +620,49 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| format!("XML ends before '{end}'"))?;
         self.at += found + end.len();
         Ok(&rest[..found])
+    }
+
+    fn markup(&mut self) -> Result<&'a str, String> {
+        let rest = self.rest();
+        let mut depth = 0usize;
+        let mut quote = None;
+        let mut index = 0;
+        while let Some(c) = rest[index..].chars().next() {
+            let skip = match (quote, c) {
+                (Some(open), _) if c == open => {
+                    quote = None;
+                    None
+                }
+                (Some(_), _) => None,
+                (None, '"' | '\'') => {
+                    quote = Some(c);
+                    None
+                }
+                (None, '<') if depth > 0 && rest[index..].starts_with("<!--") => Some("-->"),
+                (None, '<') if depth > 0 && rest[index..].starts_with("<?") => Some("?>"),
+                (None, '[') => {
+                    depth += 1;
+                    None
+                }
+                (None, ']') => {
+                    depth = depth.saturating_sub(1);
+                    None
+                }
+                (None, '>') if depth == 0 => {
+                    self.at += index + 1;
+                    return Ok(&rest[..index]);
+                }
+                _ => None,
+            };
+            index += match skip {
+                Some(end) => rest[index..]
+                    .find(end)
+                    .map(|found| found + end.len())
+                    .ok_or_else(|| format!("XML ends before '{end}'"))?,
+                None => c.len_utf8(),
+            };
+        }
+        Err("XML declaration is not closed".to_string())
     }
 
     fn skip_space(&mut self) {
@@ -612,8 +807,8 @@ impl<'a> Reader<'a> {
                 self.at += 2;
                 Node::Instruction(self.take_until("?>")?.to_string())
             } else if self.starts("<!") {
-                self.take_until(">")?;
-                continue;
+                self.at += 2;
+                Node::Doctype(self.markup()?.to_string())
             } else if self.starts("<") {
                 let element = self.element()?;
                 spans.push(ChildSpan::Element(start..self.at));
