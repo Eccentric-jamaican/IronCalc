@@ -1051,3 +1051,226 @@ fn a_cut_property_says_where_the_note_with_every_drop_is() {
         );
     }
 }
+
+const AROUND_BEFORE: &str = "<?xml version=\"1.0\"?>\n<!DOCTYPE data [<!ELEMENT data ANY> <!ATTLIST data note CDATA \"a>b\">]>\n<!-- around -->\n<?app around?>\n";
+
+fn field_item(field: &str, sheet: &str, row: &str) -> String {
+    let field = field.replace("{S}", sheet).replace("{R}", row);
+    format!(
+        "{AROUND_BEFORE}<data>&#160;<?app around?><![CDATA[ around ]]><!-- around -->&#65;&amp;{field}&#x42;<!-- around --></data>\n<!-- after -->\n"
+    )
+}
+
+#[test]
+fn a_moved_field_keeps_every_node_inside_and_around_it() {
+    let fields: [(&str, &str, &str); 6] = [
+        (
+            "comment",
+            "<binding><ref><!-- before -->{S}!$B$<!-- inside -->{R}<!-- after --></ref></binding>",
+            "'Q1''s'",
+        ),
+        (
+            "processing instruction",
+            "<binding><ref><?app before?>{S}!$B$<?app inside?>{R}<?app after?></ref></binding>",
+            "'Q1''s'",
+        ),
+        (
+            "CDATA",
+            "<binding><ref><![CDATA[{S}!]]>$B$<![CDATA[{R}]]></ref></binding>",
+            "'Q1''s'",
+        ),
+        (
+            "character references in text",
+            "<binding><ref>&#32;{S}&#33;&#36;B&#x24;{R}&#10;</ref></binding>",
+            "'Q1''s'",
+        ),
+        (
+            "character references in an attribute",
+            "<binding  ref = '&#32;{S}&#33;&#36;B&#x24;{R}'  id=\"7\" />",
+            "&apos;Q1&apos;&apos;s&apos;",
+        ),
+        (
+            "every kind at once",
+            "<b:binding xmlns:b=\"urn:example:bind\"><b:sheet><!-- s --><?app s?>{N}<![CDATA[]]></b:sheet><b:cell>&#x20;<!-- c -->B<?app c?>{R}<![CDATA[ ]]></b:cell></b:binding>",
+            "'Q1''s'",
+        ),
+    ];
+    let numbers: Vec<String> = (0..fields.len())
+        .map(|index| (20 + index).to_string())
+        .collect();
+    let items: Vec<String> = fields
+        .iter()
+        .map(|(_, field, _)| field_item(&field.replace("{N}", "Sales"), "Sales", "2"))
+        .collect();
+    let pairs: Vec<(&str, &str)> = numbers
+        .iter()
+        .zip(&items)
+        .map(|(number, item)| (number.as_str(), item.as_str()))
+        .collect();
+    let source = with_custom_items(CARRY, &pairs);
+    let mut model = UserModel::from_model(opened(&source));
+    let untouched = written(model.get_model());
+    for ((kind, _, _), (number, item)) in fields.iter().zip(&pairs) {
+        assert_eq!(
+            part(&untouched, &format!("customXml/item{number}.xml")).as_deref(),
+            Some(*item),
+            "{kind} as read"
+        );
+    }
+
+    model.insert_rows(0, 1, 1).unwrap();
+    let moved = written(model.get_model());
+    for ((kind, field, _), number) in fields.iter().zip(&numbers) {
+        assert_eq!(
+            part(&moved, &format!("customXml/item{number}.xml")),
+            Some(field_item(&field.replace("{N}", "Sales"), "Sales", "3")),
+            "{kind} after a row insert"
+        );
+    }
+    model.undo().unwrap();
+
+    model.rename_sheet(0, "Q1's").unwrap();
+    let renamed = written(model.get_model());
+    for ((kind, field, quoted), number) in fields.iter().zip(&numbers) {
+        assert_eq!(
+            part(&renamed, &format!("customXml/item{number}.xml")),
+            Some(field_item(&field.replace("{N}", "Q1's"), quoted, "2")),
+            "{kind} after a rename"
+        );
+    }
+    model.undo().unwrap();
+
+    model.delete_rows(0, 2, 1).unwrap();
+    let deleted = written(model.get_model());
+    for ((kind, _, _), number) in fields.iter().zip(&numbers) {
+        assert_eq!(
+            part(&deleted, &format!("customXml/item{number}.xml")),
+            Some(format!(
+                "{AROUND_BEFORE}<data>&#160;<?app around?><![CDATA[ around ]]><!-- around -->&#65;&amp;&#x42;<!-- around --></data>\n<!-- after -->\n"
+            )),
+            "{kind} after its row is deleted"
+        );
+        assert!(part(&deleted, &format!("customXml/itemProps{number}.xml")).is_some());
+    }
+    no_dangling_relationships(&deleted);
+}
+
+#[test]
+fn a_removed_binding_leaves_every_node_that_survives_it_in_a_valid_item() {
+    let cases: [(&str, &str, Option<&str>); 13] = [
+        (
+            "comment before a root binding",
+            "<?xml version=\"1.0\"?><!-- c --><binding ref=\"Sales!$B$2\"/>",
+            Some("<?xml version=\"1.0\"?><!-- c --><binding/>"),
+        ),
+        (
+            "processing instruction after a root binding",
+            "<?xml version=\"1.0\"?><binding ref=\"Sales!$B$2\">\n<memo>gone with it</memo></binding><?app keep?>",
+            Some("<?xml version=\"1.0\"?><binding/><?app keep?>"),
+        ),
+        (
+            "comment and processing instruction around a prefixed root binding",
+            "<?xml version=\"1.0\"?>\n<!-- c -->\n<b:binding xmlns:b=\"urn:example:bind\" id=\"7\" b:ref=\"Sales!$B$2\"/>\n<?app keep?>\n",
+            Some("<?xml version=\"1.0\"?>\n<!-- c -->\n<b:binding xmlns:b=\"urn:example:bind\"/>\n<?app keep?>\n"),
+        ),
+        (
+            "DOCTYPE before a root binding",
+            "<?xml version=\"1.0\"?><!DOCTYPE binding [<!ELEMENT binding ANY>]><binding ref=\"Sales!$B$2\"/>",
+            Some("<?xml version=\"1.0\"?><!DOCTYPE binding [<!ELEMENT binding ANY>]><binding/>"),
+        ),
+        (
+            "tab-separated declaration and a root binding",
+            "<?xml\tversion=\"1.0\"\tencoding=\"UTF-8\"?>\r\n<binding ref=\"Sales!$B$2\"/>\r\n",
+            None,
+        ),
+        (
+            "non-breaking space reference beside a binding",
+            "<?xml version=\"1.0\"?><data>&#160;<binding ref=\"Sales!$B$2\"/></data>",
+            Some("<?xml version=\"1.0\"?><data>&#160;</data>"),
+        ),
+        (
+            "space reference beside a binding",
+            "<?xml version=\"1.0\"?><data><binding ref=\"Sales!$B$2\"/>&#32;</data>",
+            Some("<?xml version=\"1.0\"?><data>&#32;</data>"),
+        ),
+        (
+            "CDATA beside a binding",
+            "<?xml version=\"1.0\"?><data><![CDATA[ ]]><binding ref=\"Sales!$B$2\"/></data>",
+            Some("<?xml version=\"1.0\"?><data><![CDATA[ ]]></data>"),
+        ),
+        (
+            "DOCTYPE before a root holding a binding",
+            "<?xml version=\"1.0\"?>\n<!DOCTYPE data>\n<data><binding ref=\"Sales!$B$2\"/></data>",
+            Some("<?xml version=\"1.0\"?>\n<!DOCTYPE data>\n<data></data>"),
+        ),
+        (
+            "comment after a root holding a binding",
+            "<?xml version=\"1.0\"?><data> <binding ref=\"Sales!$B$2\"/> </data><!-- after -->",
+            Some("<?xml version=\"1.0\"?><data>  </data><!-- after -->"),
+        ),
+        (
+            "tab-separated declaration and XML white space only",
+            "<?xml\tversion=\"1.0\"?>\n<data xmlns=\"urn:example:data\">\r\n\t<binding ref=\"Sales!$B$2\"/> </data>\n",
+            None,
+        ),
+        (
+            "a stylesheet instruction is not the declaration",
+            "<?xml-stylesheet href=\"a.xsl\"?><data><binding ref=\"Sales!$B$2\"/></data>",
+            Some("<?xml-stylesheet href=\"a.xsl\"?><data></data>"),
+        ),
+        (
+            "non-breaking space written as itself",
+            "<?xml version=\"1.0\"?><data>\u{a0}<binding ref=\"Sales!$B$2\"/></data>",
+            Some("<?xml version=\"1.0\"?><data>\u{a0}</data>"),
+        ),
+    ];
+    let numbers: Vec<String> = (0..cases.len())
+        .map(|index| (40 + index).to_string())
+        .collect();
+    let pairs: Vec<(&str, &str)> = numbers
+        .iter()
+        .zip(&cases)
+        .map(|(number, (_, item, _))| (number.as_str(), *item))
+        .collect();
+    let source = with_custom_items(CARRY, &pairs);
+    let mut model = UserModel::from_model(opened(&source));
+    model.delete_rows(0, 2, 1).unwrap();
+    let deleted = written(model.get_model());
+    let workbook_rels = part(&deleted, "xl/_rels/workbook.xml.rels").unwrap();
+    for ((kind, _, expected), number) in cases.iter().zip(&numbers) {
+        let item = part(&deleted, &format!("customXml/item{number}.xml"));
+        assert_eq!(item.as_deref(), *expected, "{kind}");
+        let props = part(&deleted, &format!("customXml/itemProps{number}.xml"));
+        let linked = workbook_rels.contains(&format!("customXml/item{number}.xml\""));
+        assert_eq!(props.is_some(), expected.is_some(), "{kind} properties");
+        assert_eq!(linked, expected.is_some(), "{kind} relationship");
+        if let Some(item) = item {
+            assert!(
+                ironcalc_base::carried::xml::parse_document(&item).is_ok(),
+                "{kind} is not a document: {item}"
+            );
+        }
+    }
+    no_dangling_relationships(&deleted);
+    let dropped: Vec<String> = model
+        .get_model()
+        .workbook
+        .carried
+        .text
+        .dropped
+        .iter()
+        .map(|dropped| dropped.what.clone())
+        .collect();
+    assert!(
+        dropped.contains(&format!("{} custom XML bindings", cases.len())),
+        "{dropped:?}"
+    );
+    let reopened = written(&opened(&deleted));
+    for ((kind, _, expected), number) in cases.iter().zip(&numbers) {
+        assert_eq!(
+            part(&reopened, &format!("customXml/item{number}.xml")).as_deref(),
+            *expected,
+            "{kind} after a second round"
+        );
+    }
+}
