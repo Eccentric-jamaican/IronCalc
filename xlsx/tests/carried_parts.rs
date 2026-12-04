@@ -1063,36 +1063,42 @@ fn field_item(field: &str, sheet: &str, row: &str) -> String {
 
 #[test]
 fn a_moved_field_keeps_every_node_inside_and_around_it() {
-    let fields: [(&str, &str, &str); 6] = [
+    let fields: [(&str, &str, &str, &str); 6] = [
         (
             "comment",
             "<binding><ref><!-- before -->{S}!$B$<!-- inside -->{R}<!-- after --></ref></binding>",
             "'Q1''s'",
+            "<binding><ref><!-- before --><!-- inside --><!-- after --></ref></binding>",
         ),
         (
             "processing instruction",
             "<binding><ref><?app before?>{S}!$B$<?app inside?>{R}<?app after?></ref></binding>",
             "'Q1''s'",
+            "<binding><ref><?app before?><?app inside?><?app after?></ref></binding>",
         ),
         (
             "CDATA",
             "<binding><ref><![CDATA[{S}!]]>$B$<![CDATA[{R}]]></ref></binding>",
             "'Q1''s'",
+            "<binding><ref><![CDATA[]]><![CDATA[]]></ref></binding>",
         ),
         (
             "character references in text",
             "<binding><ref>&#32;{S}&#33;&#36;B&#x24;{R}&#10;</ref></binding>",
             "'Q1''s'",
+            "<binding><ref>&#32;&#10;</ref></binding>",
         ),
         (
             "character references in an attribute",
             "<binding  ref = '&#32;{S}&#33;&#36;B&#x24;{R}'  id=\"7\" />",
             "&apos;Q1&apos;&apos;s&apos;",
+            "<binding  ref = '&#32;'  id=\"7\" />",
         ),
         (
             "every kind at once",
             "<b:binding xmlns:b=\"urn:example:bind\"><b:sheet><!-- s --><?app s?>{N}<![CDATA[]]></b:sheet><b:cell>&#x20;<!-- c -->B<?app c?>{R}<![CDATA[ ]]></b:cell></b:binding>",
             "'Q1''s'",
+            "<b:binding xmlns:b=\"urn:example:bind\"><b:sheet><!-- s --><?app s?>Sales<![CDATA[]]></b:sheet><b:cell>&#x20;<!-- c --><?app c?><![CDATA[ ]]></b:cell></b:binding>",
         ),
     ];
     let numbers: Vec<String> = (0..fields.len())
@@ -1100,7 +1106,7 @@ fn a_moved_field_keeps_every_node_inside_and_around_it() {
         .collect();
     let items: Vec<String> = fields
         .iter()
-        .map(|(_, field, _)| field_item(&field.replace("{N}", "Sales"), "Sales", "2"))
+        .map(|(_, field, _, _)| field_item(&field.replace("{N}", "Sales"), "Sales", "2"))
         .collect();
     let pairs: Vec<(&str, &str)> = numbers
         .iter()
@@ -1110,7 +1116,7 @@ fn a_moved_field_keeps_every_node_inside_and_around_it() {
     let source = with_custom_items(CARRY, &pairs);
     let mut model = UserModel::from_model(opened(&source));
     let untouched = written(model.get_model());
-    for ((kind, _, _), (number, item)) in fields.iter().zip(&pairs) {
+    for ((kind, _, _, _), (number, item)) in fields.iter().zip(&pairs) {
         assert_eq!(
             part(&untouched, &format!("customXml/item{number}.xml")).as_deref(),
             Some(*item),
@@ -1120,7 +1126,7 @@ fn a_moved_field_keeps_every_node_inside_and_around_it() {
 
     model.insert_rows(0, 1, 1).unwrap();
     let moved = written(model.get_model());
-    for ((kind, field, _), number) in fields.iter().zip(&numbers) {
+    for ((kind, field, _, _), number) in fields.iter().zip(&numbers) {
         assert_eq!(
             part(&moved, &format!("customXml/item{number}.xml")),
             Some(field_item(&field.replace("{N}", "Sales"), "Sales", "3")),
@@ -1131,7 +1137,7 @@ fn a_moved_field_keeps_every_node_inside_and_around_it() {
 
     model.rename_sheet(0, "Q1's").unwrap();
     let renamed = written(model.get_model());
-    for ((kind, field, quoted), number) in fields.iter().zip(&numbers) {
+    for ((kind, field, quoted, _), number) in fields.iter().zip(&numbers) {
         assert_eq!(
             part(&renamed, &format!("customXml/item{number}.xml")),
             Some(field_item(&field.replace("{N}", "Q1's"), quoted, "2")),
@@ -1142,11 +1148,11 @@ fn a_moved_field_keeps_every_node_inside_and_around_it() {
 
     model.delete_rows(0, 2, 1).unwrap();
     let deleted = written(model.get_model());
-    for ((kind, _, _), number) in fields.iter().zip(&numbers) {
+    for ((kind, _, _, emptied), number) in fields.iter().zip(&numbers) {
         assert_eq!(
             part(&deleted, &format!("customXml/item{number}.xml")),
             Some(format!(
-                "{AROUND_BEFORE}<data>&#160;<?app around?><![CDATA[ around ]]><!-- around -->&#65;&amp;&#x42;<!-- around --></data>\n<!-- after -->\n"
+                "{AROUND_BEFORE}<data>&#160;<?app around?><![CDATA[ around ]]><!-- around -->&#65;&amp;{emptied}&#x42;<!-- around --></data>\n<!-- after -->\n"
             )),
             "{kind} after its row is deleted"
         );
@@ -1176,7 +1182,7 @@ fn a_removed_binding_leaves_every_node_that_survives_it_in_a_valid_item() {
         (
             "DOCTYPE before a root binding",
             "<?xml version=\"1.0\"?><!DOCTYPE binding [<!ELEMENT binding ANY>]><binding ref=\"Sales!$B$2\"/>",
-            Some("<?xml version=\"1.0\"?><!DOCTYPE binding [<!ELEMENT binding ANY>]><binding/>"),
+            Some("<?xml version=\"1.0\"?><!DOCTYPE binding [<!ELEMENT binding ANY>]><binding ref=\"\"/>"),
         ),
         (
             "tab-separated declaration and a root binding",
@@ -1201,7 +1207,7 @@ fn a_removed_binding_leaves_every_node_that_survives_it_in_a_valid_item() {
         (
             "DOCTYPE before a root holding a binding",
             "<?xml version=\"1.0\"?>\n<!DOCTYPE data>\n<data><binding ref=\"Sales!$B$2\"/></data>",
-            Some("<?xml version=\"1.0\"?>\n<!DOCTYPE data>\n<data></data>"),
+            Some("<?xml version=\"1.0\"?>\n<!DOCTYPE data>\n<data><binding ref=\"\"/></data>"),
         ),
         (
             "comment after a root holding a binding",
@@ -1273,4 +1279,418 @@ fn a_removed_binding_leaves_every_node_that_survives_it_in_a_valid_item() {
             "{kind} after a second round"
         );
     }
+}
+
+enum Edit {
+    InsertRow(i32),
+    DeleteRow(i32),
+    Rename(&'static str),
+}
+
+fn edited(source: &[u8], edit: &Edit) -> Vec<u8> {
+    let mut model = UserModel::from_model(opened(source));
+    match edit {
+        Edit::InsertRow(row) => model.insert_rows(0, *row, 1).unwrap(),
+        Edit::DeleteRow(row) => model.delete_rows(0, *row, 1).unwrap(),
+        Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
+    }
+    written(model.get_model())
+}
+
+fn items_after(cases: &[(&str, Edit, String, Option<String>)]) -> Vec<(String, Option<String>)> {
+    let numbers: Vec<String> = (0..cases.len())
+        .map(|index| (60 + index).to_string())
+        .collect();
+    numbers
+        .iter()
+        .zip(cases)
+        .map(|(number, (_, edit, item, _))| {
+            let source = with_custom_items(CARRY, &[(number.as_str(), item.as_str())]);
+            let after = edited(&source, edit);
+            no_dangling_relationships(&after);
+            (
+                item.clone(),
+                part(&after, &format!("customXml/item{number}.xml")),
+            )
+        })
+        .collect()
+}
+
+fn check_items(cases: Vec<(&str, Edit, String, Option<String>)>) {
+    for ((kind, _, _, expected), (_, found)) in cases.iter().zip(items_after(&cases)) {
+        assert_eq!(found.as_deref(), expected.as_deref(), "{kind}");
+    }
+}
+
+#[test]
+fn a_moved_range_changes_only_the_characters_of_the_endpoints_that_move() {
+    let item = |binding: &str| format!("<?xml version=\"1.0\"?>\n<data>{binding}</data>\n");
+    let cases: Vec<(&str, Edit, String, Option<String>)> = vec![
+        (
+            "CDATA between the endpoints",
+            Edit::InsertRow(1),
+            item("<binding><ref>Sales!A1<![CDATA[:A]]>2</ref></binding>"),
+            Some(item(
+                "<binding><ref>Sales!A2<![CDATA[:A]]>3</ref></binding>",
+            )),
+        ),
+        (
+            "a character reference for the colon",
+            Edit::InsertRow(1),
+            item("<binding ref='Sales!A1&#58;A2'/>"),
+            Some(item("<binding ref='Sales!A2&#58;A3'/>")),
+        ),
+        (
+            "character references for every dollar sign",
+            Edit::InsertRow(1),
+            item("<binding ref=\"Sales!&#x24;A&#x24;1:&#36;A&#36;2\"/>"),
+            Some(item("<binding ref=\"Sales!&#x24;A&#x24;2:&#36;A&#36;3\"/>")),
+        ),
+        (
+            "a comment between the endpoints",
+            Edit::InsertRow(1),
+            item("<binding><ref>Sales!A1<!-- to -->:A2</ref></binding>"),
+            Some(item("<binding><ref>Sales!A2<!-- to -->:A3</ref></binding>")),
+        ),
+        (
+            "a processing instruction inside the second endpoint",
+            Edit::InsertRow(1),
+            item("<binding><ref>Sales!A1:<?app p?>A2</ref></binding>"),
+            Some(item("<binding><ref>Sales!A2:<?app p?>A3</ref></binding>")),
+        ),
+        (
+            "rows that gain a digit",
+            Edit::InsertRow(1),
+            item("<binding ref=\"Sales!B9&#58;B99\"/>"),
+            Some(item("<binding ref=\"Sales!B10&#58;B100\"/>")),
+        ),
+        (
+            "only the second endpoint moves",
+            Edit::InsertRow(2),
+            item("<binding ref='Sales!A1&#58;A2'/>"),
+            Some(item("<binding ref='Sales!A1&#58;A3'/>")),
+        ),
+        (
+            "a character reference inside an endpoint's row",
+            Edit::InsertRow(1),
+            item("<binding ref='Sales!A&#49;5:A&#50;0'/>"),
+            Some(item("<binding ref='Sales!A&#49;6:A&#50;1'/>")),
+        ),
+        (
+            "a renamed sheet in front of a range",
+            Edit::Rename("Q1's"),
+            item("<binding ref='Sales!A1&#58;A2'/>"),
+            Some(item(
+                "<binding ref='&apos;Q1&apos;&apos;s&apos;!A1&#58;A2'/>",
+            )),
+        ),
+        (
+            "a renamed sheet with CDATA after it",
+            Edit::Rename("Plan"),
+            item("<binding><ref>Sales<![CDATA[!A1]]>:A2</ref></binding>"),
+            Some(item("<binding><ref>Plan<![CDATA[!A1]]>:A2</ref></binding>")),
+        ),
+        (
+            "a sheet renamed to a name that reads as a cell, with CDATA after it",
+            Edit::Rename("Q1"),
+            item("<binding><ref>Sales<![CDATA[!A1]]>:A2</ref></binding>"),
+            Some(item("<binding><ref>'Q1'<![CDATA[!A1]]>:A2</ref></binding>")),
+        ),
+    ];
+    check_items(cases);
+}
+
+struct Encoded {
+    raw: String,
+    text: String,
+}
+
+fn encoded_reference(rng: &mut u64, text: &str, attribute: bool) -> Encoded {
+    let mut next = || {
+        *rng ^= *rng << 13;
+        *rng ^= *rng >> 7;
+        *rng ^= *rng << 17;
+        *rng
+    };
+    let mut raw = String::new();
+    let mut in_cdata = false;
+    for c in text.chars() {
+        if !attribute && !in_cdata {
+            match next() % 9 {
+                0 => raw.push_str("<!-- n -->"),
+                1 => raw.push_str("<?app n?>"),
+                _ => {}
+            }
+        }
+        if !attribute && next() % 6 == 0 {
+            raw.push_str(if in_cdata { "]]>" } else { "<![CDATA[" });
+            in_cdata = !in_cdata;
+        }
+        if in_cdata {
+            raw.push(c);
+            continue;
+        }
+        match next() % 4 {
+            0 => raw.push_str(&format!("&#{};", u32::from(c))),
+            1 => raw.push_str(&format!("&#x{:X};", u32::from(c))),
+            _ => raw.push(c),
+        }
+    }
+    if in_cdata {
+        raw.push_str("]]>");
+    }
+    Encoded {
+        raw,
+        text: text.to_string(),
+    }
+}
+
+fn decoded_without_rows(raw: &str) -> (String, String) {
+    let mut text = String::new();
+    let mut kept = String::new();
+    let mut rest = raw;
+    let mut in_cdata = false;
+    while let Some(c) = rest.chars().next() {
+        if !in_cdata {
+            if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                kept.push_str("<![CDATA[");
+                in_cdata = true;
+                rest = after;
+                continue;
+            }
+            if let Some(close) = [("<!--", "-->"), ("<?", "?>")]
+                .into_iter()
+                .find(|(open, _)| rest.starts_with(open))
+                .map(|(_, close)| close)
+            {
+                let end = rest.find(close).unwrap() + close.len();
+                kept.push_str(&rest[..end]);
+                rest = &rest[end..];
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("&#") {
+                let end = after.find(';').unwrap();
+                let number = &after[..end];
+                let value = match number.strip_prefix('x') {
+                    Some(hex) => u32::from_str_radix(hex, 16).unwrap(),
+                    None => number.parse().unwrap(),
+                };
+                let decoded = char::from_u32(value).unwrap();
+                text.push(decoded);
+                if !decoded.is_ascii_digit() {
+                    kept.push_str(&rest[..end + 3]);
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        } else if let Some(after) = rest.strip_prefix("]]>") {
+            kept.push_str("]]>");
+            in_cdata = false;
+            rest = after;
+            continue;
+        }
+        text.push(c);
+        if !c.is_ascii_digit() {
+            kept.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    (text, kept)
+}
+
+#[test]
+fn generated_range_encodings_keep_every_byte_but_the_row_numbers_that_move() {
+    let mut rng: u64 = 0x5EED_7A01;
+    let mut cases = Vec::new();
+    let mut wanted = Vec::new();
+    for index in 0..120u32 {
+        let first = 1 + index % 37;
+        let last = first + index % 11;
+        let dollar = |on: bool| if on { "$" } else { "" };
+        let column = if index % 2 == 0 { "A" } else { "B" };
+        let reference = |shift: u32| {
+            format!(
+                "Sales!{}{column}{}{}:{}{column}{}{}",
+                dollar(index % 3 == 0),
+                dollar(index % 5 == 0),
+                first + shift,
+                dollar(index % 7 == 0),
+                dollar(index % 4 == 0),
+                last + shift
+            )
+        };
+        let attribute = index % 3 == 1;
+        let encoded = encoded_reference(&mut rng, &reference(0), attribute);
+        let quote = if index % 2 == 0 { '"' } else { '\'' };
+        let (open, close) = if attribute {
+            (format!("<binding ref={quote}"), format!("{quote}/>"))
+        } else {
+            ("<binding><ref>".to_string(), "</ref></binding>".to_string())
+        };
+        let item = format!("<data>{open}{}{close}</data>", encoded.raw);
+        assert_eq!(decoded_without_rows(&encoded.raw).0, encoded.text);
+        cases.push(("generated", Edit::InsertRow(1), item, None::<String>));
+        wanted.push((open, close, encoded.raw, reference(1)));
+    }
+    for ((open, close, raw, moved), (item, found)) in wanted.iter().zip(items_after(&cases)) {
+        let found = found.unwrap_or_else(|| panic!("{item} went"));
+        let inside = found
+            .strip_prefix(&format!("<data>{open}"))
+            .and_then(|rest| rest.strip_suffix(&format!("{close}</data>")))
+            .unwrap_or_else(|| panic!("{item} became {found}"));
+        let (text, kept) = decoded_without_rows(inside);
+        assert_eq!(&text, moved, "{item} became {found}");
+        assert_eq!(kept, decoded_without_rows(raw).1, "{item} became {found}");
+    }
+}
+
+#[test]
+fn an_entity_reference_outside_a_binding_leaves_it_free_to_move() {
+    let doctype = "<?xml version=\"1.0\"?>\n<!DOCTYPE data [<!ENTITY company 'Example'><!ENTITY logo SYSTEM \"logo.txt\"><!ENTITY where 'Sales!B2'>]>\n";
+    let item = |body: &str| format!("{doctype}<data{body}</data>\n");
+    let cases: Vec<(&str, Edit, String, Option<String>)> = vec![
+        (
+            "an internal entity in another attribute",
+            Edit::InsertRow(1),
+            item(" value='&company;'><binding ref='Sales!B2'/>"),
+            Some(item(" value='&company;'><binding ref='Sales!B3'/>")),
+        ),
+        (
+            "an internal entity in text beside the binding",
+            Edit::InsertRow(1),
+            item(">&company; Ltd<binding ref=\"Sales!B2\"/>"),
+            Some(item(">&company; Ltd<binding ref=\"Sales!B3\"/>")),
+        ),
+        (
+            "an external entity in a sibling element",
+            Edit::InsertRow(1),
+            item("><logo>&logo;</logo><binding><ref>Sales!B2</ref></binding>"),
+            Some(item(
+                "><logo>&logo;</logo><binding><ref>Sales!B3</ref></binding>",
+            )),
+        ),
+        (
+            "an entity in the binding's other attribute",
+            Edit::InsertRow(1),
+            item("><binding note='&company;' ref='Sales!B2'/>"),
+            Some(item("><binding note='&company;' ref='Sales!B3'/>")),
+        ),
+        (
+            "an entity that writes the binding's own reference stays as read",
+            Edit::InsertRow(1),
+            item("><binding ref='&where;'/>"),
+            Some(item("><binding ref='&where;'/>")),
+        ),
+        (
+            "an entity beside a binding whose row is deleted",
+            Edit::DeleteRow(2),
+            item(" value='&company;'><binding ref='Sales!B2'/>"),
+            Some(item(" value='&company;'><binding ref=''/>")),
+        ),
+    ];
+    check_items(cases);
+}
+
+fn dtd_cases() -> Vec<(&'static str, Edit, String, Option<String>)> {
+    let item = |doctype: &str, body: &str| {
+        format!("<?xml version=\"1.0\"?>\n<!DOCTYPE {doctype}]>\n{body}\n")
+    };
+    vec![
+        (
+            "a root binding whose reference the DTD requires",
+            Edit::DeleteRow(2),
+            item(
+                "binding [<!ELEMENT binding EMPTY><!ATTLIST binding id CDATA #IMPLIED ref CDATA #REQUIRED>",
+                "<binding id=\"7\" ref=\"Sales!$B$2\"/>",
+            ),
+            Some(item(
+                "binding [<!ELEMENT binding EMPTY><!ATTLIST binding id CDATA #IMPLIED ref CDATA #REQUIRED>",
+                "<binding id=\"7\" ref=\"\"/>",
+            )),
+        ),
+        (
+            "a root binding whose reference element the DTD requires",
+            Edit::DeleteRow(2),
+            item(
+                "binding [<!ELEMENT binding (ref)><!ELEMENT ref (#PCDATA)>",
+                "<binding><ref> Sales!$B$2 </ref></binding>",
+            ),
+            Some(item(
+                "binding [<!ELEMENT binding (ref)><!ELEMENT ref (#PCDATA)>",
+                "<binding><ref>  </ref></binding>",
+            )),
+        ),
+        (
+            "a binding the DTD requires inside the root",
+            Edit::DeleteRow(2),
+            item(
+                "data [<!ELEMENT data (binding)><!ELEMENT binding EMPTY><!ATTLIST binding ref CDATA #REQUIRED>",
+                "<data><binding ref='Sales!B2'/></data>",
+            ),
+            Some(item(
+                "data [<!ELEMENT data (binding)><!ELEMENT binding EMPTY><!ATTLIST binding ref CDATA #REQUIRED>",
+                "<data><binding ref=''/></data>",
+            )),
+        ),
+        (
+            "a binding whose sheet and cell the DTD requires",
+            Edit::DeleteRow(2),
+            item(
+                "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell CDATA #REQUIRED>",
+                "<binding sheet=\"Sales\" cell=\"B2\"/>",
+            ),
+            Some(item(
+                "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell CDATA #REQUIRED>",
+                "<binding sheet=\"Sales\" cell=\"\"/>",
+            )),
+        ),
+        (
+            "a moved binding under a DTD",
+            Edit::InsertRow(1),
+            item(
+                "data [<!ELEMENT data (binding)><!ELEMENT binding EMPTY><!ATTLIST binding ref CDATA #REQUIRED>",
+                "<data><binding ref='Sales!B2'/></data>",
+            ),
+            Some(item(
+                "data [<!ELEMENT data (binding)><!ELEMENT binding EMPTY><!ATTLIST binding ref CDATA #REQUIRED>",
+                "<data><binding ref='Sales!B3'/></data>",
+            )),
+        ),
+    ]
+}
+
+#[test]
+fn a_removed_binding_under_a_dtd_keeps_its_element_and_empties_its_reference() {
+    check_items(dtd_cases());
+}
+
+#[test]
+#[ignore = "needs xmllint"]
+fn an_item_with_a_dtd_stays_valid_after_its_binding_is_removed() {
+    let folder = std::env::temp_dir().join(format!("carried-dtd-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let valid = |name: &str, text: &str| {
+        let path = folder.join(name);
+        std::fs::write(&path, text).unwrap();
+        let run = std::process::Command::new("xmllint")
+            .args(["--valid", "--noout"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        (
+            run.status.success(),
+            String::from_utf8_lossy(&run.stderr).to_string(),
+        )
+    };
+    let cases = dtd_cases();
+    for (index, ((kind, _, _, _), (source, found))) in
+        cases.iter().zip(items_after(&cases)).enumerate()
+    {
+        let (ok, why) = valid(&format!("before{index}.xml"), &source);
+        assert!(ok, "{kind} before: {why}");
+        let found = found.unwrap_or_else(|| panic!("{kind} went"));
+        let (ok, why) = valid(&format!("after{index}.xml"), &found);
+        assert!(ok, "{kind} after: {why}\n{found}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
