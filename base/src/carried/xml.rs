@@ -169,39 +169,54 @@ impl Element {
         if old == new {
             return;
         }
-        let (prefix, suffix) = common_ends(&old, &new);
-        let cut = prefix..old.len() - suffix;
-        let insert: String = new[prefix..new.len() - suffix].iter().collect();
-        let last = self
-            .children
-            .iter()
-            .rposition(|node| matches!(node, Node::Text(_) | Node::CData(_)));
-        let Some(last) = last else {
+        let mut spans = Vec::new();
+        let mut offset = 0;
+        for (index, node) in self.children.iter().enumerate() {
+            if let Node::Text(part) | Node::CData(part) = node {
+                let length = part.chars().count();
+                spans.push((index, offset..offset + length));
+                offset += length;
+            }
+        }
+        let Some((last, _)) = spans.last().cloned() else {
             self.children.push(Node::Text(text.to_string()));
             return;
         };
-        let mut offset = 0;
-        let mut inserted = false;
-        for (index, node) in self.children.iter_mut().enumerate() {
-            let (Node::Text(part) | Node::CData(part)) = node else {
+        let hunks = hunks(&old, &new);
+        let homes: Vec<usize> = hunks
+            .iter()
+            .map(|hunk| {
+                spans
+                    .iter()
+                    .find(|(_, span)| hunk.old.start < span.end)
+                    .map_or(last, |(index, _)| *index)
+            })
+            .collect();
+        for (index, span) in spans {
+            let touched = hunks.iter().zip(&homes).any(|(hunk, home)| {
+                *home == index || (hunk.old.start < span.end && hunk.old.end > span.start)
+            });
+            if !touched {
+                continue;
+            }
+            let (Node::Text(part) | Node::CData(part)) = &mut self.children[index] else {
                 continue;
             };
             let chars: Vec<char> = part.chars().collect();
-            let start = offset;
-            let end = offset + chars.len();
-            offset = end;
-            let from = cut.start.clamp(start, end) - start;
-            let to = cut.end.clamp(start, end) - start;
-            let here = !inserted && (cut.start < end || index == last);
-            if from == to && !here {
-                continue;
+            let mut next = String::new();
+            let mut at = span.start;
+            for (hunk, home) in hunks.iter().zip(&homes) {
+                let from = hunk.old.start.clamp(span.start, span.end);
+                if from > at {
+                    next.extend(&chars[at - span.start..from - span.start]);
+                    at = from;
+                }
+                if *home == index {
+                    next.extend(&new[hunk.new.clone()]);
+                }
+                at = at.max(hunk.old.end.clamp(span.start, span.end));
             }
-            let mut next: String = chars[..from].iter().collect();
-            if here {
-                next.push_str(&insert);
-                inserted = true;
-            }
-            next.extend(&chars[to..]);
+            next.extend(&chars[at - span.start..]);
             *part = next;
         }
     }
@@ -282,18 +297,94 @@ fn common_ends(old: &[char], new: &[char]) -> (usize, usize) {
     (prefix, suffix)
 }
 
+struct Hunk {
+    old: Range<usize>,
+    new: Range<usize>,
+}
+
+fn words(text: &[char]) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        let start = at;
+        let c = text[at];
+        at += 1;
+        if c == '\'' || c == '"' {
+            while at < text.len() {
+                at += 1;
+                if text[at - 1] == c {
+                    if text.get(at) == Some(&c) {
+                        at += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if is_word_char(c) {
+            while at < text.len() && is_word_char(text[at]) {
+                at += 1;
+            }
+        }
+        words.push(start..at);
+    }
+    words
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '$' | '_' | '.')
+}
+
+fn hunk(old: &[char], new: &[char], old_at: usize, new_at: usize) -> Option<Hunk> {
+    if old == new {
+        return None;
+    }
+    let (prefix, suffix) = common_ends(old, new);
+    Some(Hunk {
+        old: old_at + prefix..old_at + old.len() - suffix,
+        new: new_at + prefix..new_at + new.len() - suffix,
+    })
+}
+
+fn hunks(old: &[char], new: &[char]) -> Vec<Hunk> {
+    let (old_words, new_words) = (words(old), words(new));
+    if old_words.len() != new_words.len() {
+        return hunk(old, new, 0, 0).into_iter().collect();
+    }
+    old_words
+        .into_iter()
+        .zip(new_words)
+        .filter_map(|(a, b)| hunk(&old[a.clone()], &new[b.clone()], a.start, b.start))
+        .collect()
+}
+
 fn raw_starts(raw: &str) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
     while let Some(c) = raw[at..].chars().next() {
         starts.push(at);
-        at += match c {
-            '&' => raw[at..].find(';').map_or(1, |end| end + 1),
-            '\r' if raw[at + 1..].starts_with('\n') => 2,
-            _ => c.len_utf8(),
-        };
+        let reference = raw[at..].find(';').filter(|_| c == '&');
+        match reference {
+            Some(end)
+                if !raw[at + 1..].starts_with('#') && !is_predefined(&raw[at + 1..at + end]) =>
+            {
+                starts.extend(
+                    raw[at + 1..at + end]
+                        .char_indices()
+                        .map(|(index, _)| at + 1 + index),
+                );
+                starts.push(at + end);
+                at += end + 1;
+            }
+            Some(end) => at += end + 1,
+            None if c == '\r' && raw[at + 1..].starts_with('\n') => at += 2,
+            None => at += c.len_utf8(),
+        }
     }
     starts
+}
+
+fn is_predefined(entity: &str) -> bool {
+    matches!(entity, "amp" | "lt" | "gt" | "quot" | "apos")
 }
 
 fn patched(
@@ -309,13 +400,24 @@ fn patched(
     if starts.len() != old.len() {
         return None;
     }
-    let (prefix, suffix) = common_ends(&old, &new_chars);
     let at = |unit: usize| starts.get(unit).copied().unwrap_or(raw.len());
-    let mut out = raw[..at(prefix)].to_string();
-    let insert: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
-    escape(&insert, &mut out);
-    out.push_str(&raw[at(old.len() - suffix)..]);
+    let mut out = String::new();
+    let mut copied = 0;
+    for hunk in hunks(&old, &new_chars) {
+        out.push_str(&raw[at(copied)..at(hunk.old.start)]);
+        let insert: String = new_chars[hunk.new].iter().collect();
+        escape(&insert, &mut out);
+        copied = hunk.old.end;
+    }
+    out.push_str(&raw[at(copied)..]);
     (unescape(&out, attribute).ok()?.as_ref() == new).then_some(out)
+}
+
+const ENTITY_START: char = '\u{ffff}';
+const ENTITY_END: char = '\u{fffe}';
+
+pub fn holds_entity(text: &str) -> bool {
+    text.contains(ENTITY_START)
 }
 
 /// A document: what comes before the root element (the declaration and any
@@ -384,6 +486,8 @@ impl Document {
 pub fn escape_text(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
+            ENTITY_START => out.push('&'),
+            ENTITY_END => out.push(';'),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -400,6 +504,8 @@ pub fn escape_attribute(text: &str, out: &mut String) {
 fn escape_quoted(text: &str, quote: char, out: &mut String) {
     for c in text.chars() {
         match c {
+            ENTITY_START => out.push('&'),
+            ENTITY_END => out.push(';'),
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
@@ -829,6 +935,9 @@ impl<'a> Reader<'a> {
 /// The text of `raw` with its entity and character references resolved. In
 /// an attribute value, a line break or tab written as such reads as a space.
 pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>, String> {
+    if raw.contains([ENTITY_START, ENTITY_END]) {
+        return Err("XML holds a character it cannot".to_string());
+    }
     if !raw.contains('&') && !(attribute && raw.contains(['\n', '\r', '\t'])) && !raw.contains('\r')
     {
         return Ok(std::borrow::Cow::Borrowed(raw));
@@ -847,6 +956,16 @@ pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>,
                 "gt" => '>',
                 "quot" => '"',
                 "apos" => '\'',
+                _ if !entity.starts_with('#') => {
+                    if entity.is_empty() || !entity.chars().all(|c| is_name_char(c) && c != '&') {
+                        return Err(format!("XML reference '&{entity};' is not a name"));
+                    }
+                    out.push(ENTITY_START);
+                    out.push_str(entity);
+                    out.push(ENTITY_END);
+                    rest = &rest[end + 1..];
+                    continue;
+                }
                 _ => {
                     let number = if let Some(hex) = entity
                         .strip_prefix("#x")
@@ -860,6 +979,7 @@ pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>,
                     };
                     number
                         .and_then(char::from_u32)
+                        .filter(|c| !matches!(*c, ENTITY_START | ENTITY_END))
                         .ok_or_else(|| format!("unknown XML reference '&{entity};'"))?
                 }
             };

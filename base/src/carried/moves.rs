@@ -22,7 +22,7 @@
 //! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
 //! | threaded comment | `threadedComment@ref` | its cell is deleted |
 //! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
-//! | custom XML binding | a `binding` element's `ref`, `range` or `cell` that names cells, with its `sheet` when it has one, as attributes or child elements; a binding naming no cells is left as read | its cells or its sheet are deleted: the binding goes, the rest of its part stays |
+//! | custom XML binding | a `binding` element's `ref`, `range` or `cell` that names cells, with its `sheet` when it has one, as attributes or child elements; a binding naming no cells is left as read | its cells or its sheet are deleted: the binding goes and the rest of its part stays; in a part with a DTD the binding's element stays with those fields empty |
 //!
 //! After a drop, whatever depended on the dropped piece goes too (`prune`):
 //! the frame of a dropped chart, the pivot tables of a dropped cache, the
@@ -924,9 +924,27 @@ impl CarriedText {
                 }
                 _ if is_custom_xml_item(&part.path, content_type) => {
                     let mut lost = 0;
-                    let root_gone = document.root.local() == "binding"
+                    let typed = document
+                        .before
+                        .iter()
+                        .any(|node| matches!(node, Node::Doctype(_)));
+                    let root_gone = !typed
+                        && document.root.local() == "binding"
                         && rebind(&mut document.root, shift) == Rebound::Gone;
-                    if root_gone {
+                    if typed {
+                        document.root.walk_mut(&mut |element| {
+                            if element.local() == "binding"
+                                && rebind(element, shift) == Rebound::Gone
+                            {
+                                lost += 1;
+                                let sheet = binding_field(element, "sheet")
+                                    .map(|sheet| sheet.trim_matches(xml::is_xml_space).to_string());
+                                for (name, _, _) in cell_fields(element, sheet.as_deref()) {
+                                    set_binding_field(element, name, "");
+                                }
+                            }
+                        });
+                    } else if root_gone {
                         lost += 1;
                         document.root = bare_root(&document.root);
                     } else {
@@ -1204,22 +1222,23 @@ fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
 /// A field of a `binding` element: an attribute, or the text of a child
 /// element, whose name without prefix is `name`.
 fn binding_field(element: &Element, name: &str) -> Option<String> {
-    if let Some(value) = element.get_local(name) {
-        return Some(value.to_string());
-    }
-    element
-        .elements()
-        .find(|child| child.local() == name && child.elements().next().is_none())
-        .map(|child| {
-            child
-                .children
-                .iter()
-                .filter_map(|node| match node {
-                    Node::Text(text) | Node::CData(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect()
-        })
+    let value = match element.get_local(name) {
+        Some(value) => value.to_string(),
+        None => element
+            .elements()
+            .find(|child| child.local() == name && child.elements().next().is_none())
+            .map(|child| {
+                child
+                    .children
+                    .iter()
+                    .filter_map(|node| match node {
+                        Node::Text(text) | Node::CData(text) => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })?,
+    };
+    (!xml::holds_entity(&value)).then_some(value)
 }
 
 fn set_binding_field(element: &mut Element, name: &str, value: &str) {
