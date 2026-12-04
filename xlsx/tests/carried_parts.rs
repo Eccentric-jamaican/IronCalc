@@ -1694,3 +1694,109 @@ fn an_item_with_a_dtd_stays_valid_after_its_binding_is_removed() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+fn with_parts_replaced(bytes: &[u8], replaced: &[(&str, &str)]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, data) in parts(bytes) {
+        let data = replaced
+            .iter()
+            .find(|(path, _)| *path == name)
+            .map_or(data, |(_, text)| text.as_bytes().to_vec());
+        writer.start_file(name.as_str(), options).unwrap();
+        writer.write_all(&data).unwrap();
+    }
+    writer.finish().unwrap().into_inner()
+}
+
+type PersonSetField = (String, Vec<(String, String)>, String);
+
+fn person_set_fields(xml: &str) -> Vec<PersonSetField> {
+    ironcalc_base::carried::xml::parse_document(xml)
+        .unwrap()
+        .root
+        .elements()
+        .filter(|element| {
+            !matches!(
+                element.local(),
+                "lastModifiedBy" | "modified" | "Application" | "AppVersion"
+            )
+        })
+        .map(|element| {
+            (
+                element.name.clone(),
+                element.attributes.clone(),
+                element.text(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn document_properties_come_back_as_the_source_wrote_them_empty_fields_included() {
+    let core = |fields: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">{fields}</cp:coreProperties>"
+        )
+    };
+    let app = |fields: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\"><Application>Microsoft Excel</Application>{fields}</Properties>"
+        )
+    };
+    let cases: [(&str, String, String); 6] = [
+        (
+            "an empty author",
+            core("<dc:creator></dc:creator><dcterms:created xsi:type=\"dcterms:W3CDTF\">2026-01-01T00:00:00Z</dcterms:created>"),
+            app(""),
+        ),
+        (
+            "an empty author written as one tag",
+            core("<dc:creator/><cp:lastModifiedBy></cp:lastModifiedBy>"),
+            app(""),
+        ),
+        (
+            "no author and no dates",
+            core("<dc:title>Loans</dc:title>"),
+            app(""),
+        ),
+        (
+            "empty title, keywords and description around an author",
+            core("<dc:title></dc:title><dc:creator>Sample Author</dc:creator><cp:keywords/><dc:description></dc:description><dcterms:modified xsi:type=\"dcterms:W3CDTF\">2026-02-01T00:00:00Z</dcterms:modified>"),
+            app("<Company></Company><Manager/>"),
+        ),
+        (
+            "an empty creation date",
+            core("<dc:creator>Sample Author</dc:creator><dcterms:created xsi:type=\"dcterms:W3CDTF\"></dcterms:created>"),
+            app("<Company>Sample Lending Co</Company>"),
+        ),
+        (
+            "an author made of white space",
+            core("<dc:creator> </dc:creator><cp:category>  </cp:category>"),
+            app("<HyperlinkBase></HyperlinkBase>"),
+        ),
+    ];
+    for (kind, core_xml, app_xml) in cases {
+        let source = with_parts_replaced(
+            CARRY,
+            &[
+                ("docProps/core.xml", &core_xml),
+                ("docProps/app.xml", &app_xml),
+            ],
+        );
+        let once = written(&opened(&source));
+        let twice = written(&opened(&once));
+        for (round, bytes) in [("download", &once), ("second download", &twice)] {
+            assert_eq!(
+                person_set_fields(&part(bytes, "docProps/core.xml").unwrap()),
+                person_set_fields(&core_xml),
+                "{kind}: core properties after a {round}"
+            );
+            assert_eq!(
+                person_set_fields(&part(bytes, "docProps/app.xml").unwrap()),
+                person_set_fields(&app_xml),
+                "{kind}: app properties after a {round}"
+            );
+        }
+    }
+}
