@@ -938,7 +938,7 @@ impl CarriedText {
                             why: "the cells or the sheet it binds were deleted".to_string(),
                         });
                     }
-                    if root_gone || (lost > 0 && holds_nothing(&document.root)) {
+                    if root_gone || (lost > 0 && holds_nothing(&document)) {
                         gone_parts.insert(part.path.clone());
                         continue;
                     }
@@ -1252,19 +1252,20 @@ enum Rebound {
 }
 
 /// The cell fields of a binding that name cells: `ref`, `range` or `cell`
-/// holding a whole `Sheet!A1` reference, or, with a `sheet` field beside
-/// them, a plain `A1` or `A1:C9` on that sheet.
-fn cell_fields(element: &Element, sheet: Option<&str>) -> Vec<(&'static str, String)> {
+/// holding a whole `Sheet!A1` reference whatever a `sheet` field beside it
+/// says, or, with a `sheet` field beside them, a plain `A1` or `A1:C9` on
+/// that sheet. The flag is true for a whole reference.
+fn cell_fields(element: &Element, sheet: Option<&str>) -> Vec<(&'static str, String, bool)> {
     ["ref", "range", "cell"]
         .into_iter()
         .filter_map(|name| {
             let value = binding_field(element, name)?;
             let trimmed = value.trim();
-            let names_cells = match sheet {
-                Some(_) => refs::parse_area(trimmed).is_some(),
-                None => refs::is_sheet_reference(trimmed),
-            };
-            names_cells.then(|| (name, trimmed.to_string()))
+            if refs::is_sheet_reference(trimmed) {
+                return Some((name, trimmed.to_string(), true));
+            }
+            (sheet.is_some() && refs::parse_area(trimmed).is_some())
+                .then(|| (name, trimmed.to_string(), false))
         })
         .collect()
 }
@@ -1275,42 +1276,42 @@ fn cell_fields(element: &Element, sheet: Option<&str>) -> Vec<(&'static str, Str
 /// a `sheet` field beside it, as `A1` on that sheet. Fields are attributes or
 /// child elements. A binding with no such field is not touched, not even its
 /// `sheet`. Any other element, attribute or text in custom XML is never read
-/// as a reference.
+/// as a reference. The fields move together: when any of them loses its
+/// cells or its sheet, the binding goes and none of them is rewritten.
 fn rebind(element: &mut Element, shift: &Shift) -> Rebound {
     let sheet = binding_field(element, "sheet").map(|sheet| sheet.trim().to_string());
     let fields = cell_fields(element, sheet.as_deref());
     if fields.is_empty() {
         return Rebound::NoCells;
     }
-    for (name, value) in fields {
-        match &sheet {
-            Some(sheet) => {
-                let Some(moved) = refs::range_text(shift, sheet, &value) else {
-                    return Rebound::Gone;
-                };
-                if moved != value {
-                    set_binding_field(element, name, &moved);
-                }
-            }
-            None => {
+    let mut moved_fields = Vec::new();
+    for (name, value, qualified) in fields {
+        let moved = match (&sheet, qualified) {
+            (Some(sheet), false) => refs::range_text(shift, sheet, &value),
+            _ => {
                 let moved = refs::formula(shift, None, &value);
-                if moved.lost {
-                    return Rebound::Gone;
-                }
-                if moved.text != value {
-                    set_binding_field(element, name, &moved.text);
-                }
+                (!moved.lost).then_some(moved.text)
             }
+        };
+        let Some(moved) = moved else {
+            return Rebound::Gone;
+        };
+        if moved != value {
+            moved_fields.push((name, moved));
         }
     }
-    if let Some(sheet) = sheet {
-        match refs::sheet_name(shift, &sheet) {
+    let renamed_sheet = match &sheet {
+        Some(sheet) => match refs::sheet_name(shift, sheet) {
             None => return Rebound::Gone,
-            Some(renamed) if renamed != sheet => {
-                set_binding_field(element, "sheet", &renamed);
-            }
-            Some(_) => {}
-        }
+            Some(renamed) => (renamed != *sheet).then_some(renamed),
+        },
+        None => None,
+    };
+    for (name, moved) in moved_fields {
+        set_binding_field(element, name, &moved);
+    }
+    if let Some(renamed) = renamed_sheet {
+        set_binding_field(element, "sheet", &renamed);
     }
     Rebound::Kept
 }
@@ -1329,11 +1330,26 @@ fn unbind(element: &mut Element, shift: &Shift, lost: &mut usize) {
     });
 }
 
-/// True when a custom XML root left after removing bindings holds nothing:
-/// no element, no text and no attribute other than a namespace declaration.
-fn holds_nothing(root: &Element) -> bool {
-    root.elements().next().is_none()
-        && root.text().trim().is_empty()
+/// True when a custom XML item left after removing bindings holds nothing:
+/// its root has no element, text, comment or processing instruction and no
+/// attribute other than a namespace declaration, and only the XML
+/// declaration and white space sit outside the root.
+fn holds_nothing(document: &xml::Document) -> bool {
+    let root = &document.root;
+    let declaration = |node: &Node| match node {
+        Node::Instruction(text) => text.trim_start().starts_with("xml ") || text.trim() == "xml",
+        Node::Text(text) => text.trim().is_empty(),
+        _ => false,
+    };
+    document
+        .before
+        .iter()
+        .chain(&document.after)
+        .all(declaration)
+        && root
+            .children
+            .iter()
+            .all(|node| matches!(node, Node::Text(text) if text.trim().is_empty()))
         && root
             .attributes
             .iter()

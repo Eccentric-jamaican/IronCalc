@@ -6,6 +6,9 @@
 //! Prefixes, attribute order, comments and white space are kept, so a part
 //! that holds no reference to the edited cells is written as it was read.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 /// A node of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
@@ -25,6 +28,47 @@ pub struct Element {
     pub name: String,
     pub attributes: Vec<(String, String)>,
     pub children: Vec<Node>,
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Source(Option<Arc<Spans>>);
+
+impl PartialEq for Source {
+    fn eq(&self, _: &Source) -> bool {
+        true
+    }
+}
+
+impl Eq for Source {}
+
+#[derive(Debug)]
+pub struct Spans {
+    text: Arc<str>,
+    name: String,
+    start: usize,
+    after_name: usize,
+    attributes: Vec<AttributeSpan>,
+    open_end: usize,
+    content_start: Option<usize>,
+    close: Option<Range<usize>>,
+    end: usize,
+    children: Vec<ChildSpan>,
+}
+
+#[derive(Debug)]
+struct AttributeSpan {
+    key: String,
+    value: String,
+    whole: Range<usize>,
+    value_start: usize,
+    quote: char,
+}
+
+#[derive(Debug)]
+enum ChildSpan {
+    Node(Range<usize>, Node),
+    Element(Range<usize>),
 }
 
 impl Element {
@@ -33,6 +77,7 @@ impl Element {
             name: name.to_string(),
             attributes: Vec::new(),
             children: Vec::new(),
+            source: Source::default(),
         }
     }
 
@@ -157,17 +202,57 @@ pub struct Document {
     pub before: Vec<Node>,
     pub root: Element,
     pub after: Vec<Node>,
+    pub source: DocumentSource,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DocumentSource(Option<Arc<DocumentSpans>>);
+
+impl PartialEq for DocumentSource {
+    fn eq(&self, _: &DocumentSource) -> bool {
+        true
+    }
+}
+
+impl Eq for DocumentSource {}
+
+#[derive(Debug)]
+pub struct DocumentSpans {
+    text: Arc<str>,
+    byte_order_mark: bool,
+    before: Vec<Node>,
+    after: Vec<Node>,
+    root: Range<usize>,
 }
 
 impl Document {
     pub fn to_xml(&self) -> String {
         let mut out = String::new();
-        for node in &self.before {
-            write_node(node, &mut out);
+        let spans = self.source.0.as_deref();
+        match spans {
+            Some(spans) if spans.byte_order_mark => out.push('\u{feff}'),
+            _ => {}
+        }
+        match spans {
+            Some(spans) if spans.before == self.before => {
+                out.push_str(&spans.text[..spans.root.start]);
+            }
+            _ => {
+                for node in &self.before {
+                    write_node(node, &mut out);
+                }
+            }
         }
         write_element(&self.root, &mut out);
-        for node in &self.after {
-            write_node(node, &mut out);
+        match spans {
+            Some(spans) if spans.after == self.after => {
+                out.push_str(&spans.text[spans.root.end..]);
+            }
+            _ => {
+                for node in &self.after {
+                    write_node(node, &mut out);
+                }
+            }
         }
         out
     }
@@ -186,12 +271,17 @@ pub fn escape_text(text: &str, out: &mut String) {
 }
 
 pub fn escape_attribute(text: &str, out: &mut String) {
+    escape_quoted(text, '"', out);
+}
+
+fn escape_quoted(text: &str, quote: char, out: &mut String) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
+            '"' if quote == '"' => out.push_str("&quot;"),
+            '\'' if quote == '\'' => out.push_str("&apos;"),
             '\n' => out.push_str("&#10;"),
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
@@ -223,6 +313,10 @@ fn write_node(node: &Node, out: &mut String) {
 }
 
 fn write_element(element: &Element, out: &mut String) {
+    if let Some(spans) = element.source.0.as_deref() {
+        write_in_place(element, spans, out);
+        return;
+    }
     out.push('<');
     out.push_str(&element.name);
     for (key, value) in &element.attributes {
@@ -245,8 +339,112 @@ fn write_element(element: &Element, out: &mut String) {
     out.push('>');
 }
 
+fn write_in_place(element: &Element, spans: &Spans, out: &mut String) {
+    let text = &*spans.text;
+    let same_name = element.name == spans.name;
+    let same_attributes = element.attributes.len() == spans.attributes.len()
+        && element
+            .attributes
+            .iter()
+            .zip(&spans.attributes)
+            .all(|((key, value), span)| *key == span.key && *value == span.value);
+    if same_name && same_attributes {
+        out.push_str(&text[spans.start..spans.open_end]);
+    } else {
+        if same_name {
+            out.push_str(&text[spans.start..spans.after_name]);
+        } else {
+            out.push('<');
+            out.push_str(&element.name);
+        }
+        for (key, value) in &element.attributes {
+            match spans.attributes.iter().find(|span| span.key == *key) {
+                Some(span) if span.value == *value => out.push_str(&text[span.whole.clone()]),
+                Some(span) => {
+                    out.push_str(&text[span.whole.start..span.value_start]);
+                    escape_quoted(value, span.quote, out);
+                    out.push(span.quote);
+                }
+                None => {
+                    out.push(' ');
+                    out.push_str(key);
+                    out.push_str("=\"");
+                    escape_attribute(value, out);
+                    out.push('"');
+                }
+            }
+        }
+        let tail_start = spans
+            .attributes
+            .last()
+            .map_or(spans.after_name, |span| span.whole.end);
+        out.push_str(&text[tail_start..spans.open_end]);
+    }
+    let Some(content_start) = spans.content_start else {
+        if element.children.is_empty() {
+            out.push_str("/>");
+            return;
+        }
+        out.push('>');
+        write_children_in_place(element, spans, out);
+        out.push_str("</");
+        out.push_str(&element.name);
+        out.push('>');
+        return;
+    };
+    out.push_str(&text[spans.open_end..content_start]);
+    write_children_in_place(element, spans, out);
+    match &spans.close {
+        Some(close) if same_name => out.push_str(&text[close.clone()]),
+        _ => {
+            out.push_str("</");
+            out.push_str(&element.name);
+            out.push('>');
+        }
+    }
+}
+
+fn write_children_in_place(element: &Element, spans: &Spans, out: &mut String) {
+    let text = &*spans.text;
+    let mut position = spans.content_start.unwrap_or(spans.end);
+    for child in &element.children {
+        match child {
+            Node::Element(inner) => {
+                if let Some(inner_spans) = inner.source.0.as_deref() {
+                    if Arc::ptr_eq(&inner_spans.text, &spans.text) && inner_spans.end > position {
+                        position = inner_spans.end;
+                    }
+                }
+                write_element(inner, out);
+            }
+            other => {
+                let found = spans.children.iter().find_map(|span| match span {
+                    ChildSpan::Node(range, node) if range.start >= position && node == other => {
+                        Some(range.clone())
+                    }
+                    _ => None,
+                });
+                match found {
+                    Some(range) => {
+                        out.push_str(&text[range.clone()]);
+                        position = range.end;
+                    }
+                    None => write_node(other, out),
+                }
+            }
+        }
+    }
+}
+
+struct Content {
+    nodes: Vec<Node>,
+    spans: Vec<ChildSpan>,
+    close: Option<Range<usize>>,
+}
+
 struct Reader<'a> {
     text: &'a str,
+    shared: Arc<str>,
     at: usize,
 }
 
@@ -292,16 +490,35 @@ impl<'a> Reader<'a> {
     }
 
     fn element(&mut self) -> Result<Element, String> {
+        let start = self.at;
         self.at += 1;
         let name = self.name()?.to_string();
+        let after_name = self.at;
         let mut element = Element::new(&name);
+        let mut attributes = Vec::new();
+        let open_end;
         loop {
+            let before_space = self.at;
             self.skip_space();
             if self.starts("/>") {
+                open_end = self.at;
                 self.at += 2;
+                element.source = Source(Some(Arc::new(Spans {
+                    text: self.shared.clone(),
+                    name,
+                    start,
+                    after_name,
+                    attributes,
+                    open_end,
+                    content_start: None,
+                    close: None,
+                    end: self.at,
+                    children: Vec::new(),
+                })));
                 return Ok(element);
             }
             if self.starts(">") {
+                open_end = self.at;
                 self.at += 1;
                 break;
             }
@@ -319,24 +536,55 @@ impl<'a> Reader<'a> {
                 .filter(|c| *c == '"' || *c == '\'')
                 .ok_or_else(|| format!("XML attribute '{key}' is not quoted"))?;
             self.at += 1;
+            let value_start = self.at;
             let raw = self.take_until(&quote.to_string())?;
-            element
-                .attributes
-                .push((key, unescape(raw, true)?.to_string()));
+            let value = unescape(raw, true)?.to_string();
+            attributes.push(AttributeSpan {
+                key: key.clone(),
+                value: value.clone(),
+                whole: before_space..self.at,
+                value_start,
+                quote,
+            });
+            element.attributes.push((key, value));
         }
-        element.children = self.content(Some(&name))?;
+        let content_start = self.at;
+        let Content {
+            nodes,
+            spans,
+            close,
+        } = self.content(Some(&name))?;
+        element.children = nodes;
+        element.source = Source(Some(Arc::new(Spans {
+            text: self.shared.clone(),
+            name,
+            start,
+            after_name,
+            attributes,
+            open_end,
+            content_start: Some(content_start),
+            close,
+            end: self.at,
+            children: spans,
+        })));
         Ok(element)
     }
 
-    fn content(&mut self, closing: Option<&str>) -> Result<Vec<Node>, String> {
+    fn content(&mut self, closing: Option<&str>) -> Result<Content, String> {
         let mut nodes = Vec::new();
+        let mut spans = Vec::new();
         loop {
             if self.at >= self.text.len() {
                 return match closing {
-                    None => Ok(nodes),
+                    None => Ok(Content {
+                        nodes,
+                        spans,
+                        close: None,
+                    }),
                     Some(name) => Err(format!("XML element '{name}' is not closed")),
                 };
             }
+            let start = self.at;
             if self.starts("</") {
                 self.at += 2;
                 let name = self.name()?;
@@ -348,27 +596,37 @@ impl<'a> Reader<'a> {
                 if closing != Some(name) {
                     return Err(format!("XML closing tag '{name}' does not match"));
                 }
-                return Ok(nodes);
+                return Ok(Content {
+                    nodes,
+                    spans,
+                    close: Some(start..self.at),
+                });
             }
-            if self.starts("<!--") {
+            let node = if self.starts("<!--") {
                 self.at += 4;
-                nodes.push(Node::Comment(self.take_until("-->")?.to_string()));
+                Node::Comment(self.take_until("-->")?.to_string())
             } else if self.starts("<![CDATA[") {
                 self.at += 9;
-                nodes.push(Node::CData(self.take_until("]]>")?.to_string()));
+                Node::CData(self.take_until("]]>")?.to_string())
             } else if self.starts("<?") {
                 self.at += 2;
-                nodes.push(Node::Instruction(self.take_until("?>")?.to_string()));
+                Node::Instruction(self.take_until("?>")?.to_string())
             } else if self.starts("<!") {
                 self.take_until(">")?;
+                continue;
             } else if self.starts("<") {
-                nodes.push(Node::Element(self.element()?));
+                let element = self.element()?;
+                spans.push(ChildSpan::Element(start..self.at));
+                nodes.push(Node::Element(element));
+                continue;
             } else {
                 let rest = self.rest();
                 let end = rest.find('<').unwrap_or(rest.len());
                 self.at += end;
-                nodes.push(Node::Text(unescape(&rest[..end], false)?.to_string()));
-            }
+                Node::Text(unescape(&rest[..end], false)?.to_string())
+            };
+            spans.push(ChildSpan::Node(start..self.at, node.clone()));
+            nodes.push(node);
         }
     }
 }
@@ -434,15 +692,28 @@ pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>,
 
 /// Reads a whole document.
 pub fn parse_document(text: &str) -> Result<Document, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut reader = Reader { text, at: 0 };
-    let nodes = reader.content(None)?;
+    let stripped = text.strip_prefix('\u{feff}');
+    let byte_order_mark = stripped.is_some();
+    let text = stripped.unwrap_or(text);
+    let shared: Arc<str> = Arc::from(text);
+    let mut reader = Reader {
+        text,
+        shared: shared.clone(),
+        at: 0,
+    };
+    let Content { nodes, spans, .. } = reader.content(None)?;
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut root = None;
-    for node in nodes {
+    let mut root_range = None;
+    for (node, span) in nodes.into_iter().zip(spans) {
         match node {
-            Node::Element(element) if root.is_none() => root = Some(element),
+            Node::Element(element) if root.is_none() => {
+                if let ChildSpan::Element(range) = span {
+                    root_range = Some(range);
+                }
+                root = Some(element);
+            }
             Node::Element(_) => return Err("XML document has two root elements".to_string()),
             Node::Text(text) if text.trim().is_empty() => {
                 if root.is_none() {
@@ -464,10 +735,20 @@ pub fn parse_document(text: &str) -> Result<Document, String> {
         }
     }
     let root = root.ok_or_else(|| "XML document has no root element".to_string())?;
+    let source = DocumentSource(root_range.map(|range| {
+        Arc::new(DocumentSpans {
+            text: shared,
+            byte_order_mark,
+            before: before.clone(),
+            after: after.clone(),
+            root: range,
+        })
+    }));
     Ok(Document {
         before,
         root,
         after,
+        source,
     })
 }
 
