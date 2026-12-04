@@ -4,7 +4,7 @@ use ironcalc_base::{
     types::Workbook,
 };
 
-use ironcalc_base::carried::CarriedText;
+use ironcalc_base::carried::{xml, CarriedText};
 
 use crate::error::XlsxError;
 
@@ -49,9 +49,26 @@ pub(crate) fn get_core_xml(
         .collect();
     // contains the name of the creator, last modified and date
     let metadata = &workbook.metadata;
-    let creator = escape_xml(&metadata.creator);
+    let modelled = |local: &str, tag: &str, attributes: &str, value: &str| {
+        let carried = text
+            .properties
+            .core
+            .iter()
+            .any(|fragment| xml::local(&fragment.name) == local);
+        if carried || value.is_empty() {
+            String::new()
+        } else {
+            format!("<{tag}{attributes}>{}</{tag}>", escape_xml(value))
+        }
+    };
+    let creator = modelled("creator", "dc:creator", "", &metadata.creator);
     let last_modified_by = IRONCALC_USER.to_string();
-    let created = escape_xml(&metadata.created);
+    let created = modelled(
+        "created",
+        "dcterms:created",
+        " xsi:type=\"dcterms:W3CDTF\"",
+        &metadata.created,
+    );
     // FIXME add now
 
     let seconds = milliseconds / 1000;
@@ -67,9 +84,9 @@ pub(crate) fn get_core_xml(
  xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" \
  xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" \
  xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"> \
-<dc:creator>{creator}</dc:creator>\
+{creator}\
 <cp:lastModifiedBy>{last_modified_by}</cp:lastModifiedBy>\
-<dcterms:created xsi:type=\"dcterms:W3CDTF\">{created}</dcterms:created>\
+{created}\
 <dcterms:modified xsi:type=\"dcterms:W3CDTF\">{last_modified}</dcterms:modified>\
 {carried}</cp:coreProperties>"
     ))

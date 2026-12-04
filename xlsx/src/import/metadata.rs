@@ -26,7 +26,7 @@ fn load_core<R: Read + std::io::Seek>(
     let doc = XmlNode::parse(BufReader::new(file))?;
     let core_data = &doc;
     // Note the namespace should be "http://purl.org/dc/elements/1.1/"
-    let creator = get_value_or_default(core_data, "creator", "Anonymous User");
+    let creator = get_value_or_default(core_data, "creator", "");
     // Note namespace is "http://schemas.openxmlformats.org/package/2006/metadata/core-properties"
     let last_modified_by = get_value_or_default(core_data, "lastModifiedBy", "Anonymous User");
     // In these two cases the namespace is "http://purl.org/dc/terms/"

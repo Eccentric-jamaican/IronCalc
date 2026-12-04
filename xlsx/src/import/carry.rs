@@ -722,13 +722,7 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
         read_text(archive, "docProps/core.xml").and_then(|text| xml::parse_document(&text).ok())
     {
         for element in document.root.elements() {
-            if matches!(
-                element.local(),
-                "creator" | "lastModifiedBy" | "created" | "modified"
-            ) {
-                continue;
-            }
-            if element.text().trim().is_empty() && element.elements().next().is_none() {
+            if matches!(element.local(), "lastModifiedBy" | "modified") {
                 continue;
             }
             properties.core.push(Fragment {
