@@ -1371,16 +1371,24 @@ fn a_removed_binding_leaves_every_node_that_survives_it_in_a_valid_item() {
 enum Edit {
     InsertRow(i32),
     DeleteRow(i32),
+    DeleteColumn(i32),
     Rename(&'static str),
+}
+
+impl Edit {
+    fn apply(&self, model: &mut UserModel) {
+        match self {
+            Edit::InsertRow(row) => model.insert_rows(0, *row, 1).unwrap(),
+            Edit::DeleteRow(row) => model.delete_rows(0, *row, 1).unwrap(),
+            Edit::DeleteColumn(column) => model.delete_columns(0, *column, 1).unwrap(),
+            Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
+        }
+    }
 }
 
 fn edited(source: &[u8], edit: &Edit) -> Vec<u8> {
     let mut model = UserModel::from_model(opened(source));
-    match edit {
-        Edit::InsertRow(row) => model.insert_rows(0, *row, 1).unwrap(),
-        Edit::DeleteRow(row) => model.delete_rows(0, *row, 1).unwrap(),
-        Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
-    }
+    edit.apply(&mut model);
     written(model.get_model())
 }
 
@@ -1716,11 +1724,7 @@ fn a_binding_an_entity_writes_is_listed_as_possibly_stale_after_an_edit() {
     ];
     let listed_after = |source: &[u8], edit: &Edit| {
         let mut model = UserModel::from_model(opened(source));
-        match edit {
-            Edit::InsertRow(row) => model.insert_rows(0, *row, 1).unwrap(),
-            Edit::DeleteRow(row) => model.delete_rows(0, *row, 1).unwrap(),
-            Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
-        }
+        edit.apply(&mut model);
         let written = written(model.get_model());
         (
             model.get_model().workbook.carried.text.dropped.clone(),
@@ -2104,6 +2108,87 @@ fn carried_pieces_keep_the_namespaces_they_were_read_in() {
     }
 }
 
+const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn type_namespace(xml: &str, local: &str) -> Option<String> {
+    let mut reader = NsReader::from_str(xml);
+    loop {
+        match reader.read_resolved_event().unwrap() {
+            (_, Event::Eof) => panic!("no {local} element:\n{xml}"),
+            (_, Event::Start(start) | Event::Empty(start))
+                if start.local_name().as_ref() == local =>
+            {
+                for attribute in start.attributes() {
+                    let attribute = attribute.unwrap();
+                    let (namespace, name) = reader.resolver().resolve_attribute(attribute.key);
+                    let schema_type = namespace
+                        == ResolveResult::Bound(quick_xml::name::Namespace(SCHEMA_INSTANCE))
+                        && name.as_ref() == "type";
+                    if !schema_type {
+                        continue;
+                    }
+                    let value = attribute.value.to_string();
+                    let (found, _) = reader
+                        .resolver()
+                        .resolve_element(quick_xml::name::QName(&value));
+                    return match found {
+                        ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_string()),
+                        ResolveResult::Unbound => None,
+                        ResolveResult::Unknown(prefix) => {
+                            panic!("undeclared prefix {prefix:?} in the type of {local}:\n{xml}")
+                        }
+                    };
+                }
+                panic!("{local} has no schema type:\n{xml}");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_type_named_in_a_value_resolves_to_the_namespace_it_was_read_in() {
+    let roots = [
+        format!("cp:coreProperties xmlns:cp=\"{CORE}\" xmlns=\"{DUBLIN_CORE_TERMS}\" xmlns:dcterms=\"{DUBLIN_CORE_TERMS}\" xmlns:dc=\"{DUBLIN_CORE}\" xmlns:xsi=\"{SCHEMA_INSTANCE}\""),
+        format!("cp:coreProperties xmlns:cp=\"{CORE}\" xmlns=\"{DUBLIN_CORE_TERMS}\" xmlns:t=\"{DUBLIN_CORE_TERMS}\" xmlns:dc=\"{DUBLIN_CORE}\" xmlns:i=\"{SCHEMA_INSTANCE}\""),
+    ];
+    let fields = [
+        "<dc:creator>Sample Author</dc:creator><dcterms:created xsi:type=\"W3CDTF\">2026-01-02T03:04:05Z</dcterms:created><dcterms:modified xsi:type=\"dcterms:W3CDTF\">2026-01-03T03:04:05Z</dcterms:modified>",
+        "<dc:creator>Sample Author</dc:creator><t:created i:type=\"W3CDTF\">2026-01-02T03:04:05Z</t:created><t:modified i:type=\"W3CDTF\">2026-01-03T03:04:05Z</t:modified>",
+    ];
+    for (root, fields) in roots.iter().zip(fields) {
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>{fields}</cp:coreProperties>"
+        );
+        for local in ["created", "modified"] {
+            assert_eq!(
+                type_namespace(&xml, local).as_deref(),
+                Some(DUBLIN_CORE_TERMS),
+                "source {local}"
+            );
+        }
+        let source = with_parts_replaced(CARRY, &[("docProps/core.xml", &xml)]);
+        for edit in [
+            Edit::DeleteRow(2),
+            Edit::DeleteColumn(2),
+            Edit::InsertRow(1),
+        ] {
+            let once = edited(&source, &edit);
+            let twice = written(&opened(&once));
+            for bytes in [&once, &twice] {
+                let found = part(bytes, "docProps/core.xml").unwrap();
+                for local in ["created", "modified"] {
+                    assert_eq!(
+                        type_namespace(&found, local).as_deref(),
+                        Some(DUBLIN_CORE_TERMS),
+                        "{local} after the edit:\n{found}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn typed_dtd_cases() -> Vec<(&'static str, Edit, String, Option<String>)> {
     let item = |doctype: &str, body: &str| {
         format!("<?xml version=\"1.0\"?>\n<!DOCTYPE {doctype}]>\n{body}\n")
@@ -2150,7 +2235,42 @@ fn typed_dtd_cases() -> Vec<(&'static str, Edit, String, Option<String>)> {
             Edit::InsertRow(1),
             "data [<!ELEMENT data (anchor, binding)><!ELEMENT anchor EMPTY><!ATTLIST anchor key ID #REQUIRED><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell IDREF #IMPLIED>",
             "<data><anchor key=\"B2\"/><binding sheet=\"Sales\" cell=\"B2\"/></data>",
-            None,
+            Some("<data><anchor key=\"B2\"/><binding sheet=\"Sales\"/></data>"),
+        ),
+        pair(
+            "a required cell child on one binding and an optional NMTOKEN cell on another, beside a memo",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding, b:binding, memo)><!ATTLIST data xmlns:b CDATA #REQUIRED><!ELEMENT binding (sheet, cell)><!ELEMENT sheet (#PCDATA)><!ELEMENT cell (#PCDATA)><!ELEMENT b:binding EMPTY><!ATTLIST b:binding sheet CDATA #REQUIRED cell NMTOKEN #IMPLIED><!ELEMENT memo (#PCDATA)>",
+            "<data xmlns:b=\"urn:example:b\"><binding><sheet>Sales</sheet><cell>B2</cell></binding><b:binding sheet=\"Sales\" cell=\"B2\"/><memo>Sample memo</memo></data>",
+            Some("<data xmlns:b=\"urn:example:b\"><binding><sheet>Sales</sheet><cell></cell></binding><b:binding sheet=\"Sales\"/><memo>Sample memo</memo></data>"),
+        ),
+        pair(
+            "one binding keeps its required cell child empty and loses its optional NMTOKEN ref",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding, memo)><!ELEMENT binding (sheet, cell)><!ATTLIST binding ref NMTOKEN #IMPLIED><!ELEMENT sheet (#PCDATA)><!ELEMENT cell (#PCDATA)><!ELEMENT memo (#PCDATA)>",
+            "<data><binding ref=\"B2\"><sheet>Sales</sheet><cell>B2</cell></binding><memo>Sample memo</memo></data>",
+            Some("<data><binding><sheet>Sales</sheet><cell></cell></binding><memo>Sample memo</memo></data>"),
+        ),
+        pair(
+            "a binding whose required cell child is emptied beside one whose required NMTOKEN cell takes it out",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding, b:binding?, memo)><!ATTLIST data xmlns:b CDATA #REQUIRED><!ELEMENT binding (sheet, cell)><!ELEMENT sheet (#PCDATA)><!ELEMENT cell (#PCDATA)><!ELEMENT b:binding EMPTY><!ATTLIST b:binding sheet CDATA #REQUIRED cell NMTOKEN #REQUIRED><!ELEMENT memo (#PCDATA)>",
+            "<data xmlns:b=\"urn:example:b\"><binding><sheet>Sales</sheet><cell>B2</cell></binding><b:binding sheet=\"Sales\" cell=\"B2\"/><memo>Sample memo</memo></data>",
+            Some("<data xmlns:b=\"urn:example:b\"><binding><sheet>Sales</sheet><cell></cell></binding><memo>Sample memo</memo></data>"),
+        ),
+        pair(
+            "an optional NMTOKEN cell beside a memo an internal entity writes, on a row delete",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding, memo)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell NMTOKEN #IMPLIED><!ELEMENT memo (#PCDATA)><!ENTITY co \"Sample Co\">",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/><memo>&co;</memo></data>",
+            Some("<data><binding sheet=\"Sales\"/><memo>&co;</memo></data>"),
+        ),
+        pair(
+            "an optional NMTOKEN cell beside a memo an internal entity writes, on a column delete",
+            Edit::DeleteColumn(2),
+            "data [<!ELEMENT data (binding, memo)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell NMTOKEN #IMPLIED><!ELEMENT memo (#PCDATA)><!ENTITY co \"Sample Co\">",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/><memo>&co;</memo></data>",
+            Some("<data><binding sheet=\"Sales\"/><memo>&co;</memo></data>"),
         ),
         pair(
             "an enumerated cell that moves out of its list",
@@ -2213,11 +2333,7 @@ fn a_binding_under_a_typed_dtd_keeps_the_item_valid_or_the_item_goes() {
         }
         let source = with_custom_items(CARRY, &[("70", item.as_str())]);
         let mut model = UserModel::from_model(opened(&source));
-        match edit {
-            Edit::InsertRow(row) => model.insert_rows(0, row, 1).unwrap(),
-            Edit::DeleteRow(row) => model.delete_rows(0, row, 1).unwrap(),
-            Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
-        }
+        edit.apply(&mut model);
         let dropped: Vec<String> = model
             .get_model()
             .workbook
