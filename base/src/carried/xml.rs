@@ -284,6 +284,126 @@ pub fn is_xml_declaration(instruction: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_xml_space))
 }
 
+/// A namespace binding: the prefix (empty for the default namespace) and
+/// the namespace.
+pub type Binding = (String, String);
+
+/// The namespace declarations among `attributes`.
+pub fn declarations(attributes: &[(String, String)]) -> Vec<Binding> {
+    attributes
+        .iter()
+        .filter_map(|(key, value)| {
+            if key == "xmlns" {
+                return Some((String::new(), value.clone()));
+            }
+            key.strip_prefix("xmlns:")
+                .map(|prefix| (prefix.to_string(), value.clone()))
+        })
+        .collect()
+}
+
+/// The scope inside an element with `attributes` that sits in `outer`: its
+/// own declarations win over the ones it inherits.
+pub fn within(outer: &[Binding], attributes: &[(String, String)]) -> Vec<Binding> {
+    let mut scope = declarations(attributes);
+    for (prefix, namespace) in outer {
+        if !scope.iter().any(|(known, _)| known == prefix) {
+            scope.push((prefix.clone(), namespace.clone()));
+        }
+    }
+    scope
+}
+
+fn bound<'a>(scope: &'a [Binding], prefix: &str) -> Option<&'a str> {
+    scope
+        .iter()
+        .find(|(known, _)| known == prefix)
+        .map(|(_, namespace)| namespace.as_str())
+}
+
+fn is_prefix(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_alphabetic() || first == '_')
+        && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Prefixes a value may name: each token of an `Ignorable` or
+/// `MustUnderstand` list, and the prefix of every `prefix:name` token, as in
+/// `xsi:type="dcterms:W3CDTF"`.
+fn value_prefixes(key: &str, value: &str, used: &mut Vec<String>) {
+    let lists_prefixes = matches!(local(key), "Ignorable" | "MustUnderstand");
+    for token in value.split(is_xml_space).filter(|token| !token.is_empty()) {
+        let prefix = if lists_prefixes {
+            Some(token)
+        } else {
+            token.split_once(':').map(|(prefix, _)| prefix)
+        };
+        if let Some(prefix) = prefix.filter(|prefix| is_prefix(prefix)) {
+            used.push(prefix.to_string());
+        }
+    }
+}
+
+fn uses(element: &Element, declared: &[String], used: &mut Vec<String>) {
+    let mut declared = declared.to_vec();
+    declared.extend(
+        declarations(&element.attributes)
+            .into_iter()
+            .map(|(prefix, _)| prefix),
+    );
+    let mut found = vec![element.prefix().unwrap_or("").to_string()];
+    for (key, value) in &element.attributes {
+        if key == "xmlns" || key.starts_with("xmlns:") {
+            continue;
+        }
+        if let Some((prefix, _)) = key.split_once(':') {
+            found.push(prefix.to_string());
+        }
+        value_prefixes(key, value, &mut found);
+    }
+    for node in &element.children {
+        match node {
+            Node::Element(child) => uses(child, &declared, used),
+            Node::Text(text) | Node::CData(text) => value_prefixes("", text, &mut found),
+            _ => {}
+        }
+    }
+    for prefix in found {
+        if prefix != "xml" && !declared.contains(&prefix) && !used.contains(&prefix) {
+            used.push(prefix);
+        }
+    }
+}
+
+impl Element {
+    /// The element ready to be written on its own into `destination`, the
+    /// scope of the part that receives it, when it was read in `outer`: each
+    /// prefix it uses, and the default namespace of an element without a
+    /// prefix, is declared on it when `destination` does not bind it as
+    /// `outer` did.
+    pub fn in_context(&self, outer: &[Binding], destination: &[Binding]) -> Element {
+        let mut used = Vec::new();
+        uses(self, &[], &mut used);
+        let mut element = self.clone();
+        for prefix in used {
+            let (read, written) = (bound(outer, &prefix), bound(destination, &prefix));
+            if prefix.is_empty() {
+                let read = read.unwrap_or("");
+                if read != written.unwrap_or("") {
+                    element.set("xmlns", read);
+                }
+            } else if let Some(read) = read {
+                if written != Some(read) {
+                    element.set(&format!("xmlns:{prefix}"), read);
+                }
+            }
+        }
+        element
+    }
+}
+
 fn common_ends(old: &[char], new: &[char]) -> (usize, usize) {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let room = old.len().min(new.len()) - prefix;

@@ -19,6 +19,33 @@ use super::util::resolve_target;
 pub(crate) const RELATIONSHIPS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const VML: &str = "urn:schemas-microsoft-com:vml";
+const OFFICE: &str = "urn:schemas-microsoft-com:office:office";
+const EXCEL: &str = "urn:schemas-microsoft-com:office:excel";
+const EXTENDED: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+const VARIANT_TYPES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
+const CORE: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+const DUBLIN_CORE: &str = "http://purl.org/dc/elements/1.1/";
+const DUBLIN_CORE_TERMS: &str = "http://purl.org/dc/terms/";
+const DUBLIN_CORE_TYPES: &str = "http://purl.org/dc/dcmitype/";
+const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+/// The scope of a part the exporter writes: the declarations its root
+/// always has, then the carried ones it adds.
+fn written_scope(fixed: &[(&str, &str)], carried: &[(String, String)]) -> Vec<xml::Binding> {
+    let mut scope: Vec<xml::Binding> = fixed
+        .iter()
+        .map(|(prefix, namespace)| (prefix.to_string(), namespace.to_string()))
+        .collect();
+    for binding in xml::declarations(carried) {
+        if !scope.iter().any(|(prefix, _)| *prefix == binding.0) {
+            scope.push(binding);
+        }
+    }
+    scope
+}
+
+const MAIN_SCOPE: &[(&str, &str)] = &[("", MAIN), ("r", RELATIONSHIPS)];
 
 /// A worksheet IronCalc read: its `sheet_id`, its part and its frozen panes.
 pub(crate) struct ReadSheet {
@@ -414,6 +441,17 @@ fn other_vml_shapes(text: &str) -> (Vec<String>, Vec<(String, String)>) {
     };
     let mut shapes = Vec::new();
     let mut used_types = BTreeSet::new();
+    let outer = xml::declarations(&document.root.attributes);
+    let carried: Vec<(String, String)> = document
+        .root
+        .attributes
+        .iter()
+        .filter(|(key, _)| {
+            key.starts_with("xmlns") && !matches!(key.as_str(), "xmlns:v" | "xmlns:o" | "xmlns:x")
+        })
+        .cloned()
+        .collect();
+    let destination = written_scope(&[("v", VML), ("o", OFFICE), ("x", EXCEL)], &carried);
     for element in document.root.elements() {
         if element.local() != "shape" {
             continue;
@@ -430,7 +468,7 @@ fn other_vml_shapes(text: &str) -> (Vec<String>, Vec<(String, String)>) {
         if let Some(kind) = element.get("type") {
             used_types.insert(kind.trim_start_matches('#').to_string());
         }
-        shapes.push(element.to_xml());
+        shapes.push(element.in_context(&outer, &destination).to_xml());
     }
     if shapes.is_empty() {
         return (Vec::new(), Vec::new());
@@ -440,7 +478,7 @@ fn other_vml_shapes(text: &str) -> (Vec<String>, Vec<(String, String)>) {
         if element.local() == "shapetype"
             && element.get("id").is_some_and(|id| used_types.contains(id))
         {
-            types.push(element.to_xml());
+            types.push(element.in_context(&outer, &destination).to_xml());
         }
     }
     types.extend(shapes);
@@ -564,11 +602,13 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
         if let Ok(document) = xml::parse_document(&workbook_xml) {
             let prefixes = prefixes_for(&document.root.attributes, RELATIONSHIPS);
             text.workbook.root_attributes = root_attributes(&document.root);
+            let outer = xml::declarations(&document.root.attributes);
+            let destination = written_scope(MAIN_SCOPE, &text.workbook.root_attributes);
             for element in document.root.elements() {
                 if matches!(element.local(), "sheets" | "definedNames") {
                     continue;
                 }
-                let mut element = element.clone();
+                let mut element = element.in_context(&outer, &destination);
                 rename_rel_ids(&mut element, &prefixes, &renamed);
                 text.workbook.elements.push(Fragment {
                     name: element.local().to_string(),
@@ -638,6 +678,8 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
         }
         let prefixes = prefixes_for(&scan.root.attributes, RELATIONSHIPS);
         sheet.root_attributes = root_attributes(&scan.root);
+        let outer = xml::declarations(&scan.root.attributes);
+        let destination = written_scope(MAIN_SCOPE, &sheet.root_attributes);
         sheet.rows = scan.rows;
         sheet.cols = scan.cols;
         let mut first_view = true;
@@ -645,9 +687,10 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
             if SHEET_ELEMENTS_IRONCALC_WRITES.contains(&name.as_str()) {
                 continue;
             }
-            let Ok(mut element) = xml::parse_element(&sheet_text[range.clone()]) else {
+            let Ok(read) = xml::parse_element(&sheet_text[range.clone()]) else {
                 continue;
             };
+            let mut element = read.in_context(&outer, &destination);
             rename_rel_ids(&mut element, &prefixes, &renamed_here);
             match name.as_str() {
                 "sheetPr" => {
@@ -655,9 +698,11 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
                     sheet.sheet_pr = Some(element.to_xml());
                 }
                 "sheetViews" => {
-                    for view in element.elements() {
+                    let inside = xml::within(&outer, &read.attributes);
+                    for view in read.elements() {
+                        let mut view = view.in_context(&inside, &destination);
+                        rename_rel_ids(&mut view, &prefixes, &renamed_here);
                         if first_view {
-                            let mut view = view.clone();
                             view.remove("tabSelected");
                             view.remove("showGridLines");
                             sheet.sheet_view = Some(view.to_xml());
@@ -705,11 +750,13 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
                 root_attributes: root_attributes(&document.root),
                 elements: Vec::new(),
             };
+            let outer = xml::declarations(&document.root.attributes);
+            let destination = written_scope(&[("", MAIN)], &styles.root_attributes);
             for element in document.root.elements() {
                 if matches!(element.local(), "tableStyles" | "colors" | "extLst") {
                     styles.elements.push(Fragment {
                         name: element.local().to_string(),
-                        xml: element.to_xml(),
+                        xml: element.in_context(&outer, &destination).to_xml(),
                     });
                 }
             }
@@ -721,19 +768,32 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
     if let Some(document) =
         read_text(archive, "docProps/core.xml").and_then(|text| xml::parse_document(&text).ok())
     {
+        let outer = xml::declarations(&document.root.attributes);
+        let destination = written_scope(
+            &[
+                ("cp", CORE),
+                ("dc", DUBLIN_CORE),
+                ("dcterms", DUBLIN_CORE_TERMS),
+                ("dcmitype", DUBLIN_CORE_TYPES),
+                ("xsi", SCHEMA_INSTANCE),
+            ],
+            &[],
+        );
         for element in document.root.elements() {
             if matches!(element.local(), "lastModifiedBy" | "modified") {
                 continue;
             }
             properties.core.push(Fragment {
                 name: element.name.clone(),
-                xml: element.to_xml(),
+                xml: element.in_context(&outer, &destination).to_xml(),
             });
         }
     }
     if let Some(document) =
         read_text(archive, "docProps/app.xml").and_then(|text| xml::parse_document(&text).ok())
     {
+        let outer = xml::declarations(&document.root.attributes);
+        let destination = written_scope(&[("", EXTENDED), ("vt", VARIANT_TYPES)], &[]);
         for element in document.root.elements() {
             if matches!(
                 element.local(),
@@ -743,7 +803,7 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
             }
             properties.app.push(Fragment {
                 name: element.local().to_string(),
-                xml: element.to_xml(),
+                xml: element.in_context(&outer, &destination).to_xml(),
             });
         }
     }
