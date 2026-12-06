@@ -925,6 +925,7 @@ impl CarriedText {
                 }
                 _ if is_custom_xml_item(&part.path, content_type) => {
                     let mut lost = 0;
+                    let unmoved = bindings_through_entities(&document.root);
                     let typed = document
                         .before
                         .iter()
@@ -959,6 +960,13 @@ impl CarriedText {
                             sheet: None,
                             what: "a custom XML binding".to_string(),
                             why: "the cells or the sheet it binds were deleted".to_string(),
+                        });
+                    }
+                    for _ in 0..unmoved {
+                        dropped.push(Dropped {
+                            sheet: None,
+                            what: "a custom XML binding".to_string(),
+                            why: "an entity reference writes its cells or sheet, so it was kept as written and may no longer name the cells it bound".to_string(),
                         });
                     }
                     if lost > 0 && holds_nothing(&document) {
@@ -1226,6 +1234,11 @@ fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
 /// A field of a `binding` element: an attribute, or the text of a child
 /// element, whose name without prefix is `name`.
 fn binding_field(element: &Element, name: &str) -> Option<String> {
+    raw_binding_field(element, name).filter(|value| !xml::holds_entity(value))
+}
+
+/// A binding field as written, entity references included.
+fn raw_binding_field(element: &Element, name: &str) -> Option<String> {
     let value = match element.get_local(name) {
         Some(value) => value.to_string(),
         None => element
@@ -1242,7 +1255,21 @@ fn binding_field(element: &Element, name: &str) -> Option<String> {
                     .collect()
             })?,
     };
-    (!xml::holds_entity(&value)).then_some(value)
+    Some(value)
+}
+
+/// How many `binding` elements at or below `element` have a reference or
+/// sheet field written through an entity reference, which no edit moves.
+fn bindings_through_entities(element: &Element) -> usize {
+    let own = element.local() == "binding"
+        && ["ref", "range", "cell", "sheet"].into_iter().any(|name| {
+            raw_binding_field(element, name).is_some_and(|value| xml::holds_entity(&value))
+        });
+    usize::from(own)
+        + element
+            .elements()
+            .map(bindings_through_entities)
+            .sum::<usize>()
 }
 
 fn set_binding_field(element: &mut Element, name: &str, value: &str) {
