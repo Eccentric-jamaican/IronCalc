@@ -2036,3 +2036,339 @@ fn carried_pieces_keep_the_namespaces_they_were_read_in() {
         }
     }
 }
+
+fn typed_dtd_cases() -> Vec<(&'static str, Edit, String, Option<String>)> {
+    let item = |doctype: &str, body: &str| {
+        format!("<?xml version=\"1.0\"?>\n<!DOCTYPE {doctype}]>\n{body}\n")
+    };
+    let pair = |kind: &'static str, edit: Edit, doctype: &str, body: &str, after: Option<&str>| {
+        (
+            kind,
+            edit,
+            item(doctype, body),
+            after.map(|after| item(doctype, after)),
+        )
+    };
+    vec![
+        pair(
+            "a required NMTOKEN cell on a root binding",
+            Edit::DeleteRow(2),
+            "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell NMTOKEN #REQUIRED>",
+            "<binding sheet=\"Sales\" cell=\"B2\"/>",
+            None,
+        ),
+        pair(
+            "an optional NMTOKEN cell",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding*)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell NMTOKEN #IMPLIED>",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/></data>",
+            Some("<data><binding sheet=\"Sales\"/></data>"),
+        ),
+        pair(
+            "a required ID cell among other bindings",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding*)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell ID #REQUIRED>",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/><binding sheet=\"Sales\" cell=\"B5\"/></data>",
+            Some("<data><binding sheet=\"Sales\" cell=\"B4\"/></data>"),
+        ),
+        pair(
+            "an optional IDREF cell whose cells are deleted",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (anchor, binding)><!ELEMENT anchor EMPTY><!ATTLIST anchor key ID #REQUIRED><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell IDREF #IMPLIED>",
+            "<data><anchor key=\"B2\"/><binding sheet=\"Sales\" cell=\"B2\"/></data>",
+            Some("<data><anchor key=\"B2\"/><binding sheet=\"Sales\"/></data>"),
+        ),
+        pair(
+            "an IDREF cell that moves away from its ID",
+            Edit::InsertRow(1),
+            "data [<!ELEMENT data (anchor, binding)><!ELEMENT anchor EMPTY><!ATTLIST anchor key ID #REQUIRED><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell IDREF #IMPLIED>",
+            "<data><anchor key=\"B2\"/><binding sheet=\"Sales\" cell=\"B2\"/></data>",
+            None,
+        ),
+        pair(
+            "an enumerated cell that moves out of its list",
+            Edit::InsertRow(1),
+            "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell (B2|C2) #REQUIRED>",
+            "<binding sheet=\"Sales\" cell=\"B2\"/>",
+            None,
+        ),
+        pair(
+            "an enumerated cell that stays in its list",
+            Edit::InsertRow(1),
+            "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell (B2|B3) #REQUIRED>",
+            "<binding sheet=\"Sales\" cell=\"B2\"/>",
+            Some("<binding sheet=\"Sales\" cell=\"B3\"/>"),
+        ),
+        pair(
+            "required sheet and cell children",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding+)><!ELEMENT binding (sheet, cell)><!ELEMENT sheet (#PCDATA)><!ELEMENT cell (#PCDATA)>",
+            "<data><binding><sheet>Sales</sheet><cell>B2</cell></binding></data>",
+            Some("<data><binding><sheet>Sales</sheet><cell></cell></binding></data>"),
+        ),
+        pair(
+            "an item already invalid before the edit has its cell emptied",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding+)><!ELEMENT binding (sheet, cell?)><!ATTLIST binding key ID #REQUIRED><!ELEMENT sheet (#PCDATA)><!ELEMENT cell EMPTY>",
+            "<data><binding key=\"k1\"><sheet>Sales</sheet><cell>B2</cell></binding></data>",
+            Some("<data><binding key=\"k1\"><sheet>Sales</sheet><cell></cell></binding></data>"),
+        ),
+        pair(
+            "an ID with a default value makes the DTD itself invalid, so the cell is emptied",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding*)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell ID \"B2\">",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/></data>",
+            Some("<data><binding sheet=\"Sales\" cell=\"\"/></data>"),
+        ),
+        pair(
+            "the only binding the root requires, with a required ID cell",
+            Edit::DeleteRow(2),
+            "data [<!ELEMENT data (binding+)><!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED cell ID #REQUIRED>",
+            "<data><binding sheet=\"Sales\" cell=\"B2\"/></data>",
+            None,
+        ),
+        pair(
+            "an item that was not valid before keeps the emptied fields",
+            Edit::DeleteRow(2),
+            "binding [<!ELEMENT binding EMPTY><!ATTLIST binding sheet CDATA #REQUIRED>",
+            "<binding sheet=\"Sales\" cell=\"B2\"/>",
+            Some("<binding sheet=\"Sales\" cell=\"\"/>"),
+        ),
+    ]
+}
+
+#[test]
+fn a_binding_under_a_typed_dtd_keeps_the_item_valid_or_the_item_goes() {
+    check_items(typed_dtd_cases());
+    for (kind, edit, item, expected) in typed_dtd_cases() {
+        if expected.is_some() {
+            continue;
+        }
+        let source = with_custom_items(CARRY, &[("70", item.as_str())]);
+        let mut model = UserModel::from_model(opened(&source));
+        match edit {
+            Edit::InsertRow(row) => model.insert_rows(0, row, 1).unwrap(),
+            Edit::DeleteRow(row) => model.delete_rows(0, row, 1).unwrap(),
+            Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
+        }
+        let dropped: Vec<String> = model
+            .get_model()
+            .workbook
+            .carried
+            .text
+            .dropped
+            .iter()
+            .map(|dropped| dropped.what.clone())
+            .collect();
+        assert!(
+            dropped.contains(&"a custom XML item".to_string()),
+            "{kind}: {dropped:?}"
+        );
+        no_dangling_relationships(&written(model.get_model()));
+    }
+}
+
+fn xmllint_valid(folder: &std::path::Path, name: &str, text: &str) -> (bool, String) {
+    let path = folder.join(name);
+    std::fs::write(&path, text).unwrap();
+    let run = std::process::Command::new("xmllint")
+        .args(["--valid", "--noout"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    (
+        run.status.success(),
+        String::from_utf8_lossy(&run.stderr).to_string(),
+    )
+}
+
+#[test]
+#[ignore = "needs xmllint"]
+fn a_typed_item_is_valid_after_the_edit_whenever_it_was_valid_before() {
+    let folder = std::env::temp_dir().join(format!("carried-typed-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let cases = typed_dtd_cases();
+    for (index, ((kind, _, _, _), (source, found))) in
+        cases.iter().zip(items_after(&cases)).enumerate()
+    {
+        let (ok, why) = xmllint_valid(&folder, &format!("before{index}.xml"), &source);
+        if let Some(found) = found {
+            let (after, why_after) = xmllint_valid(&folder, &format!("after{index}.xml"), &found);
+            assert!(!ok || after, "{kind} after: {why_after}\n{found}");
+        } else {
+            assert!(ok, "{kind} before: {why}");
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+struct Seeded(u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        self.0 >> 33
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[(self.next() % items.len() as u64) as usize]
+    }
+}
+
+fn generated_item(seeded: &mut Seeded) -> String {
+    let kinds = [
+        "CDATA",
+        "NMTOKEN",
+        "NMTOKENS",
+        "ID",
+        "IDREF",
+        "(B2|B3|C2)",
+        "(B2|C2)",
+    ];
+    let defaults = ["#REQUIRED", "#IMPLIED", "\"B2\"", "#FIXED \"B2\""];
+    let cell_kind = seeded.pick(&kinds);
+    let cell_default = seeded.pick(&defaults);
+    let sheet_kind = seeded.pick(&["CDATA", "NMTOKEN", "(Sales|Plan)"]);
+    let sheet_default = seeded.pick(&["#REQUIRED", "#IMPLIED"]);
+    let as_children = seeded.next().is_multiple_of(3);
+    let root_binding = !as_children && seeded.next().is_multiple_of(4);
+    let cells = ["B2", "B3", "B5", "C2"];
+    let count = 1 + seeded.next() % 3;
+    let anchor = cell_kind == "IDREF";
+    let binding = |seeded: &mut Seeded| {
+        let cell = seeded.pick(&cells);
+        if as_children {
+            format!("<binding><sheet>Sales</sheet><cell>{cell}</cell></binding>")
+        } else {
+            format!("<binding sheet=\"Sales\" cell=\"{cell}\"/>")
+        }
+    };
+    let binding_model = if as_children {
+        seeded.pick(&[
+            "(sheet, cell)",
+            "(sheet, cell?)",
+            "(sheet?, cell?)",
+            "(sheet | cell)*",
+            "ANY",
+        ])
+    } else {
+        "EMPTY"
+    };
+    let mut declarations = format!("<!ELEMENT binding {binding_model}>");
+    if as_children {
+        declarations.push_str("<!ELEMENT sheet (#PCDATA)><!ELEMENT cell (#PCDATA)>");
+        let key = seeded.pick(&["#REQUIRED", "#IMPLIED", "none"]);
+        if key != "none" {
+            declarations.push_str(&format!("<!ATTLIST binding key ID {key}>"));
+        }
+    } else {
+        declarations.push_str(&format!(
+            "<!ATTLIST binding sheet {sheet_kind} {sheet_default} cell {cell_kind} {cell_default}>"
+        ));
+    }
+    if root_binding {
+        let body = binding(seeded);
+        return format!("<?xml version=\"1.0\"?>\n<!DOCTYPE binding [{declarations}]>\n{body}\n");
+    }
+    let mut bodies: Vec<String> = (0..count).map(|_| binding(seeded)).collect();
+    if as_children {
+        for (index, body) in bodies.iter_mut().enumerate() {
+            *body = body.replacen("<binding>", &format!("<binding key=\"k{index}\">"), 1);
+        }
+    }
+    let data_model = seeded.pick(&[
+        "(binding*)",
+        "(binding+)",
+        "(anchor?, binding*)",
+        "(anchor?, binding+, note?)",
+        "(#PCDATA | binding | anchor | note)*",
+        "ANY",
+    ]);
+    declarations.push_str(&format!(
+        "<!ELEMENT data {data_model}><!ELEMENT anchor EMPTY><!ATTLIST anchor key ID #REQUIRED><!ELEMENT note (#PCDATA)>"
+    ));
+    let anchor = if anchor && data_model.contains("anchor") || data_model == "ANY" {
+        format!("<anchor key=\"{}\"/>", seeded.pick(&cells))
+    } else {
+        String::new()
+    };
+    let note = if data_model.contains("note") || data_model == "ANY" {
+        "<note>kept</note>"
+    } else {
+        ""
+    };
+    format!(
+        "<?xml version=\"1.0\"?>\n<!DOCTYPE data [{declarations}]>\n<data>{anchor}{}{note}</data>\n",
+        bodies.concat()
+    )
+}
+
+#[test]
+#[ignore = "needs xmllint"]
+fn generated_typed_items_stay_valid_after_every_edit_and_the_checker_agrees_with_xmllint() {
+    let folder = std::env::temp_dir().join(format!("carried-generated-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut seeded = Seeded(0x5eed_2026_1206);
+    let mut checked = 0;
+    let mut valid_before = 0;
+    let mut gone = 0;
+    for batch in 0..24 {
+        let items: Vec<(String, String)> = (0..20)
+            .map(|index| ((100 + index).to_string(), generated_item(&mut seeded)))
+            .collect();
+        let listed: Vec<(&str, &str)> = items
+            .iter()
+            .map(|(number, xml)| (number.as_str(), xml.as_str()))
+            .collect();
+        let source = with_custom_items(CARRY, &listed);
+        let edit = match batch % 4 {
+            0 => Edit::DeleteRow(2),
+            1 => Edit::InsertRow(1),
+            2 => Edit::DeleteRow(5),
+            _ => Edit::Rename("Plan"),
+        };
+        let after = edited(&source, &edit);
+        no_dangling_relationships(&after);
+        for (number, xml) in &items {
+            let name = format!("customXml/item{number}.xml");
+            let (before_ok, before_why) =
+                xmllint_valid(&folder, &format!("b{batch}-{number}.xml"), xml);
+            let before_doc = ironcalc_base::carried::xml::parse_document(xml).unwrap();
+            let ours = ironcalc_base::carried::dtd::validity(&before_doc);
+            assert_eq!(
+                ours == ironcalc_base::carried::dtd::Validity::Valid,
+                before_ok,
+                "checker and xmllint disagree before: {before_why}\n{xml}"
+            );
+            checked += 1;
+            valid_before += usize::from(before_ok);
+            match part(&after, &name) {
+                None => gone += 1,
+                Some(found) => {
+                    let (after_ok, after_why) =
+                        xmllint_valid(&folder, &format!("a{batch}-{number}.xml"), &found);
+                    let after_doc = ironcalc_base::carried::xml::parse_document(&found).unwrap();
+                    let ours = ironcalc_base::carried::dtd::validity(&after_doc);
+                    assert_eq!(
+                        ours == ironcalc_base::carried::dtd::Validity::Valid,
+                        after_ok,
+                        "checker and xmllint disagree after: {after_why}\n{found}"
+                    );
+                    assert!(
+                        !before_ok || after_ok,
+                        "valid before, not after: {after_why}\n{xml}\n{found}"
+                    );
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(
+        valid_before > checked / 3,
+        "{valid_before} of {checked} valid"
+    );
+    assert!(gone > 0 && gone < checked / 2, "{gone} of {checked} gone");
+}
