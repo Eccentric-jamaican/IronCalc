@@ -7,6 +7,9 @@ use std::io::{Cursor, Read, Write};
 use ironcalc::export::save_xlsx_to_writer;
 use ironcalc::import::load_from_xlsx_bytes;
 use ironcalc_base::{Model, UserModel};
+use quick_xml::events::Event;
+use quick_xml::name::ResolveResult;
+use quick_xml::reader::NsReader;
 
 fn opened(bytes: &[u8]) -> Model<'static> {
     let workbook = load_from_xlsx_bytes(bytes, "carried", "en", "UTC").unwrap();
@@ -14,9 +17,93 @@ fn opened(bytes: &[u8]) -> Model<'static> {
 }
 
 fn written(model: &Model) -> Vec<u8> {
-    save_xlsx_to_writer(model, Cursor::new(Vec::new()))
+    let bytes = save_xlsx_to_writer(model, Cursor::new(Vec::new()))
         .unwrap()
-        .into_inner()
+        .into_inner();
+    namespaces_resolve(&bytes);
+    bytes
+}
+
+fn is_xml_part(name: &str) -> bool {
+    [".xml", ".rels", ".vml"]
+        .iter()
+        .any(|end| name.to_lowercase().ends_with(end))
+}
+
+/// Every XML part reads with a namespace-aware parser: each prefix of an
+/// element or attribute is declared where it is used.
+fn namespaces_resolve(bytes: &[u8]) {
+    for (name, data) in parts(bytes) {
+        if !is_xml_part(&name) {
+            continue;
+        }
+        let text = String::from_utf8(data).unwrap();
+        let mut reader = NsReader::from_str(&text);
+        loop {
+            match reader.read_resolved_event() {
+                Ok((_, Event::Eof)) => break,
+                Ok((element, Event::Start(start) | Event::Empty(start))) => {
+                    let qualified = start.name().as_ref().to_owned();
+                    assert!(
+                        !matches!(element, ResolveResult::Unknown(_)),
+                        "{name}: element {qualified} has an undeclared prefix"
+                    );
+                    for attribute in start.attributes() {
+                        let attribute = attribute.unwrap();
+                        let key = attribute.key.as_ref().to_owned();
+                        if key.starts_with("xmlns") {
+                            continue;
+                        }
+                        let (found, _) = reader.resolver().resolve_attribute(attribute.key);
+                        assert!(
+                            !matches!(found, ResolveResult::Unknown(_)),
+                            "{name}: attribute {key} of {qualified} has an undeclared prefix"
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => panic!("{name}: {error}"),
+            }
+        }
+    }
+}
+
+/// The text of the first element of `xml` in `namespace` named `local`.
+fn text_in_namespace(xml: &str, namespace: &str, local: &str) -> Option<String> {
+    let mut reader = NsReader::from_str(xml);
+    let mut inside = 0usize;
+    let mut text = String::new();
+    loop {
+        match reader.read_resolved_event().unwrap() {
+            (_, Event::Eof) => return None,
+            (found, Event::Empty(start)) if inside == 0 => {
+                if found == ResolveResult::Bound(quick_xml::name::Namespace(namespace))
+                    && start.local_name().as_ref() == local
+                {
+                    return Some(String::new());
+                }
+            }
+            (found, Event::Start(start)) => {
+                if inside > 0 {
+                    inside += 1;
+                } else if found == ResolveResult::Bound(quick_xml::name::Namespace(namespace))
+                    && start.local_name().as_ref() == local
+                {
+                    inside = 1;
+                }
+            }
+            (_, Event::Text(value)) if inside > 0 => {
+                text.push_str(&value.xml10_content());
+            }
+            (_, Event::End(_)) if inside > 0 => {
+                inside -= 1;
+                if inside == 0 {
+                    return Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn parts(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -1797,6 +1884,155 @@ fn document_properties_come_back_as_the_source_wrote_them_empty_fields_included(
                 person_set_fields(&app_xml),
                 "{kind}: app properties after a {round}"
             );
+        }
+    }
+}
+
+const DUBLIN_CORE: &str = "http://purl.org/dc/elements/1.1/";
+const DUBLIN_CORE_TERMS: &str = "http://purl.org/dc/terms/";
+const CORE: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";
+const EXTENDED: &str = "http://schemas.openxmlformats.org/officeDocument/2006/extended-properties";
+const RELATIONSHIPS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+type NamespaceCase<'a> = (
+    &'a str,
+    &'a str,
+    String,
+    &'a str,
+    &'a str,
+    &'a str,
+    Vec<&'a str>,
+);
+
+#[test]
+fn carried_pieces_keep_the_namespaces_they_were_read_in() {
+    let core = |root: &str, fields: &str| {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<{root}>{fields}</{}>",
+            root.split(' ').next().unwrap()
+        )
+    };
+    let sheet = String::from_utf8(
+        parts(CARRY)
+            .into_iter()
+            .find(|(name, _)| name == "xl/worksheets/sheet1.xml")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let styles = String::from_utf8(
+        parts(CARRY)
+            .into_iter()
+            .find(|(name, _)| name == "xl/styles.xml")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    let views = "<sheetViews><sheetView tabSelected=\"1\" zoomScale=\"120\" workbookViewId=\"0\"/></sheetViews>";
+    assert!(sheet.contains(views));
+    let terms = format!("xmlns:t=\"{DUBLIN_CORE_TERMS}\"");
+    let cases: Vec<NamespaceCase> = vec![
+        (
+            "an author under another prefix",
+            "docProps/core.xml",
+            core(
+                &format!("cp:coreProperties xmlns:cp=\"{CORE}\" xmlns:author=\"{DUBLIN_CORE}\""),
+                "<author:creator>Sample Author</author:creator>",
+            ),
+            DUBLIN_CORE,
+            "creator",
+            "Sample Author",
+            vec![],
+        ),
+        (
+            "a date whose type names another prefix",
+            "docProps/core.xml",
+            core(
+                &format!("cp:coreProperties xmlns:cp=\"{CORE}\" xmlns:t=\"{DUBLIN_CORE_TERMS}\" xmlns:i=\"http://www.w3.org/2001/XMLSchema-instance\""),
+                "<t:created i:type=\"t:W3CDTF\">2026-01-02T03:04:05Z</t:created>",
+            ),
+            DUBLIN_CORE_TERMS,
+            "created",
+            "2026-01-02T03:04:05Z",
+            vec![terms.as_str()],
+        ),
+        (
+            "core properties in the default namespace",
+            "docProps/core.xml",
+            core(
+                &format!("coreProperties xmlns=\"{CORE}\" xmlns:dc=\"{DUBLIN_CORE}\""),
+                "<dc:title>Loans</dc:title><category>Ledger</category>",
+            ),
+            CORE,
+            "category",
+            "Ledger",
+            vec![],
+        ),
+        (
+            "app properties under a prefixed root",
+            "docProps/app.xml",
+            core(
+                &format!("ep:Properties xmlns:ep=\"{EXTENDED}\""),
+                "<ep:Application>Microsoft Excel</ep:Application><ep:Company>Sample Lending Co</ep:Company>",
+            ),
+            EXTENDED,
+            "Company",
+            "Sample Lending Co",
+            vec![],
+        ),
+        (
+            "a declaration on the sheet views",
+            "xl/worksheets/sheet1.xml",
+            sheet.replace(
+                views,
+                "<sheetViews xmlns:q=\"urn:example:views\"><sheetView tabSelected=\"1\" zoomScale=\"120\" workbookViewId=\"0\"><extLst><ext uri=\"{00000000-0000-0000-0000-000000000001}\"><q:zoom q:level=\"2\">near</q:zoom></ext></extLst></sheetView></sheetViews>",
+            ),
+            "urn:example:views",
+            "zoom",
+            "near",
+            vec![],
+        ),
+        (
+            "a relationship prefix the style sheet root declares",
+            "xl/styles.xml",
+            styles
+                .replacen(
+                    "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"",
+                    &format!("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"{RELATIONSHIPS}\""),
+                    1,
+                )
+                .replace(
+                    "</styleSheet>",
+                    "<extLst><ext uri=\"{00000000-0000-0000-0000-000000000002}\"><r:kept>styles</r:kept></ext></extLst></styleSheet>",
+                ),
+            RELATIONSHIPS,
+            "kept",
+            "styles",
+            vec![],
+        ),
+    ];
+    for (kind, path, xml, namespace, local, text, declared) in cases {
+        let source = with_parts_replaced(CARRY, &[(path, &xml)]);
+        assert_eq!(
+            text_in_namespace(&xml, namespace, local).as_deref(),
+            Some(text),
+            "{kind}: source"
+        );
+        let once = written(&opened(&source));
+        let twice = written(&opened(&once));
+        for (round, bytes) in [("download", &once), ("second download", &twice)] {
+            let found = part(bytes, path).unwrap();
+            assert_eq!(
+                text_in_namespace(&found, namespace, local).as_deref(),
+                Some(text),
+                "{kind} after a {round}:\n{found}"
+            );
+            for declaration in &declared {
+                assert!(
+                    found.contains(declaration),
+                    "{kind} after a {round}:\n{found}"
+                );
+            }
         }
     }
 }
