@@ -108,8 +108,6 @@ fn is_named(element: &Element, name: &str) -> bool {
     element.local() == "property" && element.get("name") == Some(name)
 }
 
-/// The text value of the custom property `name` in a custom properties part
-/// (`docProps/custom.xml`), whatever prefixes the part gives its elements.
 pub fn text_property(xml: &str, name: &str) -> Option<String> {
     let document = xml::parse_document(xml).ok()?;
     let property = document
@@ -120,11 +118,6 @@ pub fn text_property(xml: &str, name: &str) -> Option<String> {
     Some(value)
 }
 
-/// The custom properties part `xml` with the text property `name` set to
-/// `value`, or taken away for `None`. Its other properties, its prefixes and
-/// its declarations stay; a new property takes the root's prefix and the
-/// prefix bound to the property types namespace, and the next free `pid`.
-/// `None` when `xml` is not XML.
 pub fn with_text_property(xml: &str, name: &str, value: Option<&str>) -> Option<String> {
     let mut document = xml::parse_document(xml).ok()?;
     let before = document.root.clone();
@@ -183,7 +176,6 @@ pub fn with_text_property(xml: &str, name: &str, value: Option<&str>) -> Option<
     Some(document.to_xml())
 }
 
-/// A custom properties part with no property.
 pub fn empty_properties() -> String {
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Properties xmlns=\"{CUSTOM_PROPERTIES_NS}\" xmlns:vt=\"{TYPES_NS}\"/>"
