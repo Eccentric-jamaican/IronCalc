@@ -346,7 +346,10 @@ fn value_prefixes(key: &str, value: &str, used: &mut Vec<String>) {
     }
 }
 
-fn uses(element: &Element, declared: &[String], used: &mut Vec<String>) {
+const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
+fn uses(element: &Element, scope: &[Binding], declared: &[String], used: &mut Vec<String>) {
+    let scope = within(scope, &element.attributes);
     let mut declared = declared.to_vec();
     declared.extend(
         declarations(&element.attributes)
@@ -358,14 +361,20 @@ fn uses(element: &Element, declared: &[String], used: &mut Vec<String>) {
         if key == "xmlns" || key.starts_with("xmlns:") {
             continue;
         }
-        if let Some((prefix, _)) = key.split_once(':') {
+        let prefix = key.split_once(':').map(|(prefix, _)| prefix);
+        if let Some(prefix) = prefix {
             found.push(prefix.to_string());
         }
         value_prefixes(key, value, &mut found);
+        let names_a_type = local(key) == "type"
+            && prefix.and_then(|prefix| bound(&scope, prefix)) == Some(SCHEMA_INSTANCE);
+        if names_a_type && !value.contains(':') {
+            found.push(String::new());
+        }
     }
     for node in &element.children {
         match node {
-            Node::Element(child) => uses(child, &declared, used),
+            Node::Element(child) => uses(child, &scope, &declared, used),
             Node::Text(text) | Node::CData(text) => value_prefixes("", text, &mut found),
             _ => {}
         }
@@ -385,7 +394,7 @@ impl Element {
     /// `outer` did.
     pub fn in_context(&self, outer: &[Binding], destination: &[Binding]) -> Element {
         let mut used = Vec::new();
-        uses(self, &[], &mut used);
+        uses(self, outer, &[], &mut used);
         let mut element = self.clone();
         for prefix in used {
             let (read, written) = (bound(outer, &prefix), bound(destination, &prefix));
