@@ -1678,6 +1678,73 @@ fn an_entity_reference_outside_a_binding_leaves_it_free_to_move() {
     check_items(cases);
 }
 
+#[test]
+fn a_binding_an_entity_writes_is_listed_as_possibly_stale_after_an_edit() {
+    let doctype = "<?xml version=\"1.0\"?>\n<!DOCTYPE data [<!ENTITY company 'Example'><!ENTITY where 'Sales!B2'><!ENTITY tab 'Sales'>]>\n";
+    let item = |body: &str| format!("{doctype}<data{body}</data>\n");
+    let cases: Vec<(&str, Edit, String, bool)> = vec![
+        (
+            "an entity writes the reference attribute",
+            Edit::InsertRow(1),
+            item("><binding ref='&where;'/>"),
+            true,
+        ),
+        (
+            "an entity writes the reference element",
+            Edit::DeleteRow(2),
+            item("><binding><ref>&where;</ref></binding>"),
+            true,
+        ),
+        (
+            "an entity writes the sheet",
+            Edit::Rename("Revenue"),
+            item("><binding sheet='&tab;' ref='B2'/>"),
+            true,
+        ),
+        (
+            "two bindings an entity writes",
+            Edit::InsertRow(1),
+            item("><binding ref='&where;'/><binding><range>&where;</range></binding>"),
+            true,
+        ),
+        (
+            "an entity outside every binding",
+            Edit::InsertRow(1),
+            item(" value='&company;'><binding note='&company;' ref='Sales!B2'/>"),
+            false,
+        ),
+    ];
+    let listed_after = |source: &[u8], edit: &Edit| {
+        let mut model = UserModel::from_model(opened(source));
+        match edit {
+            Edit::InsertRow(row) => model.insert_rows(0, *row, 1).unwrap(),
+            Edit::DeleteRow(row) => model.delete_rows(0, *row, 1).unwrap(),
+            Edit::Rename(name) => model.rename_sheet(0, name).unwrap(),
+        }
+        let written = written(model.get_model());
+        (
+            model.get_model().workbook.carried.text.dropped.clone(),
+            written,
+        )
+    };
+    for (index, (kind, edit, body, listed)) in cases.iter().enumerate() {
+        let number = (80 + index).to_string();
+        let source = with_custom_items(CARRY, &[(number.as_str(), body.as_str())]);
+        let (without, _) = listed_after(CARRY, edit);
+        let (with, after) = listed_after(&source, edit);
+        assert_eq!(with != without, *listed, "{kind}: {with:?}");
+        assert!(
+            with.iter()
+                .all(|entry| without.contains(entry) || entry.sheet.is_none()),
+            "{kind}: {with:?}"
+        );
+        assert!(
+            part(&after, &format!("customXml/item{number}.xml")).is_some(),
+            "{kind}: the item stays"
+        );
+    }
+}
+
 fn dtd_cases() -> Vec<(&'static str, Edit, String, Option<String>)> {
     let item = |doctype: &str, body: &str| {
         format!("<?xml version=\"1.0\"?>\n<!DOCTYPE {doctype}]>\n{body}\n")
