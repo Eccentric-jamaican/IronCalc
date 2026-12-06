@@ -22,7 +22,7 @@
 //! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
 //! | threaded comment | `threadedComment@ref` | its cell is deleted |
 //! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
-//! | custom XML binding | a `binding` element's `ref`, `range` or `cell` that names cells, with its `sheet` when it has one, as attributes or child elements; a binding naming no cells is left as read | its cells or its sheet are deleted: the binding goes and the rest of its part stays; in a part with a DTD the binding's element stays with those fields empty |
+//! | custom XML binding | a `binding` element's `ref`, `range` or `cell` that names cells, with its `sheet` when it has one, as attributes or child elements; a binding naming no cells is left as read | its cells or its sheet are deleted: the binding goes and the rest of its part stays; in a part with a DTD the binding keeps its element with those fields empty, or loses those fields, or goes, whichever first keeps the part valid against its DTD, and the part goes when none does |
 //!
 //! After a drop, whatever depended on the dropped piece goes too (`prune`):
 //! the frame of a dropped chart, the pivot tables of a dropped cache, the
@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use super::dtd;
 use super::refs::{self, same_sheet, Shift};
 use super::xml::{self, Element, Node};
 use super::{CarriedText, Dropped, Rel, TextPart};
@@ -932,18 +933,21 @@ impl CarriedText {
                         && document.root.local() == "binding"
                         && rebind(&mut document.root, shift) == Rebound::Gone;
                     if typed {
-                        document.root.walk_mut(&mut |element| {
-                            if element.local() == "binding"
-                                && rebind(element, shift) == Rebound::Gone
-                            {
-                                lost += 1;
-                                let sheet = binding_field(element, "sheet")
-                                    .map(|sheet| sheet.trim_matches(xml::is_xml_space).to_string());
-                                for (name, _, _) in cell_fields(element, sheet.as_deref()) {
-                                    set_binding_field(element, name, "");
-                                }
+                        match typed_unbound(&document, shift) {
+                            Some((edited, gone)) => {
+                                document = edited;
+                                lost += gone;
                             }
-                        });
+                            None => {
+                                dropped.push(Dropped {
+                                    sheet: None,
+                                    what: "a custom XML item".to_string(),
+                                    why: "it could not stay valid against its DTD once the cells it binds moved or were deleted".to_string(),
+                                });
+                                gone_parts.insert(part.path.clone());
+                                continue;
+                            }
+                        }
                     } else if root_gone {
                         lost += 1;
                         document.root = bare_root(&document.root);
@@ -1264,6 +1268,82 @@ fn set_binding_field(element: &mut Element, name: &str, value: &str) {
     {
         child.set_text(&value);
     }
+}
+
+/// What becomes of a `binding` whose cells or sheet were deleted in an item
+/// with a DTD, tried in this order until the item stays valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unbound {
+    /// The binding stays, with its cell fields emptied.
+    Emptied,
+    /// The binding stays, without its cell fields.
+    FieldsRemoved,
+    /// The binding goes; a root binding stays as a bare element.
+    Removed,
+}
+
+fn unbound(element: &mut Element, way: Unbound) {
+    let sheet = binding_field(element, "sheet")
+        .map(|sheet| sheet.trim_matches(xml::is_xml_space).to_string());
+    for (name, _, _) in cell_fields(element, sheet.as_deref()) {
+        match way {
+            Unbound::Emptied => set_binding_field(element, name, ""),
+            Unbound::FieldsRemoved | Unbound::Removed => {
+                match element
+                    .attributes
+                    .iter()
+                    .find(|(key, _)| xml::local(key) == name)
+                    .map(|(key, _)| key.clone())
+                {
+                    Some(key) => element.remove(&key),
+                    None => element.retain_elements(|child| {
+                        child.local() != name || child.elements().next().is_some()
+                    }),
+                }
+            }
+        }
+    }
+}
+
+fn unbind_typed(element: &mut Element, shift: &Shift, way: Unbound, lost: &mut usize) {
+    element.retain_elements(|child| {
+        if child.local() == "binding" && rebind(child, shift) == Rebound::Gone {
+            *lost += 1;
+            if way == Unbound::Removed {
+                return false;
+            }
+            unbound(child, way);
+        }
+        unbind_typed(child, shift, way, lost);
+        true
+    });
+}
+
+/// The item with its bindings moved and the ones whose cells or sheet were
+/// deleted emptied, stripped of their cell fields, or removed: the first of
+/// these that keeps an item valid against its DTD, with how many bindings it
+/// unbound. `None` when none does, so the item has to go. An item that was
+/// not valid before, or whose DTD cannot be read here, has its fields
+/// emptied, which changes no element or attribute it has.
+fn typed_unbound(document: &xml::Document, shift: &Shift) -> Option<(xml::Document, usize)> {
+    let checked = dtd::validity(document) == dtd::Validity::Valid;
+    for way in [Unbound::Emptied, Unbound::FieldsRemoved, Unbound::Removed] {
+        let mut edited = document.clone();
+        let mut lost = 0;
+        let root = &mut edited.root;
+        if root.local() == "binding" && rebind(root, shift) == Rebound::Gone {
+            lost += 1;
+            match way {
+                Unbound::Removed => *root = bare_root(root),
+                _ => unbound(root, way),
+            }
+        }
+        unbind_typed(&mut edited.root, shift, way, &mut lost);
+        if !checked || dtd::validity(&edited) == dtd::Validity::Valid {
+            return Some((edited, lost));
+        }
+    }
+    None
 }
 
 fn bare_root(root: &Element) -> Element {
