@@ -446,31 +446,36 @@ fn default_fits(kind: &Kind, default: &Default) -> bool {
     }
 }
 
-fn once(particle: &Particle, names: &[&str], at: usize) -> BTreeSet<usize> {
+fn last_start(skip: &[bool], at: usize) -> usize {
+    (at..skip.len())
+        .find(|index| !skip[*index])
+        .unwrap_or(skip.len())
+}
+
+fn once(particle: &Particle, names: &[&str], skip: &[bool], at: usize) -> BTreeSet<usize> {
     match particle {
-        Particle::Name(name, _) => match names.get(at) {
-            Some(found) if *found == name.as_str() => BTreeSet::from([at + 1]),
-            _ => BTreeSet::new(),
-        },
+        Particle::Name(name, _) => (at..=last_start(skip, at))
+            .filter(|start| names.get(*start) == Some(&name.as_str()))
+            .map(|start| start + 1)
+            .collect(),
         Particle::Sequence(items, _) => {
             let mut reached = BTreeSet::from([at]);
             for item in items {
                 reached = reached
                     .into_iter()
-                    .flat_map(|start| ends(item, names, start))
+                    .flat_map(|start| ends(item, names, skip, start))
                     .collect();
             }
             reached
         }
         Particle::Choice(items, _) => items
             .iter()
-            .flat_map(|item| ends(item, names, at))
+            .flat_map(|item| ends(item, names, skip, at))
             .collect(),
     }
 }
 
-/// Where in `names` a match of `particle` that starts at `from` can end.
-fn ends(particle: &Particle, names: &[&str], from: usize) -> BTreeSet<usize> {
+fn ends(particle: &Particle, names: &[&str], skip: &[bool], from: usize) -> BTreeSet<usize> {
     let how = match particle {
         Particle::Name(_, how) | Particle::Sequence(_, how) | Particle::Choice(_, how) => *how,
     };
@@ -480,7 +485,7 @@ fn ends(particle: &Particle, names: &[&str], from: usize) -> BTreeSet<usize> {
         while !fresh.is_empty() {
             let next: BTreeSet<usize> = fresh
                 .iter()
-                .flat_map(|at| once(particle, names, *at))
+                .flat_map(|at| once(particle, names, skip, *at))
                 .collect();
             fresh = next.difference(&reached).copied().collect();
             reached.extend(fresh.iter().copied());
@@ -488,15 +493,21 @@ fn ends(particle: &Particle, names: &[&str], from: usize) -> BTreeSet<usize> {
         reached
     };
     match how {
-        Repeat::One => once(particle, names, from),
+        Repeat::One => once(particle, names, skip, from),
         Repeat::Optional => {
-            let mut reached = once(particle, names, from);
+            let mut reached = once(particle, names, skip, from);
             reached.insert(from);
             reached
         }
         Repeat::Many => repeated(BTreeSet::from([from])),
-        Repeat::OneOrMore => repeated(once(particle, names, from)),
+        Repeat::OneOrMore => repeated(once(particle, names, skip, from)),
     }
+}
+
+fn matches_all(particle: &Particle, names: &[&str], skip: &[bool]) -> bool {
+    ends(particle, names, skip, 0)
+        .into_iter()
+        .any(|end| last_start(skip, end) == names.len())
 }
 
 fn normalized(value: &str) -> String {
@@ -507,56 +518,128 @@ fn normalized(value: &str) -> String {
         .join(" ")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    Here,
+    Maybe,
+    Gone,
+}
+
+fn holds_opaque_text(element: &Element) -> bool {
+    element.children.iter().any(|node| match node {
+        Node::Text(text) | Node::CData(text) => holds_entity(text),
+        _ => false,
+    })
+}
+
+fn content_fits(declared: &Content, element: &Element, presence: &[Presence]) -> Option<bool> {
+    let mut names = Vec::new();
+    let mut skip = Vec::new();
+    let mut position = 0;
+    let mut only_elements = true;
+    let mut only_space = true;
+    for node in &element.children {
+        match node {
+            Node::Element(child) => {
+                let here = presence.get(position).copied().unwrap_or(Presence::Here);
+                position += 1;
+                if here != Presence::Gone {
+                    names.push(child.name.as_str());
+                    skip.push(here == Presence::Maybe);
+                }
+            }
+            Node::Text(text) => {
+                only_elements = only_elements && text.is_empty();
+                only_space = only_space && text.chars().all(is_xml_space);
+            }
+            Node::CData(_) => {
+                only_elements = false;
+                only_space = false;
+            }
+            _ => only_elements = false,
+        }
+    }
+    match declared {
+        Content::Empty => Some(only_elements && skip.iter().all(|maybe| *maybe)),
+        Content::Any => Some(true),
+        _ if holds_opaque_text(element) => None,
+        Content::Mixed(allowed) => Some(
+            names
+                .iter()
+                .zip(&skip)
+                .all(|(name, maybe)| *maybe || allowed.iter().any(|known| known == name)),
+        ),
+        Content::Children(particle) => Some(only_space && matches_all(particle, &names, &skip)),
+    }
+}
+
 struct Check<'a> {
     dtd: &'a Dtd,
     ids: BTreeSet<String>,
     references: Vec<String>,
-    valid: bool,
+    invalid: bool,
+    unknown: bool,
+    ids_complete: bool,
 }
 
-impl Check<'_> {
-    fn element(&mut self, element: &Element) {
+impl<'a> Check<'a> {
+    fn new(dtd: &'a Dtd) -> Check<'a> {
+        Check {
+            dtd,
+            ids: BTreeSet::new(),
+            references: Vec::new(),
+            invalid: false,
+            unknown: false,
+            ids_complete: true,
+        }
+    }
+
+    fn element(
+        &mut self,
+        element: &Element,
+        presence: &[Presence],
+        skip: &dyn Fn(&Element) -> bool,
+    ) {
         let Some(declared) = self.dtd.elements.get(&element.name) else {
-            self.valid = false;
+            self.invalid = true;
             return;
         };
-        let names: Vec<&str> = element
-            .elements()
-            .map(|child| child.name.as_str())
-            .collect();
-        let fits = match declared {
-            Content::Empty => element.children.is_empty(),
-            Content::Any => true,
-            Content::Mixed(allowed) => names.iter().all(|name| allowed.iter().any(|a| a == name)),
-            Content::Children(particle) => {
-                element.children.iter().all(|node| match node {
-                    Node::Text(text) => text.chars().all(is_xml_space),
-                    Node::CData(_) => false,
-                    _ => true,
-                }) && ends(particle, &names, 0).contains(&names.len())
+        match content_fits(declared, element, presence) {
+            Some(true) => {}
+            Some(false) => self.invalid = true,
+            None => {
+                self.unknown = true;
+                self.ids_complete = false;
             }
-        };
-        if !fits {
-            self.valid = false;
         }
         let empty = Vec::new();
         let declared = self.dtd.attributes.get(&element.name).unwrap_or(&empty);
         for (key, value) in &element.attributes {
             let Some(attribute) = declared.iter().find(|attribute| attribute.name == *key) else {
-                self.valid = false;
+                self.invalid = true;
                 continue;
             };
+            if holds_entity(value) {
+                self.unknown = true;
+                if matches!(attribute.kind, Kind::Id) {
+                    self.ids_complete = false;
+                }
+                continue;
+            }
             self.value(attribute, value);
         }
         for attribute in declared {
             if matches!(attribute.default, Default::Required)
                 && element.get(&attribute.name).is_none()
             {
-                self.valid = false;
+                self.invalid = true;
             }
         }
-        for child in element.elements() {
-            self.element(child);
+        for (position, child) in element.elements().enumerate() {
+            let here = presence.get(position).copied().unwrap_or(Presence::Here);
+            if here == Presence::Here && !skip(child) {
+                self.element(child, &[], skip);
+            }
         }
     }
 
@@ -572,7 +655,7 @@ impl Check<'_> {
                 _ => normalized(fixed),
             };
             if value != fixed {
-                self.valid = false;
+                self.invalid = true;
             }
         }
         let tokens: Vec<&str> = value.split(' ').collect();
@@ -600,55 +683,99 @@ impl Check<'_> {
             Kind::Listed(values) => values.contains(&value),
         };
         if !fits {
-            self.valid = false;
+            self.invalid = true;
+        }
+    }
+
+    fn verdict(&self) -> Validity {
+        let resolved = self
+            .references
+            .iter()
+            .all(|reference| self.ids.contains(reference));
+        if self.invalid || (!resolved && self.ids_complete) {
+            Validity::Invalid
+        } else if self.unknown || !resolved {
+            Validity::Unknown
+        } else {
+            Validity::Valid
         }
     }
 }
 
-fn holds_opaque_entity(element: &Element) -> bool {
-    let mut found = false;
-    element.walk(&mut |node| {
-        found = found
-            || node.attributes.iter().any(|(_, value)| holds_entity(value))
-            || node.children.iter().any(|child| match child {
-                Node::Text(text) | Node::CData(text) => holds_entity(text),
-                _ => false,
-            });
-    });
-    found
+pub struct Declared {
+    dtd: Dtd,
 }
 
-/// Checks `document` against the DTD of its DOCTYPE.
-pub fn validity(document: &Document) -> Validity {
-    let Some(doctype) = document.before.iter().find_map(|node| match node {
+pub fn declared(document: &Document) -> Option<Declared> {
+    let doctype = document.before.iter().find_map(|node| match node {
         Node::Doctype(text) => Some(text),
         _ => None,
-    }) else {
-        return Validity::Untyped;
-    };
-    let Some(dtd) = read(doctype) else {
-        return Validity::Unknown;
-    };
-    if holds_opaque_entity(&document.root) {
-        return Validity::Unknown;
+    })?;
+    read(doctype).map(|dtd| Declared { dtd })
+}
+
+impl Declared {
+    pub fn check(&self, document: &Document) -> Validity {
+        if self.dtd.faulty || document.root.name != self.dtd.root {
+            return Validity::Invalid;
+        }
+        let mut check = Check::new(&self.dtd);
+        check.element(&document.root, &[], &|_| false);
+        check.verdict()
     }
-    if dtd.faulty || document.root.name != dtd.root {
-        return Validity::Invalid;
+
+    pub fn fits_alone(
+        &self,
+        element: &Element,
+        presence: &[Presence],
+        skip: &dyn Fn(&Element) -> bool,
+    ) -> bool {
+        let mut check = Check::new(&self.dtd);
+        check.element(element, presence, skip);
+        !check.invalid
     }
-    let mut check = Check {
-        dtd: &dtd,
-        ids: BTreeSet::new(),
-        references: Vec::new(),
-        valid: true,
-    };
-    check.element(&document.root);
-    let resolved = check
-        .references
+
+    pub fn content_fits(&self, element: &Element, presence: &[Presence]) -> bool {
+        self.dtd
+            .elements
+            .get(&element.name)
+            .is_some_and(|declared| content_fits(declared, element, presence) != Some(false))
+    }
+
+    pub fn identifies(&self) -> bool {
+        self.dtd
+            .attributes
+            .values()
+            .flatten()
+            .any(|attribute| matches!(attribute.kind, Kind::Id | Kind::IdRef | Kind::IdRefs))
+    }
+
+    pub fn identifiers(&self, element: &Element) -> Vec<(String, String)> {
+        let Some(declared) = self.dtd.attributes.get(&element.name) else {
+            return Vec::new();
+        };
+        declared
+            .iter()
+            .filter(|attribute| matches!(attribute.kind, Kind::Id | Kind::IdRef | Kind::IdRefs))
+            .filter_map(|attribute| {
+                element
+                    .get(&attribute.name)
+                    .map(|value| (attribute.name.clone(), normalized(value)))
+            })
+            .collect()
+    }
+}
+
+pub fn validity(document: &Document) -> Validity {
+    if !document
+        .before
         .iter()
-        .all(|reference| check.ids.contains(reference));
-    if check.valid && resolved {
-        Validity::Valid
-    } else {
-        Validity::Invalid
+        .any(|node| matches!(node, Node::Doctype(_)))
+    {
+        return Validity::Untyped;
+    }
+    match declared(document) {
+        Some(declared) => declared.check(document),
+        None => Validity::Unknown,
     }
 }

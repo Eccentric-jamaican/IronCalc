@@ -925,6 +925,7 @@ impl CarriedText {
                 }
                 _ if is_custom_xml_item(&part.path, content_type) => {
                     let mut lost = 0;
+                    let mut unfollowed = 0;
                     let unmoved = bindings_through_entities(&document.root);
                     let typed = document
                         .before
@@ -935,9 +936,10 @@ impl CarriedText {
                         && rebind(&mut document.root, shift) == Rebound::Gone;
                     if typed {
                         match typed_unbound(&document, shift) {
-                            Some((edited, gone)) => {
-                                document = edited;
-                                lost += gone;
+                            Some(unbound) => {
+                                document = unbound.document;
+                                lost += unbound.gone;
+                                unfollowed += unbound.unfollowed;
                             }
                             None => {
                                 dropped.push(Dropped {
@@ -962,6 +964,13 @@ impl CarriedText {
                             why: "the cells or the sheet it binds were deleted".to_string(),
                         });
                     }
+                    for _ in 0..unfollowed {
+                        dropped.push(Dropped {
+                            sheet: None,
+                            what: "a custom XML binding".to_string(),
+                            why: "its DTD does not allow the cells it moved to, so it no longer names cells".to_string(),
+                        });
+                    }
                     for _ in 0..unmoved {
                         dropped.push(Dropped {
                             sheet: None,
@@ -969,7 +978,7 @@ impl CarriedText {
                             why: "an entity reference writes its cells or sheet, so it was kept as written and may no longer name the cells it bound".to_string(),
                         });
                     }
-                    if lost > 0 && holds_nothing(&document) {
+                    if lost + unfollowed > 0 && holds_nothing(&document) {
                         gone_parts.insert(part.path.clone());
                         continue;
                     }
@@ -1297,80 +1306,438 @@ fn set_binding_field(element: &mut Element, name: &str, value: &str) {
     }
 }
 
-/// What becomes of a `binding` whose cells or sheet were deleted in an item
-/// with a DTD, tried in this order until the item stays valid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Unbound {
-    /// The binding stays, with its cell fields emptied.
-    Emptied,
-    /// The binding stays, without its cell fields.
-    FieldsRemoved,
-    /// The binding goes; a root binding stays as a bare element.
+const WORK: usize = 5_000_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Repair {
+    Moved,
+    Fields(Vec<(&'static str, bool)>),
     Removed,
 }
 
-fn unbound(element: &mut Element, way: Unbound) {
+struct Candidate {
+    path: Vec<usize>,
+    original: Element,
+    gone: bool,
+    repairs: Vec<Repair>,
+}
+
+fn field_repairs(element: &Element) -> Vec<Repair> {
     let sheet = binding_field(element, "sheet")
         .map(|sheet| sheet.trim_matches(xml::is_xml_space).to_string());
-    for (name, _, _) in cell_fields(element, sheet.as_deref()) {
-        match way {
-            Unbound::Emptied => set_binding_field(element, name, ""),
-            Unbound::FieldsRemoved | Unbound::Removed => {
-                match element
-                    .attributes
+    let names: Vec<&'static str> = cell_fields(element, sheet.as_deref())
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    let mut masks: Vec<u32> = (0..1u32 << names.len()).collect();
+    masks.sort_by_key(|mask| mask.count_ones());
+    masks
+        .into_iter()
+        .map(|mask| {
+            Repair::Fields(
+                names
                     .iter()
-                    .find(|(key, _)| xml::local(key) == name)
-                    .map(|(key, _)| key.clone())
-                {
-                    Some(key) => element.remove(&key),
-                    None => element.retain_elements(|child| {
-                        child.local() != name || child.elements().next().is_some()
-                    }),
+                    .enumerate()
+                    .map(|(index, name)| (*name, mask & (1 << index) != 0))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn find_candidates(
+    element: &Element,
+    shift: &Shift,
+    path: &mut Vec<usize>,
+    found: &mut Vec<Candidate>,
+) {
+    if element.local() == "binding" {
+        let mut moved = element.clone();
+        let rebound = rebind(&mut moved, shift);
+        let gone = rebound == Rebound::Gone;
+        if gone || (rebound == Rebound::Kept && moved.to_xml() != element.to_xml()) {
+            let mut repairs = if gone {
+                Vec::new()
+            } else {
+                vec![Repair::Moved]
+            };
+            repairs.extend(field_repairs(element));
+            repairs.push(Repair::Removed);
+            found.push(Candidate {
+                path: path.clone(),
+                original: element.clone(),
+                gone,
+                repairs,
+            });
+        }
+    }
+    for (index, child) in element.elements().enumerate() {
+        path.push(index);
+        find_candidates(child, shift, path, found);
+        path.pop();
+    }
+}
+
+fn remove_binding_field(element: &mut Element, name: &str) {
+    match element
+        .attributes
+        .iter()
+        .find(|(key, _)| xml::local(key) == name)
+        .map(|(key, _)| key.clone())
+    {
+        Some(key) => element.remove(&key),
+        None => element
+            .retain_elements(|child| child.local() != name || child.elements().next().is_some()),
+    }
+}
+
+fn repaired(element: &Element, shift: &Shift, repair: &Repair) -> Option<Element> {
+    let mut element = element.clone();
+    match repair {
+        Repair::Removed => return None,
+        Repair::Moved => {
+            rebind(&mut element, shift);
+        }
+        Repair::Fields(fields) => {
+            rebind(&mut element, shift);
+            for (name, removed) in fields {
+                if *removed {
+                    remove_binding_field(&mut element, name);
+                } else {
+                    set_binding_field(&mut element, name, "");
                 }
             }
         }
     }
+    Some(element)
 }
 
-fn unbind_typed(element: &mut Element, shift: &Shift, way: Unbound, lost: &mut usize) {
-    element.retain_elements(|child| {
-        if child.local() == "binding" && rebind(child, shift) == Rebound::Gone {
-            *lost += 1;
-            if way == Unbound::Removed {
-                return false;
-            }
-            unbound(child, way);
-        }
-        unbind_typed(child, shift, way, lost);
-        true
-    });
+fn element_at<'a>(root: &'a Element, path: &[usize]) -> Option<&'a Element> {
+    path.iter()
+        .try_fold(root, |element, index| element.elements().nth(*index))
 }
 
-/// The item with its bindings moved and the ones whose cells or sheet were
-/// deleted emptied, stripped of their cell fields, or removed: the first of
-/// these that keeps an item valid against its DTD, with how many bindings it
-/// unbound. `None` when none does, so the item has to go. An item that was
-/// not valid before, or whose DTD cannot be read here, has its fields
-/// emptied, which changes no element or attribute it has.
-fn typed_unbound(document: &xml::Document, shift: &Shift) -> Option<(xml::Document, usize)> {
-    let checked = dtd::validity(document) == dtd::Validity::Valid;
-    for way in [Unbound::Emptied, Unbound::FieldsRemoved, Unbound::Removed] {
-        let mut edited = document.clone();
-        let mut lost = 0;
-        let root = &mut edited.root;
-        if root.local() == "binding" && rebind(root, shift) == Rebound::Gone {
-            lost += 1;
-            match way {
-                Unbound::Removed => *root = bare_root(root),
-                _ => unbound(root, way),
+fn element_at_mut<'a>(root: &'a mut Element, path: &[usize]) -> Option<&'a mut Element> {
+    path.iter()
+        .try_fold(root, |element, index| element.elements_mut().nth(*index))
+}
+
+fn with_repairs(
+    document: &xml::Document,
+    shift: &Shift,
+    candidates: &[Candidate],
+    chosen: &[Option<usize>],
+) -> xml::Document {
+    let mut edited = document.clone();
+    let mut groups: BTreeMap<&[usize], BTreeMap<usize, &Repair>> = BTreeMap::new();
+    let mut root = None;
+    for (candidate, choice) in candidates.iter().zip(chosen) {
+        let Some(repair) = choice.and_then(|choice| candidate.repairs.get(choice)) else {
+            continue;
+        };
+        match candidate.path.split_last() {
+            Some((last, above)) => {
+                groups.entry(above).or_default().insert(*last, repair);
             }
-        }
-        unbind_typed(&mut edited.root, shift, way, &mut lost);
-        if !checked || dtd::validity(&edited) == dtd::Validity::Valid {
-            return Some((edited, lost));
+            None => root = Some(repair),
         }
     }
-    None
+    for (above, repairs) in groups.into_iter().rev() {
+        let Some(parent) = element_at_mut(&mut edited.root, above) else {
+            continue;
+        };
+        let mut position = 0;
+        parent.children.retain_mut(|node| {
+            let Node::Element(child) = node else {
+                return true;
+            };
+            position += 1;
+            let Some(repair) = repairs.get(&(position - 1)) else {
+                return true;
+            };
+            match repaired(child, shift, repair) {
+                Some(fixed) => {
+                    *child = fixed;
+                    true
+                }
+                None => false,
+            }
+        });
+    }
+    if let Some(repair) = root {
+        edited.root =
+            repaired(&edited.root, shift, repair).unwrap_or_else(|| bare_root(&edited.root));
+    }
+    edited
+}
+
+enum Step {
+    Found(xml::Document, Vec<Option<usize>>),
+    Exhausted,
+    Stop,
+}
+
+struct Search<'a> {
+    declared: &'a dtd::Declared,
+    document: &'a xml::Document,
+    shift: &'a Shift<'a>,
+    candidates: Vec<Candidate>,
+    by_parent: HashMap<Vec<usize>, Vec<(usize, usize)>>,
+    ancestors: Vec<Vec<usize>>,
+    size: usize,
+    accept_unknown: bool,
+    exhaustive: bool,
+    work: usize,
+}
+
+impl<'a> Search<'a> {
+    fn new(
+        declared: &'a dtd::Declared,
+        document: &'a xml::Document,
+        shift: &'a Shift<'a>,
+        candidates: Vec<Candidate>,
+        accept_unknown: bool,
+    ) -> Search<'a> {
+        let at: HashMap<&[usize], usize> = candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| (candidate.path.as_slice(), index))
+            .collect();
+        let ancestors: Vec<Vec<usize>> = candidates
+            .iter()
+            .map(|candidate| {
+                (0..candidate.path.len())
+                    .filter_map(|length| at.get(&candidate.path[..length]).copied())
+                    .collect()
+            })
+            .collect();
+        let mut by_parent: HashMap<Vec<usize>, Vec<(usize, usize)>> = HashMap::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let Some((last, above)) = candidate.path.split_last() {
+                by_parent
+                    .entry(above.to_vec())
+                    .or_default()
+                    .push((*last, index));
+            }
+        }
+        let mut size = 0;
+        document.root.walk(&mut |_| size += 1);
+        let exhaustive = declared.identifies() || ancestors.iter().any(|above| !above.is_empty());
+        Search {
+            declared,
+            document,
+            shift,
+            candidates,
+            by_parent,
+            ancestors,
+            size,
+            accept_unknown,
+            exhaustive,
+            work: 0,
+        }
+    }
+
+    fn removed(&self, chosen: &[Option<usize>], index: usize) -> bool {
+        chosen
+            .get(index)
+            .copied()
+            .flatten()
+            .and_then(|choice| self.candidates[index].repairs.get(choice))
+            == Some(&Repair::Removed)
+    }
+
+    fn presence(&self, parent: &[usize], chosen: &[Option<usize>]) -> Vec<dtd::Presence> {
+        let count =
+            element_at(&self.document.root, parent).map_or(0, |element| element.elements().count());
+        let mut presence = vec![dtd::Presence::Here; count];
+        for (position, index) in self.by_parent.get(parent).into_iter().flatten() {
+            if let Some(slot) = presence.get_mut(*position) {
+                if *index >= chosen.len() {
+                    *slot = dtd::Presence::Maybe;
+                } else if self.removed(chosen, *index) {
+                    *slot = dtd::Presence::Gone;
+                }
+            }
+        }
+        presence
+    }
+
+    fn own_presence(&self, index: usize, chosen: &[Option<usize>]) -> Vec<dtd::Presence> {
+        let candidate = &self.candidates[index];
+        let mut presence = vec![dtd::Presence::Here; candidate.original.elements().count()];
+        for (position, below) in self.by_parent.get(&candidate.path).into_iter().flatten() {
+            if let Some(slot) = presence.get_mut(*position) {
+                if *below >= chosen.len() {
+                    *slot = dtd::Presence::Maybe;
+                } else if self.removed(chosen, *below) {
+                    *slot = dtd::Presence::Gone;
+                }
+            }
+        }
+        presence
+    }
+
+    fn accepted(&mut self, chosen: &[Option<usize>]) -> Option<xml::Document> {
+        self.work += self.size;
+        let edited = with_repairs(self.document, self.shift, &self.candidates, chosen);
+        let verdict = self.declared.check(&edited);
+        (verdict == dtd::Validity::Valid
+            || (self.accept_unknown && verdict == dtd::Validity::Unknown))
+            .then_some(edited)
+    }
+
+    fn fits_alone(
+        &mut self,
+        index: usize,
+        repair: &Repair,
+        chosen: &[Option<usize>],
+    ) -> Option<Vec<(String, String)>> {
+        let candidate = &self.candidates[index];
+        let element = repaired(&candidate.original, self.shift, repair)?;
+        let presence = self.own_presence(index, chosen);
+        self.work += 1 + presence.len();
+        self.declared
+            .fits_alone(&element, &presence, &|child| child.local() == "binding")
+            .then(|| self.declared.identifiers(&element))
+    }
+
+    fn under_removed(&self, chosen: &[Option<usize>], index: usize) -> bool {
+        self.ancestors[index]
+            .iter()
+            .any(|above| self.removed(chosen, *above))
+    }
+
+    fn first_choices(&mut self) -> Vec<Option<usize>> {
+        let mut chosen = Vec::with_capacity(self.candidates.len());
+        for index in 0..self.candidates.len() {
+            if self.under_removed(&chosen, index) {
+                chosen.push(None);
+                continue;
+            }
+            let repairs = self.candidates[index].repairs.clone();
+            let choice = repairs.iter().position(|repair| {
+                *repair == Repair::Removed || self.fits_alone(index, repair, &chosen).is_some()
+            });
+            chosen.push(choice);
+        }
+        chosen
+    }
+
+    fn walk(&mut self, chosen: &mut Vec<Option<usize>>) -> Step {
+        if self.work > WORK {
+            return Step::Stop;
+        }
+        let index = chosen.len();
+        if index == self.candidates.len() {
+            if let Some(edited) = self.accepted(chosen) {
+                return Step::Found(edited, chosen.clone());
+            }
+            if !self.exhaustive {
+                return Step::Stop;
+            }
+            return Step::Exhausted;
+        }
+        if self.under_removed(chosen, index) {
+            chosen.push(None);
+            let step = self.walk(chosen);
+            chosen.pop();
+            return step;
+        }
+        let path = self.candidates[index].path.clone();
+        let mut signatures = Vec::new();
+        for choice in 0..self.candidates[index].repairs.len() {
+            let repair = self.candidates[index].repairs[choice].clone();
+            if repair != Repair::Removed {
+                match self.fits_alone(index, &repair, chosen) {
+                    Some(signature) if !signatures.contains(&signature) => {
+                        signatures.push(signature)
+                    }
+                    _ => continue,
+                }
+            }
+            chosen.push(Some(choice));
+            let fits = match path.split_last() {
+                None => true,
+                Some((_, above)) => {
+                    let presence = self.presence(above, chosen);
+                    self.work += presence.len() * presence.len();
+                    if self.work > WORK {
+                        chosen.pop();
+                        return Step::Stop;
+                    }
+                    element_at(&self.document.root, above)
+                        .is_some_and(|parent| self.declared.content_fits(parent, &presence))
+                }
+            };
+            let step = if fits {
+                self.walk(chosen)
+            } else {
+                Step::Exhausted
+            };
+            chosen.pop();
+            if !matches!(step, Step::Exhausted) {
+                return step;
+            }
+        }
+        Step::Exhausted
+    }
+}
+
+struct Unbound {
+    document: xml::Document,
+    gone: usize,
+    unfollowed: usize,
+}
+
+fn typed_unbound(document: &xml::Document, shift: &Shift) -> Option<Unbound> {
+    let mut candidates = Vec::new();
+    find_candidates(&document.root, shift, &mut Vec::new(), &mut candidates);
+    let counted = |candidates: &[Candidate], chosen: &[Option<usize>], edited: xml::Document| {
+        let mut gone = 0;
+        let mut unfollowed = 0;
+        for (candidate, choice) in candidates.iter().zip(chosen) {
+            let Some(repair) = choice.and_then(|choice| candidate.repairs.get(choice)) else {
+                continue;
+            };
+            if candidate.gone {
+                gone += 1;
+            } else if *repair != Repair::Moved {
+                unfollowed += 1;
+            }
+        }
+        Unbound {
+            document: edited,
+            gone,
+            unfollowed,
+        }
+    };
+    let declared = dtd::declared(document);
+    let before = declared
+        .as_ref()
+        .map_or(dtd::Validity::Unknown, |declared| declared.check(document));
+    let declared = match declared {
+        Some(declared) if before != dtd::Validity::Invalid => declared,
+        _ => {
+            let chosen = vec![Some(0); candidates.len()];
+            let edited = with_repairs(document, shift, &candidates, &chosen);
+            return Some(counted(&candidates, &chosen, edited));
+        }
+    };
+    let mut search = Search::new(
+        &declared,
+        document,
+        shift,
+        candidates,
+        before == dtd::Validity::Unknown,
+    );
+    let first = search.first_choices();
+    if let Some(edited) = search.accepted(&first) {
+        return Some(counted(&search.candidates, &first, edited));
+    }
+    match search.walk(&mut Vec::new()) {
+        Step::Found(edited, chosen) => Some(counted(&search.candidates, &chosen, edited)),
+        Step::Exhausted | Step::Stop => None,
+    }
 }
 
 fn bare_root(root: &Element) -> Element {
