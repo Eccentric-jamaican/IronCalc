@@ -127,8 +127,6 @@ pub struct Workbook {
     /// A download opens on the first visible sheet when this one is hidden or gone.
     #[serde(default)]
     pub opening_sheet_id: Option<u32>,
-    /// What the file held that IronCalc does not model, written back on
-    /// export (see [crate::carried]).
     #[serde(default, skip_serializing_if = "crate::carried::Carried::is_empty")]
     pub carried: crate::carried::Carried,
 }
@@ -824,14 +822,10 @@ pub struct CellXfs {
     pub apply_fill: bool,
     pub quote_prefix: bool,
     pub alignment: Option<Alignment>,
-    /// The cell's `<protection>`: whether it is locked and its formula
-    /// hidden while the sheet is protected. `None` is Excel's default,
-    /// locked and shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protection: Option<CellProtection>,
 }
 
-/// `<protection locked hidden>` of a cell format.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct CellProtection {
     pub locked: bool,

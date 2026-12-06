@@ -1,33 +1,3 @@
-//! Moving the references of carried parts when rows, columns or sheets
-//! change, and dropping what can no longer be moved.
-//!
-//! Each kind of carried piece has its own rule, listed in `KINDS`:
-//!
-//! | piece | references | dropped when |
-//! |---|---|---|
-//! | data validation | `sqref`, `formula1`, `formula2`, `xm:sqref`, `xm:f` | all its cells, or a cell its formula reads, are deleted |
-//! | filter | `autoFilter@ref`, `filterColumn@colId` | its whole range is deleted |
-//! | sort state | `sortState@ref`, `sortCondition@ref` | its range is deleted |
-//! | protected range | `protectedRange@sqref` | all its cells are deleted |
-//! | page break | `brk@id` | its row or column is deleted |
-//! | ignored errors | `ignoredError@sqref` | all its cells are deleted |
-//! | Excel 2010 conditional format | `xm:sqref`, `xm:f` | its cells, or a cell its formula reads, are deleted |
-//! | sparkline | `xm:sqref`, `xm:f` | its cell or its data is deleted |
-//! | sheet view | `pane@topLeftCell`, `selection@activeCell`, `selection@sqref` | never: a deleted cell is left out |
-//! | outline level | the row or column | its row or column is deleted |
-//! | picture, shape, chart frame | `xdr:from`, `xdr:to` | every cell under it is deleted |
-//! | form control | `anchor`, `x:Anchor`, `fmlaLink`, `fmlaRange` | every cell under it is deleted; a link to deleted cells is cut |
-//! | chart | `c:f` | a cell it charts is deleted |
-//! | pivot cache | `worksheetSource@ref`, `@sheet` | its source is deleted |
-//! | pivot table | `location@ref` | its cells are deleted, or lines are inserted or deleted inside it |
-//! | threaded comment | `threadedComment@ref` | its cell is deleted |
-//! | XML-mapped cell | `singleXmlCell@r` | its cell is deleted |
-//! | custom XML binding | a `binding` element's `ref`, `range` or `cell` that names cells, with its `sheet` when it has one, as attributes or child elements; a binding naming no cells is left as read | its cells or its sheet are deleted: the binding goes and the rest of its part stays; in a part with a DTD the binding keeps its element with those fields empty, or loses those fields, or goes, whichever first keeps the part valid against its DTD, and the part goes when none does |
-//!
-//! After a drop, whatever depended on the dropped piece goes too (`prune`):
-//! the frame of a dropped chart, the pivot tables of a dropped cache, the
-//! slicers of a dropped pivot table.
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::dtd;
@@ -54,7 +24,6 @@ pub const CUSTOM_XML_PROPERTIES: &str =
 pub const CHARTSHEET: &str =
     "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml";
 
-/// The kinds of carried piece, as the notices name them.
 pub const KINDS: &[&str] = &[
     "data validation",
     "filter",
@@ -76,7 +45,6 @@ pub const KINDS: &[&str] = &[
     "custom XML binding",
 ];
 
-/// Elements that are dropped whole when a reference in them is lost.
 fn unit_name(local: &str) -> Option<&'static str> {
     Some(match local {
         "dataValidation" => "a data validation rule",
@@ -96,7 +64,6 @@ fn unit_name(local: &str) -> Option<&'static str> {
     })
 }
 
-/// Containers that are dropped when the last element in them goes.
 fn empties_with_children(local: &str) -> bool {
     matches!(
         local,
@@ -151,8 +118,6 @@ impl Context<'_> {
     }
 }
 
-/// Moves the references in one element of a worksheet, and the elements in
-/// it. Returns false when the element itself has to go.
 fn move_sheet_element(element: &mut Element, context: &mut Context) -> bool {
     let local = element.local().to_string();
     let mut lost = false;
@@ -316,8 +281,6 @@ fn move_sheet_element(element: &mut Element, context: &mut Context) -> bool {
     true
 }
 
-/// The filter buttons of an `autoFilter` are numbered from its first column,
-/// so they move when columns are inserted or deleted inside it.
 fn move_filter_columns(element: &mut Element, context: &mut Context) {
     let Some(range) = element.get("ref").and_then(refs::parse_area) else {
         return;
@@ -377,10 +340,6 @@ fn set_position(element: &mut Element, column: i32, column_offset: i64, row: i32
     }
 }
 
-/// Moves an anchor with `from` and `to` cells, counted from 0. `edit_as`
-/// says how the object follows its cells: `twoCell` moves and sizes with
-/// them, `oneCell` moves with its first cell, `absolute` stays. Returns false
-/// when every cell under the object is deleted.
 fn move_two_cells(element: &mut Element, shift: &Shift, owner: &str, edit_as: &str) -> bool {
     if edit_as == "absolute" || !shift.moves_cells_of(owner) {
         return true;
@@ -455,8 +414,6 @@ fn move_two_cells(element: &mut Element, shift: &Shift, owner: &str, edit_as: &s
     }
 }
 
-/// The relationship ids an element and its descendants use, in any
-/// attribute whose name ends in `id` or `embed` or `link` and holds one.
 fn rel_ids(element: &Element, ids: &BTreeSet<String>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     element.walk(&mut |node| {
@@ -481,7 +438,6 @@ fn drawing_anchor_what(anchor: &Element) -> &'static str {
     what
 }
 
-/// Moves the anchors of a drawing on `owner`. Returns what it dropped.
 fn move_drawing(root: &mut Element, shift: &Shift, owner: &str) -> Vec<Dropped> {
     let mut dropped = Vec::new();
     let why = match shift {
@@ -507,10 +463,6 @@ fn move_drawing(root: &mut Element, shift: &Shift, owner: &str) -> Vec<Dropped> 
     dropped
 }
 
-/// Moves the anchor of a VML shape, `x:Anchor`, which lists the left
-/// column, its offset, the top row, its offset, the right column, its offset,
-/// the bottom row and its offset, counted from 0. Returns false when every
-/// cell under it is deleted.
 fn move_vml_shape(shape: &mut Element, shift: &Shift, owner: &str) -> bool {
     let mut keep = true;
     shape.walk_mut(&mut |element| {
@@ -613,9 +565,6 @@ fn owners(carried: &CarriedText, names: &BTreeMap<u32, String>) -> HashMap<Strin
 }
 
 impl CarriedText {
-    /// Moves every carried reference for `shift`, drops what can no longer
-    /// be moved, and records what it dropped. `names` gives the name of each
-    /// worksheet by `sheet_id` as it was before the edit.
     pub fn shift(&mut self, shift: &Shift, names: &BTreeMap<u32, String>) -> Vec<Dropped> {
         let owned_before = owners(self, names);
         if let Shift::DeleteSheet { name } = shift {
@@ -1010,10 +959,6 @@ impl CarriedText {
             })
     }
 
-    /// Removes what depends on a part that is gone: relationships to it, the
-    /// elements that use those relationships, the frames of dropped charts,
-    /// the pivot tables of dropped caches and the slicers of dropped pivot
-    /// tables. Returns what went with them that a person would notice.
     pub fn prune(&mut self) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         loop {
@@ -1234,19 +1179,14 @@ impl CarriedText {
     }
 }
 
-/// A custom XML data part of the package (`customXml/item1.xml`), not its
-/// properties part.
 fn is_custom_xml_item(path: &str, content_type: &str) -> bool {
     path.to_lowercase().starts_with("customxml/") && content_type != CUSTOM_XML_PROPERTIES
 }
 
-/// A field of a `binding` element: an attribute, or the text of a child
-/// element, whose name without prefix is `name`.
 fn binding_field(element: &Element, name: &str) -> Option<String> {
     raw_binding_field(element, name).filter(|value| !xml::holds_entity(value))
 }
 
-/// A binding field as written, entity references included.
 fn raw_binding_field(element: &Element, name: &str) -> Option<String> {
     let value = match element.get_local(name) {
         Some(value) => value.to_string(),
@@ -1267,8 +1207,6 @@ fn raw_binding_field(element: &Element, name: &str) -> Option<String> {
     Some(value)
 }
 
-/// How many `binding` elements at or below `element` have a reference or
-/// sheet field written through an entity reference, which no edit moves.
 fn bindings_through_entities(element: &Element) -> usize {
     let own = element.local() == "binding"
         && ["ref", "range", "cell", "sheet"].into_iter().any(|name| {
@@ -1751,14 +1689,10 @@ fn bare_root(root: &Element) -> Element {
     bare
 }
 
-/// What an edit did to a custom XML `binding` element.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebound {
-    /// It names no cells, so it is not read as a binding and stays as read.
     NoCells,
-    /// It follows its cells: rewritten in place, or already right.
     Kept,
-    /// Its cells or its sheet were deleted.
     Gone,
 }
 
@@ -1816,9 +1750,6 @@ fn rebind(element: &mut Element, shift: &Shift) -> Rebound {
     Rebound::Kept
 }
 
-/// Moves every `binding` element below `element` and removes the ones whose
-/// cells or sheet were deleted, keeping everything around them; `lost`
-/// counts the removed bindings.
 fn unbind(element: &mut Element, shift: &Shift, lost: &mut usize) {
     element.retain_elements(|child| {
         if child.local() == "binding" && rebind(child, shift) == Rebound::Gone {
@@ -1849,8 +1780,6 @@ fn holds_nothing(document: &xml::Document) -> bool {
             .all(|(key, _)| key == "xmlns" || key.starts_with("xmlns:"))
 }
 
-/// Relationship kinds whose target, once gone, takes what uses it along.
-/// Kinds such as images and printer settings are kept as bytes and never go.
 fn is_pruned_kind(kind: &str) -> bool {
     [
         "/drawing",
@@ -1874,8 +1803,6 @@ fn is_pruned_kind(kind: &str) -> bool {
     .any(|end| kind.ends_with(end))
 }
 
-/// Removes the elements under `element` that use one of the relationship
-/// `ids`. Returns false when `element` itself uses one.
 fn remove_rel_users(element: &mut Element, ids: &BTreeSet<String>) -> bool {
     if element
         .attributes
@@ -1898,10 +1825,6 @@ fn remove_rel_users(element: &mut Element, ids: &BTreeSet<String>) -> bool {
     true
 }
 
-/// Moves a pivot table's `location`. A pivot table cannot grow or shrink by
-/// lines inserted or deleted inside it: Excel refuses such an edit. Here the
-/// edit goes ahead and the pivot table is dropped. Returns true when it has
-/// to be.
 fn pivot_location_lost(root: &mut Element, shift: &Shift, owner: &str) -> bool {
     let Some(location) = root.child_mut("location") else {
         return false;
@@ -1956,8 +1879,6 @@ impl TextPart {
     }
 }
 
-/// The same drop named once, with a count: "2 sparklines" for two
-/// "a sparkline" on one sheet for one reason.
 fn folded(dropped: Vec<Dropped>) -> Vec<Dropped> {
     let mut kept: Vec<(Dropped, usize)> = Vec::new();
     for item in dropped {

@@ -1,28 +1,13 @@
-//! Checking a carried XML document against the DTD of its DOCTYPE.
-//!
-//! A custom XML item may declare its own document type. When an edit moves
-//! or removes a binding in such an item, the item must stay valid against
-//! that DTD (see `moves.rs`), so the declarations of the internal subset are
-//! read here and the document is checked the way a validating parser checks
-//! it: element content, attribute types and defaults, IDs and IDREFs.
-//!
-//! A document whose DTD is not all in its internal subset (an external
-//! subset or a parameter entity reference) or that holds a reference to an
-//! entity the tree keeps opaque cannot be checked here, and is `Unknown`.
-
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 
 use super::xml::{holds_entity, is_xml_space, Document, Element, Node};
 
-/// What the check found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Validity {
     Valid,
     Invalid,
-    /// The document has no DOCTYPE.
     Untyped,
-    /// Some declarations or entities are out of reach.
     Unknown,
 }
 
@@ -30,7 +15,6 @@ pub enum Validity {
 enum Content {
     Empty,
     Any,
-    /// `(#PCDATA | a | b)*`: the element names allowed among the text.
     Mixed(Vec<String>),
     Children(Particle),
 }
@@ -84,8 +68,6 @@ struct Dtd {
     elements: HashMap<String, Content>,
     attributes: HashMap<String, Vec<Attribute>>,
     unparsed: BTreeSet<String>,
-    /// A declaration breaks a validity constraint of the DTD itself, so no
-    /// document is valid against it.
     faulty: bool,
 }
 
@@ -290,7 +272,6 @@ fn default(text: &mut Text) -> Option<Default> {
     text.quoted().map(Default::Value)
 }
 
-/// The text of a declaration up to its closing `>`, skipping quoted values.
 fn declaration<'a>(text: &mut Text<'a>) -> Option<&'a str> {
     let start = text.at;
     let mut quote = None;
@@ -324,8 +305,6 @@ fn without_quotes(body: &str) -> String {
     out
 }
 
-/// Reads the DOCTYPE; `None` when it reaches outside its internal subset or
-/// cannot be read.
 fn read(doctype: &str) -> Option<Dtd> {
     let mut text = Text {
         text: doctype,
@@ -426,8 +405,6 @@ fn read(doctype: &str) -> Option<Dtd> {
     Some(dtd)
 }
 
-/// Whether an attribute's declared default meets the constraints of its type:
-/// an ID has no default value, and a default value is a value of the type.
 fn default_fits(kind: &Kind, default: &Default) -> bool {
     let value = match default {
         Default::Required | Default::Implied => return true,

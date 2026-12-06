@@ -1,37 +1,35 @@
-//! Moving the cell references written in carried parts.
-//!
-//! A carried part holds references the way the file writes them: a range in
-//! an attribute (`ref="A1:D9"`), a list of ranges (`sqref="A1 C3:C9"`), a
-//! formula (`Data!$A$2:$A$9`), or a cell position in a drawing. When rows or
-//! columns are inserted, deleted or moved, or a sheet is renamed or deleted,
-//! every reference to the cells involved moves the way Excel moves it.
-
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::utils::{column_to_number, number_to_column};
 
-/// A structural edit, with the sheets it concerns named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shift<'a> {
-    /// `delta` rows inserted (`delta > 0`) or deleted (`delta < 0`) at `at`.
-    Rows { sheet: &'a str, at: i32, delta: i32 },
-    /// `delta` columns inserted or deleted at `at`.
-    Columns { sheet: &'a str, at: i32, delta: i32 },
-    /// Row `row` moved by `delta`, the rows in between moving the other way.
+    Rows {
+        sheet: &'a str,
+        at: i32,
+        delta: i32,
+    },
+    Columns {
+        sheet: &'a str,
+        at: i32,
+        delta: i32,
+    },
     RowMove {
         sheet: &'a str,
         row: i32,
         delta: i32,
     },
-    /// Column `column` moved by `delta`.
     ColumnMove {
         sheet: &'a str,
         column: i32,
         delta: i32,
     },
-    /// The sheet `from` renamed `to`.
-    Rename { from: &'a str, to: &'a str },
-    /// The sheet `name` deleted.
-    DeleteSheet { name: &'a str },
+    Rename {
+        from: &'a str,
+        to: &'a str,
+    },
+    DeleteSheet {
+        name: &'a str,
+    },
 }
 
 impl Shift<'_> {
@@ -45,7 +43,6 @@ impl Shift<'_> {
         }
     }
 
-    /// True if the edit moves cells of `sheet`.
     pub fn moves_cells_of(&self, sheet: &str) -> bool {
         self.sheet().is_some_and(|edited| same_sheet(edited, sheet))
     }
@@ -77,10 +74,6 @@ fn moved(line: i32, from: i32, delta: i32) -> i32 {
     }
 }
 
-/// Where a span of lines `first..=last` goes when `delta` lines are inserted
-/// or deleted at `at`: inserting at or before its first line moves it,
-/// inserting inside it makes it bigger, deleting part of it makes it smaller.
-/// `None` when every line of it is deleted.
 pub fn span(first: i32, last: i32, at: i32, delta: i32) -> Option<(i32, i32)> {
     if delta >= 0 {
         let moved = |line: i32| if line >= at { line + delta } else { line };
@@ -104,7 +97,6 @@ pub fn span(first: i32, last: i32, at: i32, delta: i32) -> Option<(i32, i32)> {
     (new_last >= new_first).then_some((new_first, new_last))
 }
 
-/// A cell of `sheet` after the edit, or `None` when it was deleted.
 pub fn cell(shift: &Shift, sheet: &str, row: i32, column: i32) -> Option<(i32, i32)> {
     if !shift.moves_cells_of(sheet) {
         return Some((row, column));
@@ -124,8 +116,6 @@ pub fn cell(shift: &Shift, sheet: &str, row: i32, column: i32) -> Option<(i32, i
     }
 }
 
-/// An area `(first_row, first_column, last_row, last_column)` of `sheet`
-/// after the edit, or `None` when all of it was deleted.
 pub fn area(
     shift: &Shift,
     sheet: &str,
@@ -173,7 +163,6 @@ pub fn area(
     }
 }
 
-/// A plain cell reference such as `B12` or `$B$12`, as (row, column).
 pub fn parse_cell(text: &str) -> Option<(i32, i32)> {
     let text = text.trim();
     let bytes = text.as_bytes();
@@ -198,7 +187,6 @@ pub fn parse_cell(text: &str) -> Option<(i32, i32)> {
     ((1..=LAST_COLUMN).contains(&column) && (1..=LAST_ROW).contains(&row)).then_some((row, column))
 }
 
-/// A plain range such as `A1:C9` or a single cell, as an area.
 pub fn parse_area(text: &str) -> Option<(i32, i32, i32, i32)> {
     match text.split_once(':') {
         Some((first, last)) => {
@@ -226,8 +214,6 @@ pub fn area_name(area: (i32, i32, i32, i32)) -> Option<String> {
     Some(format!("{first}:{}", cell_name(last_row, last_column)?))
 }
 
-/// A range written in an attribute such as `ref="A1:D9"` after the edit;
-/// `None` when it was deleted. Text that is not a range stays as it is.
 pub fn range_text(shift: &Shift, sheet: &str, text: &str) -> Option<String> {
     match parse_area(text) {
         Some(found) => {
@@ -241,8 +227,6 @@ pub fn range_text(shift: &Shift, sheet: &str, text: &str) -> Option<String> {
     }
 }
 
-/// A list of ranges such as `sqref="A1 C3:C9"` after the edit, without the
-/// ranges that were deleted; empty when all were.
 pub fn sqref_text(shift: &Shift, sheet: &str, text: &str) -> String {
     let parts: Vec<&str> = text.split_whitespace().collect();
     let moved: Vec<String> = parts
@@ -255,7 +239,6 @@ pub fn sqref_text(shift: &Shift, sheet: &str, text: &str) -> String {
     moved.join(" ")
 }
 
-/// A sheet name as a formula writes it, quoted when it needs to be.
 pub fn quoted_sheet(name: &str) -> String {
     let plain = !name.is_empty()
         && name
@@ -272,8 +255,6 @@ pub fn quoted_sheet(name: &str) -> String {
     }
 }
 
-/// A formula after the edit, and whether the edit made one of its references
-/// `#REF!`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moved {
     pub text: String,
@@ -405,7 +386,6 @@ fn set_line(corner: &mut Corner, which: Absolute, value: i32) {
     }
 }
 
-/// The reference text after the edit, or `None` when it was deleted.
 fn move_reference(shift: &Shift, sheet: &str, text: &str) -> Option<Option<String>> {
     let reference = parse_reference(text)?;
     if !shift.moves_cells_of(sheet) {
@@ -458,11 +438,6 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '.' | '$' | '\\' | '?')
 }
 
-/// Moves the references of a formula written in a carried part. `owner` is
-/// the sheet a reference without a sheet name belongs to; `None` when the
-/// formula has no sheet of its own, as in a chart. Text that is not a
-/// reference, strings, structured references and references to other
-/// workbooks stay as they are.
 pub fn formula(shift: &Shift, owner: Option<&str>, text: &str) -> Moved {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -656,9 +631,6 @@ pub fn formula(shift: &Shift, owner: Option<&str>, text: &str) -> Moved {
     Moved { text: out, lost }
 }
 
-/// True if the whole of `text`, with or without a leading `=`, is one
-/// reference to cells on a named sheet: `Sales!$B$2:$B$4`, `'Q1 plan'!A1`.
-/// Text that only holds such a reference among other words is not.
 pub fn is_sheet_reference(text: &str) -> bool {
     let text = text.trim();
     let text = text.strip_prefix('=').unwrap_or(text);
@@ -695,8 +667,6 @@ pub fn is_sheet_reference(text: &str) -> bool {
     parse_reference(&reference).is_some()
 }
 
-/// A sheet name written alone, as in `worksheetSource sheet="Data"`, after
-/// the edit: renamed, or `None` when the sheet was deleted.
 pub fn sheet_name(shift: &Shift, name: &str) -> Option<String> {
     match shift {
         Shift::Rename { from, to } if same_sheet(name, from) => Some(to.to_string()),

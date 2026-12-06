@@ -173,9 +173,6 @@ impl Styles {
         None
     }
 
-    /// The index of a format like the one at `index` but with `protection`,
-    /// added when there is none. A cell keeps its protection when its other
-    /// formatting changes.
     pub(crate) fn with_protection(
         &mut self,
         index: i32,

@@ -1292,10 +1292,6 @@ pub(crate) fn rename_sheet_in_node(node: &mut Node, sheet_index: u32, new_name: 
     }
 }
 
-/// Replaces every reference to the missing sheet `name` (a reference the
-/// parser could not tie to a sheet because that sheet was just deleted) with
-/// `#REF!`, as Excel does when a sheet is deleted. Says whether it replaced
-/// any.
 pub(crate) fn cut_sheet_in_node(node: &mut Node, name: &str) -> bool {
     let to_missing = match node {
         Node::WrongReferenceKind {

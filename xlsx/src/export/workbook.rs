@@ -41,8 +41,6 @@ use super::carry::{attributes_text, workbook_slots, Listed};
 use super::escape::escape_xml;
 use super::xml_constants::XML_DECLARATION;
 
-/// `selected_sheet` is the index of the sheet that opens, among the sheets
-/// as `order` lists them.
 pub(crate) fn get_workbook_xml(
     workbook: &Workbook,
     text: &CarriedText,
@@ -119,8 +117,6 @@ pub(crate) fn get_workbook_xml(
         let name = escape_xml(name);
         let local_sheet_id = if let Some(sheet_id) = defined_name.sheet_id {
             // In Excel the localSheetId is actually the index of the sheet.
-            // A name that belongs to a sheet the workbook no longer has is
-            // left out: no formula can reach it.
             let Some(excel_local_sheet_id) = sheet_id_to_sheet_index.get(&sheet_id) else {
                 continue;
             };
@@ -182,8 +178,6 @@ pub(crate) fn get_workbook_xml(
 {before}{book_views_xml}<sheets>{sheets}</sheets>{between}{defined_names}{calculation}{after}</workbook>")
 }
 
-/// The carried `bookViews` with the tab that opens set on the first window,
-/// and the first tab the tab bar shows kept within the sheets there are.
 fn book_views(text: &str, selected_sheet: u32, sheet_count: usize) -> String {
     let Ok(mut element) = xml::parse_element(text) else {
         return format!("<bookViews><workbookView activeTab=\"{selected_sheet}\"/></bookViews>");

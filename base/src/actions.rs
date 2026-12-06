@@ -603,9 +603,6 @@ impl<'a> Model<'a> {
             .retain(|cf| !cf.range.is_empty());
     }
 
-    /// Moves the references of what the workbook carries from its file
-    /// (see [crate::carried]) for `shift`, dropping what can no longer be
-    /// moved.
     pub(crate) fn shift_carried(&mut self, shift: &CarriedShift) {
         let names = self
             .workbook

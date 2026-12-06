@@ -32,8 +32,6 @@ impl Workbook {
     pub fn get_defined_names_with_scope(&self) -> Vec<DefinedNameS> {
         let sheet_id_index: Vec<u32> = self.worksheets.iter().map(|s| s.sheet_id).collect();
 
-        // A name that belongs to a sheet the workbook no longer has is left
-        // out: it is not a workbook-wide name.
         let defined_names = self
             .defined_names
             .iter()

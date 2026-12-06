@@ -1,6 +1,3 @@
-//! Writes back what a workbook carries from the file it was read from (see
-//! [ironcalc_base::carried]).
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use ironcalc_base::carried::moves::TABLE;
@@ -10,7 +7,6 @@ use ironcalc_base::types::{Table, Workbook};
 
 use super::escape::escape_xml;
 
-/// The order of the children of `<worksheet>` in the schema.
 const WORKSHEET_ORDER: &[&str] = &[
     "sheetPr",
     "dimension",
@@ -53,8 +49,6 @@ const WORKSHEET_ORDER: &[&str] = &[
     "extLst",
 ];
 
-/// Where a child of `<workbook>` the schema names goes: before `sheets`,
-/// between `sheets` and `definedNames`, or after `definedNames`.
 fn known_workbook_slot(name: &str) -> Option<usize> {
     match name {
         "fileVersion" | "fileSharing" | "workbookPr" | "AlternateContent" | "absPath"
@@ -74,9 +68,6 @@ fn known_workbook_slot(name: &str) -> Option<usize> {
     }
 }
 
-/// The slot of each carried child of `<workbook>`, in file order. An element
-/// the schema does not name, such as `xr:revisionPtr`, stays where it was
-/// among the others.
 pub(crate) fn workbook_slots(names: &[&str]) -> Vec<usize> {
     let mut slot = 0;
     names
@@ -97,8 +88,6 @@ fn order_of(name: &str) -> usize {
         .unwrap_or(WORKSHEET_ORDER.len() - 1)
 }
 
-/// The name a carried worksheet element sorts by: an `mc:AlternateContent`
-/// sorts by the element its first choice holds.
 fn sorting_name(fragment_name: &str, xml_text: &str) -> String {
     if fragment_name != "AlternateContent" {
         return fragment_name.to_string();
@@ -115,7 +104,6 @@ fn sorting_name(fragment_name: &str, xml_text: &str) -> String {
         .unwrap_or_else(|| "extLst".to_string())
 }
 
-/// A worksheet's children, IronCalc's and carried, put in schema order.
 pub(crate) fn ordered(pieces: Vec<(String, String)>) -> String {
     let mut sorted: Vec<(usize, usize, String)> = pieces
         .into_iter()
@@ -139,7 +127,6 @@ pub(crate) fn attributes_text(attributes: &[(String, String)]) -> String {
     out
 }
 
-/// A carried sheet's elements with the names they sort by.
 pub(crate) fn sheet_fragments(sheet: &CarriedSheet) -> Vec<(String, String)> {
     sheet
         .elements
@@ -153,8 +140,6 @@ pub(crate) fn sheet_fragments(sheet: &CarriedSheet) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `sheetPr` with the tab colour IronCalc writes in the place the schema
-/// gives it, first.
 pub(crate) fn sheet_properties(carried: Option<&CarriedSheet>, tab_color: &str) -> String {
     let Some(text) = carried.and_then(|sheet| sheet.sheet_pr.as_deref()) else {
         return if tab_color.is_empty() {
@@ -175,9 +160,6 @@ pub(crate) fn sheet_properties(carried: Option<&CarriedSheet>, tab_color: &str) 
     element.to_xml()
 }
 
-/// The first `sheetView`: IronCalc's grid lines and selected tab, and the
-/// carried view's other settings. Its pane and selections are the carried
-/// ones while the frozen panes are as the file had them.
 pub(crate) fn sheet_view(
     carried: Option<&CarriedSheet>,
     frozen: (i32, i32),
@@ -224,8 +206,6 @@ pub(crate) fn sheet_view(
     format!("<sheetViews>{}{others}</sheetViews>", element.to_xml())
 }
 
-/// The worksheet's `extLst`: IronCalc's extensions with the carried ones.
-/// Two extensions with the same `uri` become one.
 pub(crate) fn extension_list(ironcalc: &str, carried: Option<&str>) -> String {
     let Some(carried) = carried.and_then(|text| xml::parse_element(text).ok()) else {
         return ironcalc.to_string();
@@ -264,7 +244,6 @@ pub(crate) fn carried_sheet_in(text: &CarriedText, sheet_id: u32) -> Option<&Car
     text.sheets.iter().find(|sheet| sheet.sheet_id == sheet_id)
 }
 
-/// Extra attributes of a row, as text to append to its start tag.
 pub(crate) fn row_attributes(carried: Option<&CarriedSheet>) -> HashMap<i32, String> {
     carried
         .map(|sheet| {
@@ -281,7 +260,6 @@ fn percent_encoded(path: &str) -> String {
     path.replace(' ', "%20")
 }
 
-/// The target of a relationship from a part in `folder` to `path`.
 pub(crate) fn relative(folder: &str, path: &str) -> String {
     let from: Vec<&str> = folder.split('/').filter(|s| !s.is_empty()).collect();
     let to: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -322,8 +300,6 @@ pub(crate) fn rels_document(rels: &[String]) -> String {
     )
 }
 
-/// The carried text as it is written: tables follow IronCalc's tables, and
-/// what depends on a part that is gone goes too.
 pub(crate) fn prepared(workbook: &Workbook) -> CarriedText {
     let mut text = workbook.carried.text.as_ref().clone();
     if text == CarriedText::default() {
@@ -423,9 +399,6 @@ fn sync_table(root: &mut Element, table: &Table) {
     }
 }
 
-/// The carried parts that something written points at, following
-/// relationships from the package, the workbook, the worksheets and the
-/// other sheets.
 pub(crate) fn reachable(
     text: &CarriedText,
     binaries: &Carried,
@@ -466,9 +439,6 @@ pub(crate) fn reachable(
     seen
 }
 
-/// The sheets of the workbook in the order they are written: IronCalc's
-/// worksheets with the carried other sheets in their places. Each entry is
-/// a worksheet index or an index into `other_sheets`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Listed {
     Worksheet(usize),
@@ -504,7 +474,6 @@ pub(crate) fn sheet_order(workbook: &Workbook, text: &CarriedText) -> Vec<Listed
     order
 }
 
-/// The ids carried VML shapes use, as numbers.
 pub(crate) fn vml_shape_ids(sheet: &CarriedSheet) -> Vec<usize> {
     sheet
         .vml_shapes

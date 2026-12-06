@@ -1,18 +1,9 @@
-//! What a download says about the pieces structural edits dropped, so that a
-//! person who opens it in Excel learns of them: a custom document property
-//! (File, Info, Properties, Advanced Properties, Custom) and a note on the
-//! first row of the sheet the file opens on. Reading such a file again takes
-//! the note away; the property is written afresh on each download.
-
 use super::xml::{self, Element, Node};
 use super::{CarriedText, Dropped, Rel, TextPart};
 use crate::types::Comment;
 
-/// The name of the custom document property.
 pub const PROPERTY: &str = "Left out by Standard Store";
-/// The author of the note.
 pub const AUTHOR: &str = "Standard Store";
-/// The first line of the note.
 pub const HEADING: &str = "Standard Store left out of this file:";
 
 const CUSTOM_PROPERTIES: &str =
@@ -23,10 +14,8 @@ const CUSTOM_PROPERTIES_NS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/custom-properties";
 const TYPES_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes";
 const FORMAT_ID: &str = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}";
-/// Excel shows and keeps at most this many characters of a text property.
 const PROPERTY_CHARACTERS: usize = 255;
 
-/// One line for each thing dropped, as a person reads it, each once.
 pub fn lines(dropped: &[Dropped]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for piece in dropped {
@@ -41,7 +30,6 @@ pub fn lines(dropped: &[Dropped]) -> Vec<String> {
     lines
 }
 
-/// The text of the note, when something was dropped.
 pub fn note_text(dropped: &[Dropped]) -> Option<String> {
     let lines = lines(dropped);
     if lines.is_empty() {
@@ -55,15 +43,10 @@ pub fn note_text(dropped: &[Dropped]) -> Option<String> {
     Some(text)
 }
 
-/// Where the note is, as a person types it: `Sales!A1`, `'Q1 plan'!B1`.
 pub fn note_place(sheet: &str, cell: &str) -> String {
     format!("{}!{cell}", super::refs::quoted_sheet(sheet))
 }
 
-/// The value of the property, when something was dropped: the lines joined.
-/// When they are longer than Excel keeps, the property keeps the lines that
-/// fit and says how many it left out and where the note with all of them is
-/// (`note_at`).
 pub fn property_value(dropped: &[Dropped], note_at: Option<&str>) -> Option<String> {
     let lines = lines(dropped);
     if lines.is_empty() {
@@ -93,12 +76,10 @@ pub fn property_value(dropped: &[Dropped], note_at: Option<&str>) -> Option<Stri
     Some(cut)
 }
 
-/// True for the note a download added.
 pub fn is_report_note(comment: &Comment) -> bool {
     comment.author_name == AUTHOR && comment.text.starts_with(HEADING)
 }
 
-/// The note for `text` on the first cell of row 1 that has no note.
 pub fn report_note(comments: &[Comment], text: &str) -> Comment {
     let mut column = 1;
     let cell_ref = loop {
@@ -134,8 +115,6 @@ impl CarriedText {
             .find(|part| part.content_type == CUSTOM_PROPERTIES)
     }
 
-    /// True if the custom document properties hold the property a download
-    /// writes.
     pub fn has_left_out_property(&mut self) -> bool {
         let Some(part) = self.custom_properties() else {
             return false;
@@ -147,9 +126,6 @@ impl CarriedText {
         found
     }
 
-    /// Sets the property a download writes to `value`, or takes it away for
-    /// `None`. The custom properties part keeps its own prefixes, such as a
-    /// `p:Properties` root, and is added to the package when it is missing.
     pub fn set_left_out_property(&mut self, value: Option<&str>) {
         if self.custom_properties().is_none() {
             if value.is_none() {

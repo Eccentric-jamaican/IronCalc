@@ -52,9 +52,6 @@ pub(crate) fn get_comments_xml(comments: &[Comment]) -> String {
 }
 
 /// The `xl/drawings/vmlDrawingN.vml` part of the sheet numbered `sheet_number`
-/// (from 1), with one hidden note box for each note, and the carried shapes
-/// that are not notes, such as form controls. Note boxes take ids after the
-/// carried shapes' ids.
 pub(crate) fn get_vml_drawing_xml(
     comments: &[Comment],
     sheet_number: usize,

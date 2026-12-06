@@ -30,8 +30,6 @@ fn is_xml_part(name: &str) -> bool {
         .any(|end| name.to_lowercase().ends_with(end))
 }
 
-/// Every XML part reads with a namespace-aware parser: each prefix of an
-/// element or attribute is declared where it is used.
 fn namespaces_resolve(bytes: &[u8]) {
     for (name, data) in parts(bytes) {
         if !is_xml_part(&name) {
@@ -68,7 +66,6 @@ fn namespaces_resolve(bytes: &[u8]) {
     }
 }
 
-/// The text of the first element of `xml` in `namespace` named `local`.
 fn text_in_namespace(xml: &str, namespace: &str, local: &str) -> Option<String> {
     let mut reader = NsReader::from_str(xml);
     let mut inside = 0usize;
@@ -128,7 +125,6 @@ fn part(bytes: &[u8], name: &str) -> Option<String> {
         .map(|(_, data)| String::from_utf8(data).unwrap())
 }
 
-/// Every relationship in the package points at a part that is there.
 fn no_dangling_relationships(bytes: &[u8]) {
     let all = parts(bytes);
     let names: BTreeSet<String> = all.iter().map(|(name, _)| name.clone()).collect();

@@ -1,18 +1,3 @@
-//! What an xlsx file holds that IronCalc does not model, carried from the
-//! file that was read to the file that is written.
-//!
-//! The importer keeps every part of the package IronCalc does not read
-//! (pictures, drawings, charts, pivot tables, macros, slicers, controls,
-//! printer settings, custom XML, unknown parts) and every piece of the
-//! workbook and of each worksheet it does not read (print setup, filters,
-//! data validation, protection, sheet views, outline levels, extensions).
-//! The exporter writes them back in their place.
-//!
-//! Many of them point at cells. Structural edits move those references the
-//! way they move formulas (see `moves.rs`). A piece whose references can no
-//! longer be moved, because the cells it points at were deleted, is dropped
-//! and recorded in `dropped`, so the app can say what was dropped.
-
 pub mod dtd;
 pub mod left_out;
 pub mod moves;
@@ -25,17 +10,12 @@ mod test;
 use bitcode::{Decode, Encode};
 use serde::{Deserialize, Serialize};
 
-/// Attributes of an element as written: name with prefix, and value.
 pub type Attributes = Vec<(String, String)>;
 
-/// Everything carried, kept on the workbook.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct Carried {
-    /// What structural edits can change.
     #[serde(default)]
     pub text: Box<CarriedText>,
-    /// Parts that hold no reference to cells, such as pictures, macros and
-    /// printer settings, by path. Structural edits never change them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub binaries: Vec<BinaryPart>,
 }
@@ -45,7 +25,6 @@ impl Carried {
         *self == Carried::default()
     }
 
-    /// True if the workbook holds macros, so it is written as an .xlsm file.
     pub fn has_macros(&self) -> bool {
         self.binaries
             .iter()
@@ -60,48 +39,35 @@ impl Carried {
 
 pub const MACROS_CONTENT_TYPE: &str = "application/vnd.ms-office.vbaProject";
 
-/// The carried pieces that hold references to cells.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedText {
-    /// XML parts of the package, by path.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<TextPart>,
-    /// Relationships of the package itself (`_rels/.rels`) to carried parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub package_rels: Vec<Rel>,
-    /// `Default` entries of `[Content_Types].xml`: extension and type.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults: Vec<(String, String)>,
     #[serde(default)]
     pub workbook: CarriedWorkbook,
-    /// The pieces of each worksheet, by its `sheet_id`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sheets: Vec<CarriedSheet>,
-    /// Sheets IronCalc does not read, such as chart sheets, in workbook order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_sheets: Vec<OtherSheet>,
-    /// The theme part as it was read, and the theme IronCalc read from it.
-    /// Written back as it was while the theme is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<CarriedTheme>,
-    /// Pieces of the styles part IronCalc does not read.
     #[serde(default)]
     pub styles: CarriedStyles,
-    /// Document properties IronCalc does not keep.
     #[serde(default)]
     pub properties: CarriedProperties,
-    /// What structural edits dropped, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<Dropped>,
 }
 
 impl CarriedText {
-    /// As JSON, the form a [crate::user_model::history::Diff] holds it in.
     pub(crate) fn to_diff_text(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|error| format!("carried pieces as JSON: {error}"))
     }
 
-    /// Back from the form a [crate::user_model::history::Diff] holds it in.
     pub(crate) fn from_diff_text(text: &str) -> Result<Box<CarriedText>, String> {
         serde_json::from_str(text)
             .map(Box::new)
@@ -109,7 +75,6 @@ impl CarriedText {
     }
 }
 
-/// An XML part, by its path in the package without a leading slash.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct TextPart {
     pub path: String,
@@ -119,7 +84,6 @@ pub struct TextPart {
     pub rels: Vec<Rel>,
 }
 
-/// A part kept as bytes.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct BinaryPart {
     pub path: String,
@@ -130,8 +94,6 @@ pub struct BinaryPart {
     pub rels: Vec<Rel>,
 }
 
-/// A relationship. The target of an internal one is the path of a part in
-/// the package, without a leading slash.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct Rel {
     pub id: String,
@@ -141,90 +103,59 @@ pub struct Rel {
     pub external: bool,
 }
 
-/// An element of a part IronCalc writes, kept as XML and written back in
-/// its place. `name` is its name without prefix.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct Fragment {
     pub name: String,
     pub xml: String,
 }
 
-/// The pieces of `xl/workbook.xml` IronCalc does not write.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedWorkbook {
-    /// The namespace declarations of the root element besides the two
-    /// IronCalc writes, and its other attributes, such as `mc:Ignorable`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub root_attributes: Vec<(String, String)>,
-    /// Children of the root in file order: `fileVersion`, `workbookPr`,
-    /// `workbookProtection`, `bookViews`, `calcPr`, `pivotCaches`, `extLst`
-    /// and the rest. `sheets` and `definedNames` are IronCalc's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Fragment>,
-    /// Relationships of the workbook to carried parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rels: Vec<Rel>,
-    /// The content type of the workbook part: an .xlsm file has its own.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub content_type: String,
 }
 
-/// The pieces of one worksheet IronCalc does not write.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedSheet {
     pub sheet_id: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub root_attributes: Vec<(String, String)>,
-    /// Children of the root IronCalc does not write, in file order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Fragment>,
-    /// `sheetPr` as read: IronCalc writes only the tab colour into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_pr: Option<String>,
-    /// The first `sheetView` as read: its attributes IronCalc does not
-    /// write, and its pane and selections while the frozen panes are as
-    /// read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_view: Option<String>,
-    /// The frozen rows and columns when the sheet was read.
     #[serde(default)]
     pub frozen: (i32, i32),
-    /// The `sheetView` elements after the first one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub other_views: Vec<String>,
-    /// Attributes of rows IronCalc does not keep, such as `outlineLevel`,
-    /// by row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rows: Vec<(i32, Attributes)>,
-    /// Attributes of columns IronCalc does not keep, by first and last column.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cols: Vec<(i32, i32, Attributes)>,
-    /// Relationships of the worksheet to carried parts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rels: Vec<Rel>,
-    /// Shapes of the sheet's VML drawing that are not notes, such as form
-    /// controls, and the shape type definitions they use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vml_shapes: Vec<String>,
-    /// The namespace declarations of the VML drawing the shapes came from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vml_attributes: Vec<(String, String)>,
-    /// The relationships of that VML drawing, such as the pictures of
-    /// ActiveX controls, by the ids the shapes use.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vml_rels: Vec<Rel>,
 }
 
-/// A sheet IronCalc does not read, such as a chart sheet.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct OtherSheet {
     pub name: String,
-    /// `sheetId` in the file.
     pub file_sheet_id: u32,
     pub state: String,
-    /// The `sheet_id` of the worksheet it came after, `None` when first.
     pub after: Option<u32>,
-    /// The workbook relationship to its part.
     pub rel: Rel,
 }
 
@@ -234,19 +165,14 @@ pub struct CarriedTheme {
     pub read: crate::types::Theme,
 }
 
-/// Pieces of `xl/styles.xml` IronCalc does not write.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedStyles {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub root_attributes: Vec<(String, String)>,
-    /// `tableStyles`, `colors` and `extLst`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<Fragment>,
 }
 
-/// Document properties IronCalc does not keep: the elements of
-/// `docProps/core.xml` besides the author and dates, and of
-/// `docProps/app.xml` a person sets.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct CarriedProperties {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -255,20 +181,13 @@ pub struct CarriedProperties {
     pub app: Vec<Fragment>,
 }
 
-/// Something a structural edit dropped because its references could no
-/// longer be moved.
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
 pub struct Dropped {
-    /// The sheet it was on, by name when it was dropped, if it was on one.
     pub sheet: Option<String>,
-    /// What it was, in words: "a chart", "a data validation rule on B2:B9".
     pub what: String,
-    /// Why, in words: "the cells it charted were deleted".
     pub why: String,
 }
 
-/// Bytes in JSON as base64 text, which is a third bigger than the bytes
-/// where a list of numbers would be three to four times as big.
 mod base64 {
     use serde::{Deserialize, Deserializer, Serializer};
 

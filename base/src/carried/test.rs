@@ -205,8 +205,6 @@ fn fragment_after(carried: &CarriedText) -> Option<String> {
     carried.sheets[0].elements.first().map(|f| f.xml.clone())
 }
 
-/// One row per kind of worksheet piece: the piece, an edit, the piece after
-/// it (`None` when it is dropped) and what the notice names.
 #[test]
 fn each_kind_of_worksheet_piece_moves_or_is_dropped() {
     struct Case {
@@ -693,11 +691,6 @@ fn undo_brings_back_what_a_structural_edit_moved_or_dropped() {
     assert_eq!(*model.get_model().workbook.carried.text, *before);
 }
 
-/// bitcode decodes a list of diffs with one decoder per field of every
-/// variant, on the stack. Carried pieces held as structs in `SetCarried`
-/// made that decoder 165,672 bytes, and the API's Intern tests overflowed a
-/// 2 MiB thread replaying a queue of diffs. As JSON they add one string
-/// column; the decoder was 144,440 bytes before carried pieces existed.
 #[test]
 fn carried_pieces_add_no_columns_to_the_diff_decoder() {
     let size = std::mem::size_of::<

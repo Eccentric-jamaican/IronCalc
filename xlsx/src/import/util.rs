@@ -83,8 +83,6 @@ pub(super) fn get_color_indexed(
             return Ok(Color::None);
         }
         if index == 65 {
-            // 65 is the system background, the window colour, which Excel
-            // draws white. Read as palette entry 0 it would be black.
             return Ok(Color::Rgb("#FFFFFF".to_string()));
         }
         if index < 0 {

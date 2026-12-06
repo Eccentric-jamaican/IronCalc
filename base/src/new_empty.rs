@@ -62,10 +62,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// A `sheet_id` no sheet holds. It is also never the id of the sheet the
-    /// workbook opened on: when that sheet is deleted, its id stays reserved,
-    /// so a sheet added later does not become the opening sheet, and undoing
-    /// the delete brings the opening sheet back.
     pub fn get_new_sheet_id(&self) -> u32 {
         let mut index = self.workbook.opening_sheet_id.unwrap_or(1).max(1);
         let worksheets = &self.workbook.worksheets;
@@ -638,9 +634,6 @@ impl<'a> Model<'a> {
         self.remove_sheet_unevaluated(sheet_index, true)
     }
 
-    /// Takes away a sheet that was just added, as undoing the addition does:
-    /// what named the sheet before it was added names a missing sheet
-    /// again, so nothing is cut.
     pub(crate) fn remove_added_sheet_unevaluated(
         &mut self,
         sheet_index: u32,
@@ -674,11 +667,6 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// After the sheet `name` with id `sheet_id` was deleted: removes the
-    /// defined names that belonged to it, and writes `#REF!` for every
-    /// reference to it in the other sheets' formulas and in the defined
-    /// names, as Excel does. A sheet given that name later does not take
-    /// the references back.
     fn cut_references_to(&mut self, name: &str, sheet_id: u32) {
         let mut changed = false;
         let count = self.workbook.defined_names.len();

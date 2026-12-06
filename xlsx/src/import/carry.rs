@@ -1,6 +1,3 @@
-//! Keeps what IronCalc does not model from the file it reads (see
-//! [ironcalc_base::carried]).
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 
@@ -30,8 +27,6 @@ const DUBLIN_CORE_TERMS: &str = "http://purl.org/dc/terms/";
 const DUBLIN_CORE_TYPES: &str = "http://purl.org/dc/dcmitype/";
 const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
-/// The scope of a part the exporter writes: the declarations its root
-/// always has, then the carried ones it adds.
 fn written_scope(fixed: &[(&str, &str)], carried: &[(String, String)]) -> Vec<xml::Binding> {
     let mut scope: Vec<xml::Binding> = fixed
         .iter()
@@ -47,14 +42,12 @@ fn written_scope(fixed: &[(&str, &str)], carried: &[(String, String)]) -> Vec<xm
 
 const MAIN_SCOPE: &[(&str, &str)] = &[("", MAIN), ("r", RELATIONSHIPS)];
 
-/// A worksheet IronCalc read: its `sheet_id`, its part and its frozen panes.
 pub(crate) struct ReadSheet {
     pub(crate) sheet_id: u32,
     pub(crate) path: String,
     pub(crate) frozen: (i32, i32),
 }
 
-/// A `<sheet>` of the workbook as the file lists it.
 pub(crate) struct ListedSheet {
     pub(crate) name: String,
     pub(crate) file_sheet_id: u32,
@@ -92,8 +85,6 @@ fn folder_of(part: &str) -> &str {
     part.rsplit_once('/').map_or("", |(folder, _)| folder)
 }
 
-/// The relationships of a part, with internal targets as paths in the
-/// package.
 fn read_rels<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>, part: &str) -> Vec<Rel> {
     let Some(text) = read_text(archive, &rels_path(part)) else {
         return Vec::new();
@@ -182,7 +173,6 @@ fn read_content_types<R: Read + std::io::Seek>(archive: &mut zip::ZipArchive<R>)
     types
 }
 
-/// The prefixes `element` and its ancestors in `scopes` declare for `uri`.
 fn prefixes_for(attributes: &[(String, String)], uri: &str) -> Vec<String> {
     attributes
         .iter()
@@ -191,8 +181,6 @@ fn prefixes_for(attributes: &[(String, String)], uri: &str) -> Vec<String> {
         .collect()
 }
 
-/// Gives the relationship ids an element uses their new names, in every
-/// attribute in the relationships namespace.
 fn rename_rel_ids(element: &mut Element, prefixes: &[String], renamed: &HashMap<String, String>) {
     let mut local_prefixes = prefixes.to_vec();
     local_prefixes.extend(prefixes_for(&element.attributes, RELATIONSHIPS));
@@ -210,9 +198,6 @@ fn rename_rel_ids(element: &mut Element, prefixes: &[String], renamed: &HashMap<
     }
 }
 
-/// The attributes of a root element IronCalc does not write itself: every
-/// namespace declaration but the main one and its `r:` one, and attributes
-/// such as `mc:Ignorable`.
 fn root_attributes(root: &Element) -> Vec<(String, String)> {
     root.attributes
         .iter()
@@ -223,8 +208,6 @@ fn root_attributes(root: &Element) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Parts IronCalc writes under its own names, which a carried part may not
-/// take.
 fn is_reserved(path: &str) -> bool {
     let lower = path.to_lowercase();
     let numbered = |prefix: &str, suffix: &str| {
@@ -251,8 +234,6 @@ fn is_reserved(path: &str) -> bool {
         || numbered("xl/drawings/vmldrawing", ".vml")
 }
 
-/// What a worksheet holds besides what IronCalc reads, found by walking its
-/// XML once.
 struct SheetScan {
     root: Element,
     children: Vec<(String, std::ops::Range<usize>)>,
@@ -384,7 +365,6 @@ fn scan_sheet(text: &str) -> Result<SheetScan, XlsxError> {
     })
 }
 
-/// Worksheet elements IronCalc reads and writes itself.
 const SHEET_ELEMENTS_IRONCALC_WRITES: &[&str] = &[
     "dimension",
     "cols",
@@ -395,12 +375,8 @@ const SHEET_ELEMENTS_IRONCALC_WRITES: &[&str] = &[
     "legacyDrawing",
 ];
 
-/// The x14 conditional formats IronCalc reads into its own model, by the
-/// `type` of their rule; it writes them back itself.
 const X14_RULES_IRONCALC_READS: &[&str] = &["dataBar", "iconSet", "expression"];
 
-/// Takes out of a worksheet's `extLst` the conditional formats IronCalc
-/// reads. Returns false when nothing is left of it.
 fn without_read_conditional_formats(ext_list: &mut Element) -> bool {
     for ext in ext_list.elements_mut() {
         if !ext
@@ -433,8 +409,6 @@ fn without_read_conditional_formats(ext_list: &mut Element) -> bool {
     ext_list.elements().next().is_some()
 }
 
-/// Splits a VML drawing of notes into the shapes that are not notes, with the
-/// shape types they use, and the namespace declarations of its root.
 fn other_vml_shapes(text: &str) -> (Vec<String>, Vec<(String, String)>) {
     let Ok(document) = xml::parse_document(text) else {
         return (Vec::new(), Vec::new());
@@ -498,7 +472,6 @@ pub(crate) struct CarryInput<'a> {
     pub(crate) theme: &'a Theme,
 }
 
-/// Reads everything IronCalc does not model from the package.
 pub(crate) fn load_carried<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     input: CarryInput,

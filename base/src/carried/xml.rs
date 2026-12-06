@@ -1,29 +1,16 @@
-//! A small XML tree that writes back what it read.
-//!
-//! The parts of an xlsx file IronCalc does not model are carried through as
-//! text. When rows, columns or sheets change, the references inside them have
-//! to move, so the text is read into this tree, changed and written again.
-//! Prefixes, attribute order, comments and white space are kept, so a part
-//! that holds no reference to the edited cells is written as it was read.
-
 use std::ops::Range;
 use std::sync::Arc;
 
-/// A node of the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Node {
     Element(Element),
-    /// Character data, without escapes.
     Text(String),
     CData(String),
     Comment(String),
-    /// A processing instruction, as written between `<?` and `?>`.
     Instruction(String),
     Doctype(String),
 }
 
-/// An element: its name as written (with its prefix), its attributes in
-/// order, with values without escapes, and its children.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Element {
     pub name: String,
@@ -82,7 +69,6 @@ impl Element {
         }
     }
 
-    /// The name without its prefix.
     pub fn local(&self) -> &str {
         local(&self.name)
     }
@@ -91,7 +77,6 @@ impl Element {
         self.name.split_once(':').map(|(prefix, _)| prefix)
     }
 
-    /// The value of the attribute written exactly `name`.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -99,7 +84,6 @@ impl Element {
             .map(|(_, value)| value.as_str())
     }
 
-    /// The value of the first attribute whose name without prefix is `name`.
     pub fn get_local(&self, name: &str) -> Option<&str> {
         self.attributes
             .iter()
@@ -107,7 +91,6 @@ impl Element {
             .map(|(_, value)| value.as_str())
     }
 
-    /// Sets the attribute written exactly `name`, keeping its place.
     pub fn set(&mut self, name: &str, value: &str) {
         match self.attributes.iter_mut().find(|(key, _)| key == name) {
             Some((_, old)) => *old = value.to_string(),
@@ -119,7 +102,6 @@ impl Element {
         self.attributes.retain(|(key, _)| key != name);
     }
 
-    /// The child elements, in order.
     pub fn elements(&self) -> impl Iterator<Item = &Element> {
         self.children.iter().filter_map(|node| match node {
             Node::Element(element) => Some(element),
@@ -134,7 +116,6 @@ impl Element {
         })
     }
 
-    /// The first child element whose name without prefix is `name`.
     pub fn child(&self, name: &str) -> Option<&Element> {
         self.elements().find(|element| element.local() == name)
     }
@@ -143,7 +124,6 @@ impl Element {
         self.elements_mut().find(|element| element.local() == name)
     }
 
-    /// Keeps the child elements `keep` says yes to; other nodes stay.
     pub fn retain_elements(&mut self, mut keep: impl FnMut(&mut Element) -> bool) {
         self.children.retain_mut(|node| match node {
             Node::Element(element) => keep(element),
@@ -151,7 +131,6 @@ impl Element {
         });
     }
 
-    /// The text directly inside the element.
     pub fn text(&self) -> String {
         let mut text = String::new();
         for node in &self.children {
@@ -246,7 +225,6 @@ impl Element {
         })
     }
 
-    /// Calls `visit` on the element and every element below it, parents first.
     pub fn walk_mut(&mut self, visit: &mut impl FnMut(&mut Element)) {
         visit(self);
         for child in self.elements_mut() {
@@ -261,7 +239,6 @@ impl Element {
         }
     }
 
-    /// The element written as XML.
     pub fn to_xml(&self) -> String {
         let mut out = String::new();
         write_element(self, &mut out);
@@ -269,7 +246,6 @@ impl Element {
     }
 }
 
-/// The part of a name after its prefix.
 pub fn local(name: &str) -> &str {
     name.rsplit_once(':').map_or(name, |(_, local)| local)
 }
@@ -284,11 +260,8 @@ pub fn is_xml_declaration(instruction: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(is_xml_space))
 }
 
-/// A namespace binding: the prefix (empty for the default namespace) and
-/// the namespace.
 pub type Binding = (String, String);
 
-/// The namespace declarations among `attributes`.
 pub fn declarations(attributes: &[(String, String)]) -> Vec<Binding> {
     attributes
         .iter()
@@ -302,8 +275,6 @@ pub fn declarations(attributes: &[(String, String)]) -> Vec<Binding> {
         .collect()
 }
 
-/// The scope inside an element with `attributes` that sits in `outer`: its
-/// own declarations win over the ones it inherits.
 pub fn within(outer: &[Binding], attributes: &[(String, String)]) -> Vec<Binding> {
     let mut scope = declarations(attributes);
     for (prefix, namespace) in outer {
@@ -329,9 +300,6 @@ fn is_prefix(text: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
-/// Prefixes a value may name: each token of an `Ignorable` or
-/// `MustUnderstand` list, and the prefix of every `prefix:name` token, as in
-/// `xsi:type="dcterms:W3CDTF"`.
 fn value_prefixes(key: &str, value: &str, used: &mut Vec<String>) {
     let lists_prefixes = matches!(local(key), "Ignorable" | "MustUnderstand");
     for token in value.split(is_xml_space).filter(|token| !token.is_empty()) {
@@ -387,11 +355,6 @@ fn uses(element: &Element, scope: &[Binding], declared: &[String], used: &mut Ve
 }
 
 impl Element {
-    /// The element ready to be written on its own into `destination`, the
-    /// scope of the part that receives it, when it was read in `outer`: each
-    /// prefix it uses, and the default namespace of an element without a
-    /// prefix, is declared on it when `destination` does not bind it as
-    /// `outer` did.
     pub fn in_context(&self, outer: &[Binding], destination: &[Binding]) -> Element {
         let mut used = Vec::new();
         uses(self, outer, &[], &mut used);
@@ -549,8 +512,6 @@ pub fn holds_entity(text: &str) -> bool {
     text.contains(ENTITY_START)
 }
 
-/// A document: what comes before the root element (the declaration and any
-/// comments), the root, and what comes after it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Document {
     pub before: Vec<Node>,
@@ -1061,8 +1022,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The text of `raw` with its entity and character references resolved. In
-/// an attribute value, a line break or tab written as such reads as a space.
 pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>, String> {
     if raw.contains([ENTITY_START, ENTITY_END]) {
         return Err("XML holds a character it cannot".to_string());
@@ -1134,7 +1093,6 @@ pub fn unescape(raw: &str, attribute: bool) -> Result<std::borrow::Cow<'_, str>,
     Ok(std::borrow::Cow::Owned(out))
 }
 
-/// Reads a whole document.
 pub fn parse_document(text: &str) -> Result<Document, String> {
     let stripped = text.strip_prefix('\u{feff}');
     let byte_order_mark = stripped.is_some();
@@ -1196,7 +1154,6 @@ pub fn parse_document(text: &str) -> Result<Document, String> {
     })
 }
 
-/// Reads one element written on its own, such as a fragment of a worksheet.
 pub fn parse_element(text: &str) -> Result<Element, String> {
     let document = parse_document(text)?;
     if document

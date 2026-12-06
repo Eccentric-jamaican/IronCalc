@@ -171,8 +171,6 @@ pub(crate) fn get_worksheet_xml_rels(
     Some(carry::rels_document(&relationships_str))
 }
 
-/// True if the sheet has a VML drawing: for its notes, or for the carried
-/// shapes, such as form controls, that are not notes.
 pub(crate) fn has_vml_drawing(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> bool {
     !worksheet.comments.is_empty() || carried.is_some_and(|sheet| !sheet.vml_shapes.is_empty())
 }
@@ -219,15 +217,12 @@ fn notes_drawing_rel_id(worksheet: &Worksheet) -> usize {
     external + 2
 }
 
-/// The `<sheetPr>` element, which holds the colour of the sheet's tab and
-/// what the file had besides.
 fn get_sheet_properties(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> String {
     let tab_color = get_color_xml(&worksheet.color, "tabColor");
     carry::sheet_properties(carried, &tab_color)
 }
 
 /// The `<legacyDrawing>` element that points at the VML drawing of the
-/// sheet's notes and carried shapes, or nothing when the sheet has none.
 fn get_legacy_drawing(worksheet: &Worksheet, carried: Option<&CarriedSheet>) -> String {
     if !has_vml_drawing(worksheet, carried) {
         String::new()
@@ -803,8 +798,6 @@ pub(crate) fn get_worksheet_xml(
     )
 }
 
-/// The columns `min..=max` split where the carried extra attributes of
-/// columns, such as their outline level, change, each with those attributes.
 fn column_pieces(min: i32, max: i32, carried: Option<&CarriedSheet>) -> Vec<(i32, i32, String)> {
     let Some(sheet) = carried.filter(|sheet| !sheet.cols.is_empty()) else {
         return vec![(min, max, String::new())];
@@ -834,7 +827,6 @@ fn column_pieces(min: i32, max: i32, carried: Option<&CarriedSheet>) -> Vec<(i32
         .collect()
 }
 
-/// The carried columns IronCalc has no record of, with their attributes.
 fn columns_only_carried(
     worksheet: &Worksheet,
     carried: Option<&CarriedSheet>,

@@ -70,7 +70,6 @@ fn many_different_formulas() {
     assert_eq!(model._get_text("A8"), "0");
 }
 
-// Deleting two sheets turns two formulas into the same #REF! text, which leaves the same formula
 // twice in the list. The lookup then has fewer entries than the list, which
 // must not make it look out of step: it would be rebuilt for every new
 // formula, and adding many would be quadratic again.
