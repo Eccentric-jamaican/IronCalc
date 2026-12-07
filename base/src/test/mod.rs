@@ -162,6 +162,7 @@ mod test_set_functions_error_handling;
 mod test_sheet_names;
 mod test_sort_text_order;
 mod test_spill_functions;
+mod test_string_index;
 mod test_today;
 mod test_trigonometric_reciprocals;
 mod test_types;
