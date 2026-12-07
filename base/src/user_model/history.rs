@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use bitcode::{Decode, Encode};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     cf_types::{CfRule, ConditionalFormatting},
@@ -12,9 +13,10 @@ use crate::{
 
 /// What a sheet anchors to its cells besides formulas and merged cells:
 /// notes, links, conditional formats and frozen panes.
-#[derive(Clone, Encode, Decode, PartialEq)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize, PartialEq)]
 pub(crate) struct SheetAnchors {
     pub(crate) comments: Vec<Comment>,
+    #[serde(with = "crate::types::cell_links")]
     pub(crate) links: HashMap<(i32, i32), Link>,
     pub(crate) conditional_formatting: Vec<ConditionalFormatting>,
     pub(crate) frozen_rows: i32,
@@ -22,14 +24,14 @@ pub(crate) struct SheetAnchors {
 }
 
 /// What the workbook anchors to cells of its sheets: defined names and tables.
-#[derive(Clone, Encode, Decode, PartialEq)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize, PartialEq)]
 pub(crate) struct WorkbookAnchors {
     pub(crate) defined_names: Vec<DefinedName>,
     pub(crate) tables: HashMap<String, Table>,
 }
 
 /// A formula cell as it was before a structural edit changed it.
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub(crate) struct SavedFormula {
     pub(crate) sheet: u32,
     pub(crate) row: i32,
@@ -39,26 +41,26 @@ pub(crate) struct SavedFormula {
 
 /// A shared formula of a sheet as a sheet rename found it: `text` was at
 /// `index` of the shared formulas of `sheet`.
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub(crate) struct SavedText {
     pub(crate) sheet: u32,
     pub(crate) index: i32,
     pub(crate) text: String,
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub(crate) struct RowData {
     pub(crate) row: Option<Row>,
     pub(crate) data: HashMap<i32, Cell>,
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub(crate) struct ColumnData {
     pub(crate) column: Option<Col>,
     pub(crate) data: HashMap<i32, Cell>,
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub(crate) enum Diff {
     // Cell diffs
     SetCellValue {
@@ -434,14 +436,39 @@ impl History {
     }
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub enum DiffType {
     Undo,
     Redo,
 }
 
-#[derive(Clone, Encode, Decode)]
+#[derive(Clone, Encode, Decode, Serialize, Deserialize)]
 pub struct QueueDiffs {
     pub r#type: DiffType,
     pub list: DiffList,
+}
+
+/// Marks diffs written as JSON. Bytes without it are bitcode, as every
+/// queue was written before the fonts, fills, alignments and borders gained
+/// fields that bitcode leaves out.
+const JSON_DIFFS: &[u8] = b"ironcalc-diffs/json\n";
+
+/// Writes a send queue as JSON after [JSON_DIFFS]. JSON keeps every field of
+/// a style, and a reader with more fields than the writer still reads it.
+/// A queue JSON cannot hold, such as one with a number that is not finite,
+/// is written as bitcode.
+pub(crate) fn encode_queue(queue: &[QueueDiffs]) -> Vec<u8> {
+    match serde_json::to_vec(queue) {
+        Ok(json) => [JSON_DIFFS, json.as_slice()].concat(),
+        Err(_) => bitcode::encode(queue),
+    }
+}
+
+/// Reads a send queue written by [encode_queue], or as bitcode before it.
+pub(crate) fn decode_queue(bytes: &[u8]) -> Result<Vec<QueueDiffs>, String> {
+    match bytes.strip_prefix(JSON_DIFFS) {
+        Some(json) => serde_json::from_slice(json)
+            .map_err(|error| format!("Error parsing diff list: {error}")),
+        None => bitcode::decode(bytes).map_err(|_| "Error parsing diff list".to_string()),
+    }
 }

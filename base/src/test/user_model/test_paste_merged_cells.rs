@@ -12,7 +12,7 @@
 //   was before the paste, so a paste overlapping its own source still
 //   recreates every merge.
 
-use bitcode::decode;
+use crate::user_model::history::decode_queue as decode;
 
 use crate::expressions::types::Area;
 use crate::test::user_model::util::new_empty_user_model;

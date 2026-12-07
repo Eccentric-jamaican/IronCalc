@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::history::{Diff, QueueDiffs};
+use super::history::{decode_queue, Diff};
 use super::UserModel;
 
 /// A block of cells on one sheet, `width` columns from `column` and `height`
@@ -205,8 +205,7 @@ impl UserModel<'_> {
     /// history per person compares these with the writes of later changes
     /// to refuse an undo that would overwrite one of them.
     pub fn written_by(diff_list_str: &[u8]) -> Result<Writes, String> {
-        let queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
-            .map_err(|_| "Error parsing diff list".to_string())?;
+        let queue = decode_queue(diff_list_str)?;
         let mut writes = Writes::default();
         for diff in queue.iter().flat_map(|queue_diff| &queue_diff.list) {
             writes.add(diff);

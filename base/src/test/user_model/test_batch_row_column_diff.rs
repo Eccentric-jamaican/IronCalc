@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::panic)]
 
-use bitcode::decode;
+use crate::user_model::history::decode_queue as decode;
 
 use crate::{
     constants::{LAST_COLUMN, LAST_ROW},

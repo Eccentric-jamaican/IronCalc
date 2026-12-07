@@ -16,7 +16,7 @@
 //   and land on the non-covered cells of the target (covered cells stay
 //   empty).
 
-use bitcode::decode;
+use crate::user_model::history::decode_queue as decode;
 
 use crate::expressions::types::Area;
 use crate::test::user_model::util::new_empty_user_model;

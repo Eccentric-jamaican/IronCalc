@@ -23,7 +23,8 @@ use crate::{
 use crate::sheet_data::PriorCells;
 use crate::structural::names_a_sheet;
 use crate::user_model::history::{
-    ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData, SavedText,
+    decode_queue, encode_queue, ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData,
+    SavedText,
 };
 
 use super::border_utils::is_max_border;
@@ -405,10 +406,9 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::apply_external_diffs]
     pub fn flush_send_queue(&mut self) -> Vec<u8> {
-        // This can never fail :O:
-        let q = bitcode::encode(&self.send_queue);
+        let queue = encode_queue(&self.send_queue);
         self.send_queue = vec![];
-        q
+        queue
     }
 
     /// The inverse of a send queue: applying it with
@@ -419,8 +419,7 @@ impl<'a> UserModel<'a> {
     /// A server that keeps one history for each person uses this to undo a
     /// change that is not the last one made to the workbook.
     pub fn invert_diffs(diff_list_str: &[u8]) -> Result<Vec<u8>, String> {
-        let mut queue = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str)
-            .map_err(|_| "Error parsing diff list".to_string())?;
+        let mut queue = decode_queue(diff_list_str)?;
         queue.reverse();
         for queue_diff in &mut queue {
             queue_diff.r#type = match queue_diff.r#type {
@@ -428,7 +427,7 @@ impl<'a> UserModel<'a> {
                 DiffType::Redo => DiffType::Undo,
             };
         }
-        Ok(bitcode::encode(&queue))
+        Ok(encode_queue(&queue))
     }
 
     /// Evaluates only the formulas that depend on `changed`, as
@@ -477,7 +476,7 @@ impl<'a> UserModel<'a> {
     /// See also:
     /// * [UserModel::flush_send_queue]
     pub fn apply_external_diffs(&mut self, diff_list_str: &[u8]) -> Result<(), String> {
-        if let Ok(queue_diffs_list) = bitcode::decode::<Vec<QueueDiffs>>(diff_list_str) {
+        if let Ok(queue_diffs_list) = decode_queue(diff_list_str) {
             for queue_diff in queue_diffs_list {
                 if matches!(queue_diff.r#type, DiffType::Redo) {
                     self.apply_diff_list(&queue_diff.list)?;

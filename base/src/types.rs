@@ -252,7 +252,7 @@ pub struct Worksheet {
 /// Serde for the links of a worksheet, which are keyed by `(row, column)`.
 /// JSON keys are text, so the links are written as a list of
 /// `[[row, column], link]` pairs instead of a map.
-mod cell_links {
+pub(crate) mod cell_links {
     use std::collections::HashMap;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -641,9 +641,11 @@ pub struct Font {
     pub scheme: FontScheme,
     /// The kind of underline drawn when `u` is set.
     #[serde(default, skip_serializing_if = "Underline::is_single")]
+    #[bitcode(skip)]
     pub underline: Underline,
     /// Superscript or subscript, Excel's `<vertAlign>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bitcode(skip)]
     pub vert_align: Option<FontVerticalAlignment>,
 }
 
@@ -726,12 +728,15 @@ pub struct Fill {
     pub color: Color,
     /// The pattern drawn with `color` over `bg_color`. Only read when `color` is set.
     #[serde(default, skip_serializing_if = "FillPattern::is_solid")]
+    #[bitcode(skip)]
     pub pattern: FillPattern,
     #[serde(skip_serializing_if = "Color::is_none")]
     #[serde(default)]
+    #[bitcode(skip)]
     pub bg_color: Color,
     /// A gradient fill (§18.8.24) takes the place of the pattern.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bitcode(skip)]
     pub gradient: Option<GradientFill>,
 }
 
@@ -923,16 +928,20 @@ pub struct Alignment {
     pub wrap_text: bool,
     /// Indent level, one step is three spaces of the default font.
     #[serde(default, skip_serializing_if = "is_zero")]
+    #[bitcode(skip)]
     pub indent: u32,
     /// Text rotation in degrees: 0 to 90 counterclockwise, 91 to 180 is 1 to 90
     /// clockwise, 255 is text stacked vertically.
     #[serde(default, skip_serializing_if = "is_zero")]
+    #[bitcode(skip)]
     pub text_rotation: u32,
     #[serde(default = "default_as_false")]
     #[serde(skip_serializing_if = "is_false")]
+    #[bitcode(skip)]
     pub shrink_to_fit: bool,
     /// 0 follows the text, 1 is left to right, 2 is right to left.
     #[serde(default, skip_serializing_if = "is_zero")]
+    #[bitcode(skip)]
     pub reading_order: u32,
 }
 
