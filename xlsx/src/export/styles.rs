@@ -30,7 +30,17 @@ fn get_fonts_xml(styles: &Styles) -> String {
         };
         let bold = if font.b { "<b/>" } else { "" };
         let italic = if font.i { "<i/>" } else { "" };
-        let underline = if font.u { "<u/>" } else { "" };
+        let underline = if !font.u {
+            String::new()
+        } else if font.underline.is_single() {
+            "<u/>".to_string()
+        } else {
+            format!("<u val=\"{}\"/>", font.underline.excel_name())
+        };
+        let vert_align = match font.vert_align {
+            Some(kind) => format!("<vertAlign val=\"{}\"/>", kind.excel_name()),
+            None => String::new(),
+        };
         let strike = if font.strike { "<strike/>" } else { "" };
         let family = format!("<family val=\"{}\"/>", font.family);
         let scheme = match font.scheme {
@@ -46,6 +56,7 @@ fn get_fonts_xml(styles: &Styles) -> String {
                 {italic}\
                 {underline}\
                 {strike}\
+                {vert_align}\
                 {family}\
                 {scheme}\
              </font>"

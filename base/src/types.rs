@@ -639,6 +639,12 @@ pub struct Font {
     // ...
     pub family: i32,
     pub scheme: FontScheme,
+    /// The kind of underline drawn when `u` is set.
+    #[serde(default, skip_serializing_if = "Underline::is_single")]
+    pub underline: Underline,
+    /// Superscript or subscript, Excel's `<vertAlign>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vert_align: Option<FontVerticalAlignment>,
 }
 
 impl Default for Font {
@@ -653,15 +659,185 @@ impl Default for Font {
             name: "Inter".to_string(),
             family: 2,
             scheme: FontScheme::Minor,
+            underline: Underline::Single,
+            vert_align: None,
+        }
+    }
+}
+
+/// ST_UnderlineValues (§18.18.82), without `none`, which is `u == false`.
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum Underline {
+    #[default]
+    Single,
+    Double,
+    SingleAccounting,
+    DoubleAccounting,
+}
+
+impl Underline {
+    pub fn is_single(&self) -> bool {
+        self == &Underline::Single
+    }
+
+    pub fn excel_name(&self) -> &'static str {
+        match self {
+            Underline::Single => "single",
+            Underline::Double => "double",
+            Underline::SingleAccounting => "singleAccounting",
+            Underline::DoubleAccounting => "doubleAccounting",
+        }
+    }
+
+    pub fn from_excel_name(name: &str) -> Option<Underline> {
+        match name {
+            "single" => Some(Underline::Single),
+            "double" => Some(Underline::Double),
+            "singleAccounting" => Some(Underline::SingleAccounting),
+            "doubleAccounting" => Some(Underline::DoubleAccounting),
+            _ => None,
+        }
+    }
+}
+
+/// ST_VerticalAlignRun (§22.9.2.17), without `baseline`, which is `None`.
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+pub enum FontVerticalAlignment {
+    Superscript,
+    Subscript,
+}
+
+impl FontVerticalAlignment {
+    pub fn excel_name(&self) -> &'static str {
+        match self {
+            FontVerticalAlignment::Superscript => "superscript",
+            FontVerticalAlignment::Subscript => "subscript",
         }
     }
 }
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
 pub struct Fill {
+    /// The foreground colour of the pattern; for a solid fill, the fill colour.
     #[serde(skip_serializing_if = "Color::is_none")]
     #[serde(default)]
     pub color: Color,
+    /// The pattern drawn with `color` over `bg_color`. Only read when `color` is set.
+    #[serde(default, skip_serializing_if = "FillPattern::is_solid")]
+    pub pattern: FillPattern,
+    #[serde(skip_serializing_if = "Color::is_none")]
+    #[serde(default)]
+    pub bg_color: Color,
+    /// A gradient fill (§18.8.24) takes the place of the pattern.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<GradientFill>,
+}
+
+impl Fill {
+    pub fn is_empty(&self) -> bool {
+        self.color.is_none() && self.gradient.is_none()
+    }
+}
+
+/// ST_PatternType (§18.18.55), without `none`, which is a fill with no colour.
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FillPattern {
+    #[default]
+    Solid,
+    MediumGray,
+    DarkGray,
+    LightGray,
+    DarkHorizontal,
+    DarkVertical,
+    DarkDown,
+    DarkUp,
+    DarkGrid,
+    DarkTrellis,
+    LightHorizontal,
+    LightVertical,
+    LightDown,
+    LightUp,
+    LightGrid,
+    LightTrellis,
+    Gray125,
+    Gray0625,
+}
+
+const FILL_PATTERNS: [(FillPattern, &str); 18] = [
+    (FillPattern::Solid, "solid"),
+    (FillPattern::MediumGray, "mediumGray"),
+    (FillPattern::DarkGray, "darkGray"),
+    (FillPattern::LightGray, "lightGray"),
+    (FillPattern::DarkHorizontal, "darkHorizontal"),
+    (FillPattern::DarkVertical, "darkVertical"),
+    (FillPattern::DarkDown, "darkDown"),
+    (FillPattern::DarkUp, "darkUp"),
+    (FillPattern::DarkGrid, "darkGrid"),
+    (FillPattern::DarkTrellis, "darkTrellis"),
+    (FillPattern::LightHorizontal, "lightHorizontal"),
+    (FillPattern::LightVertical, "lightVertical"),
+    (FillPattern::LightDown, "lightDown"),
+    (FillPattern::LightUp, "lightUp"),
+    (FillPattern::LightGrid, "lightGrid"),
+    (FillPattern::LightTrellis, "lightTrellis"),
+    (FillPattern::Gray125, "gray125"),
+    (FillPattern::Gray0625, "gray0625"),
+];
+
+impl FillPattern {
+    pub fn is_solid(&self) -> bool {
+        self == &FillPattern::Solid
+    }
+
+    pub fn excel_name(&self) -> &'static str {
+        FILL_PATTERNS
+            .iter()
+            .find(|(pattern, _)| pattern == self)
+            .map_or("solid", |(_, name)| name)
+    }
+
+    pub fn from_excel_name(name: &str) -> Option<FillPattern> {
+        FILL_PATTERNS
+            .iter()
+            .find(|(_, excel)| *excel == name)
+            .map(|(pattern, _)| *pattern)
+    }
+}
+
+/// ST_GradientType (§18.18.37).
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Path,
+}
+
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
+pub struct GradientStop {
+    pub position: f64,
+    pub color: Color,
+}
+
+/// CT_GradientFill (§18.8.24).
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub struct GradientFill {
+    #[serde(default)]
+    pub kind: GradientKind,
+    #[serde(default)]
+    pub degree: f64,
+    #[serde(default)]
+    pub left: f64,
+    #[serde(default)]
+    pub right: f64,
+    #[serde(default)]
+    pub top: f64,
+    #[serde(default)]
+    pub bottom: f64,
+    pub stops: Vec<GradientStop>,
 }
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
@@ -745,6 +921,23 @@ pub struct Alignment {
     #[serde(default = "default_as_false")]
     #[serde(skip_serializing_if = "is_false")]
     pub wrap_text: bool,
+    /// Indent level, one step is three spaces of the default font.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub indent: u32,
+    /// Text rotation in degrees: 0 to 90 counterclockwise, 91 to 180 is 1 to 90
+    /// clockwise, 255 is text stacked vertically.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub text_rotation: u32,
+    #[serde(default = "default_as_false")]
+    #[serde(skip_serializing_if = "is_false")]
+    pub shrink_to_fit: bool,
+    /// 0 follows the text, 1 is left to right, 2 is right to left.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reading_order: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
@@ -861,6 +1054,44 @@ pub enum BorderStyle {
     MediumDashed,
     MediumDashDotDot,
     MediumDashDot,
+    Hair,
+    Dashed,
+    DashDot,
+    DashDotDot,
+}
+
+const BORDER_STYLES: [(BorderStyle, &str); 13] = [
+    (BorderStyle::Thin, "thin"),
+    (BorderStyle::Medium, "medium"),
+    (BorderStyle::Thick, "thick"),
+    (BorderStyle::Double, "double"),
+    (BorderStyle::Dotted, "dotted"),
+    (BorderStyle::SlantDashDot, "slantDashDot"),
+    (BorderStyle::MediumDashed, "mediumDashed"),
+    (BorderStyle::MediumDashDotDot, "mediumDashDotDot"),
+    (BorderStyle::MediumDashDot, "mediumDashDot"),
+    (BorderStyle::Hair, "hair"),
+    (BorderStyle::Dashed, "dashed"),
+    (BorderStyle::DashDot, "dashDot"),
+    (BorderStyle::DashDotDot, "dashDotDot"),
+];
+
+impl BorderStyle {
+    /// The name Excel writes, ST_BorderStyle (§18.18.3).
+    pub fn excel_name(&self) -> &'static str {
+        BORDER_STYLES
+            .iter()
+            .find(|(style, _)| style == self)
+            .map_or("thin", |(_, name)| name)
+    }
+
+    /// Reads Excel's name, and the lowercase name this crate used to write.
+    pub fn from_excel_name(name: &str) -> Option<BorderStyle> {
+        BORDER_STYLES
+            .iter()
+            .find(|(_, excel)| excel.eq_ignore_ascii_case(name))
+            .map(|(style, _)| style.clone())
+    }
 }
 
 impl Display for BorderStyle {
@@ -875,6 +1106,10 @@ impl Display for BorderStyle {
             BorderStyle::Medium => write!(formatter, "medium"),
             BorderStyle::Double => write!(formatter, "double"),
             BorderStyle::Dotted => write!(formatter, "dotted"),
+            BorderStyle::Hair => write!(formatter, "hair"),
+            BorderStyle::Dashed => write!(formatter, "dashed"),
+            BorderStyle::DashDot => write!(formatter, "dashdot"),
+            BorderStyle::DashDotDot => write!(formatter, "dashdotdot"),
         }
     }
 }

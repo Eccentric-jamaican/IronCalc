@@ -2,7 +2,8 @@ use std::{collections::HashMap, io::Read};
 
 use ironcalc_base::types::{
     Alignment, Border, BorderItem, BorderStyle, CellProtection, CellStyleXfs, CellStyles, CellXfs,
-    Color, Dxf, DxfFont, Fill, Font, FontScheme, HorizontalAlignment, NumFmt, Styles, Theme,
+    Color, Dxf, DxfFont, Fill, FillPattern, Font, FontScheme, FontVerticalAlignment, GradientFill,
+    GradientKind, GradientStop, HorizontalAlignment, NumFmt, Styles, Theme, Underline,
     VerticalAlignment,
 };
 use std::io::BufReader;
@@ -62,19 +63,10 @@ fn get_border(
     if border_nodes.len() == 1 {
         let border = border_nodes[0];
         style = match border.attribute("style") {
-            Some("thin") => BorderStyle::Thin,
-            Some("medium") => BorderStyle::Medium,
-            Some("thick") => BorderStyle::Thick,
-            Some("double") => BorderStyle::Double,
-            Some("slantdashdot") => BorderStyle::SlantDashDot,
-            Some("mediumdashed") => BorderStyle::MediumDashed,
-            Some("mediumdashdot") => BorderStyle::MediumDashDot,
-            Some("mediumdashdotdot") => BorderStyle::MediumDashDotDot,
-            // TODO: Should we fail in this case or set the border to None?
-            Some(_) => BorderStyle::Thin,
-            None => {
+            Some("none") | None => {
                 return Ok(None);
             }
+            Some(name) => BorderStyle::from_excel_name(name).unwrap_or(BorderStyle::Thin),
         };
 
         let color_node = border
@@ -90,6 +82,44 @@ fn get_border(
         return Ok(None);
     }
     Ok(Some(BorderItem { style, color }))
+}
+
+fn load_gradient(
+    node: &XmlNode,
+    theme: &Theme,
+    indexed: Option<&[String]>,
+) -> Result<GradientFill, XlsxError> {
+    let number = |name: &str| {
+        node.attribute(name)
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0)
+    };
+    let mut stops = Vec::new();
+    for stop in node.children().filter(|n| n.has_tag_name("stop")) {
+        let position = stop
+            .attribute("position")
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|value| value.is_finite())
+            .unwrap_or(0.0);
+        let color = match stop.children().find(|n| n.has_tag_name("color")) {
+            Some(color) => get_color_indexed(color, theme, indexed)?,
+            None => Color::None,
+        };
+        stops.push(GradientStop { position, color });
+    }
+    Ok(GradientFill {
+        kind: match node.attribute("type") {
+            Some("path") => GradientKind::Path,
+            _ => GradientKind::Linear,
+        },
+        degree: number("degree"),
+        left: number("left"),
+        right: number("right"),
+        top: number("top"),
+        bottom: number("bottom"),
+        stops,
+    })
 }
 
 pub(super) fn load_styles<R: Read + std::io::Seek>(
@@ -133,6 +163,8 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         // In IronCalc convert double underline to simple
         // This in excel is u with a value of "double"
         let mut u = false;
+        let mut underline = Underline::Single;
+        let mut vert_align = None;
         let mut b = false;
         let mut i = false;
         let mut strike = false;
@@ -155,8 +187,20 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 "color" => {
                     color = get_color_indexed(feature, theme, indexed)?;
                 }
-                "u" => {
-                    u = switched_on(feature);
+                "u" => match feature.attribute("val") {
+                    Some("none") => u = false,
+                    Some(name) => {
+                        u = true;
+                        underline = Underline::from_excel_name(name).unwrap_or_default();
+                    }
+                    None => u = true,
+                },
+                "vertAlign" => {
+                    vert_align = match feature.attribute("val") {
+                        Some("superscript") => Some(FontVerticalAlignment::Superscript),
+                        Some("subscript") => Some(FontVerticalAlignment::Subscript),
+                        _ => None,
+                    };
                 }
                 "b" => {
                     b = switched_on(feature);
@@ -204,6 +248,8 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
             name,
             family,
             scheme,
+            underline,
+            vert_align,
         });
     }
 
@@ -213,17 +259,30 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("fills"))
         .collect::<Vec<&XmlNode>>()[0];
     for fill in fill_nodes.children() {
+        if let Some(gradient) = fill.children().find(|n| n.has_tag_name("gradientFill")) {
+            fills.push(Fill {
+                gradient: Some(load_gradient(gradient, theme, indexed)?),
+                ..Default::default()
+            });
+            continue;
+        }
         let pattern_fill = fill
             .children()
             .filter(|n| n.has_tag_name("patternFill"))
             .collect::<Vec<&XmlNode>>();
         if pattern_fill.len() != 1 {
-            // safety belt
-            // Some fills do not have a patternFill, but they have gradientFill
             fills.push(Fill::default());
             continue;
         }
         let pattern_fill = pattern_fill[0];
+        let pattern = match pattern_fill.attribute("patternType") {
+            Some("none") => {
+                fills.push(Fill::default());
+                continue;
+            }
+            Some(name) => FillPattern::from_excel_name(name).unwrap_or_default(),
+            None => FillPattern::Solid,
+        };
 
         let mut fg_color = Color::None;
         let mut bg_color = Color::None;
@@ -241,14 +300,29 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 }
             }
         }
-        // Prefer fgColor (solid fill convention); fall back to bgColor
-        fills.push(Fill {
-            color: if fg_color.is_some() {
-                fg_color
-            } else {
-                bg_color
-            },
-        })
+        if pattern.is_solid() {
+            // Prefer fgColor (solid fill convention); fall back to bgColor
+            fills.push(Fill {
+                color: if fg_color.is_some() {
+                    fg_color
+                } else {
+                    bg_color
+                },
+                ..Default::default()
+            })
+        } else {
+            // A pattern with no foreground colour is drawn in Excel's automatic black.
+            fills.push(Fill {
+                color: if fg_color.is_some() {
+                    fg_color
+                } else {
+                    Color::Rgb("#000000".to_string())
+                },
+                pattern,
+                bg_color,
+                gradient: None,
+            })
+        }
     }
 
     let mut borders = Vec::new();
@@ -257,8 +331,8 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("borders"))
         .collect::<Vec<&XmlNode>>()[0];
     for border in border_nodes.children() {
-        let diagonal_up = get_bool_false(border, "diagonal_up");
-        let diagonal_down = get_bool_false(border, "diagonal_down");
+        let diagonal_up = get_bool_false(border, "diagonalUp");
+        let diagonal_down = get_bool_false(border, "diagonalDown");
         let left = get_border(border, "left", theme, indexed)?;
         let right = get_border(border, "right", theme, indexed)?;
         let top = get_border(border, "top", theme, indexed)?;
@@ -400,10 +474,20 @@ pub(super) fn load_styles<R: Read + std::io::Seek>(
                 None => VerticalAlignment::default(),
             };
 
+            let number = |name: &str| {
+                alignment_node
+                    .attribute(name)
+                    .and_then(|value| value.parse::<u32>().ok())
+                    .unwrap_or(0)
+            };
             Some(Alignment {
                 horizontal,
                 vertical,
                 wrap_text,
+                indent: number("indent"),
+                text_rotation: number("textRotation"),
+                shrink_to_fit: get_bool_false(alignment_node, "shrinkToFit"),
+                reading_order: number("readingOrder"),
             })
         } else {
             None
@@ -531,6 +615,7 @@ pub(super) fn parse_dxf(
                         } else {
                             bg_color
                         },
+                        ..Default::default()
                     });
                 }
             }
@@ -577,6 +662,7 @@ pub(super) fn parse_dxf(
                     horizontal,
                     vertical,
                     wrap_text,
+                    ..Default::default()
                 });
             }
             _ => {}
