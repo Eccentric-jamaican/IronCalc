@@ -475,6 +475,21 @@ impl Worksheet {
         hidden: bool,
         style: Option<i32>,
     ) -> Result<(), String> {
+        self.write_column_width_and_style(column, width, hidden, style)?;
+        if width == constants::DEFAULT_COLUMN_WIDTH && !hidden && style.is_none() {
+            self.cols
+                .retain(|col| !(col.min == column && col.max == column));
+        }
+        Ok(())
+    }
+
+    fn write_column_width_and_style(
+        &mut self,
+        column: i32,
+        width: f64,
+        hidden: bool,
+        style: Option<i32>,
+    ) -> Result<(), String> {
         if !is_valid_column_number(column) {
             return Err(format!("Column number '{column}' is not valid."));
         }
