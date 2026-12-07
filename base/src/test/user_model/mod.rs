@@ -17,6 +17,7 @@ mod test_delete_row_column_formatting;
 mod test_delete_sheet_names;
 mod test_diff_queue;
 mod test_diff_writes;
+mod test_diffs_across_versions;
 mod test_duplicate_sheet;
 mod test_dynamic_arrays;
 mod test_evaluation;
