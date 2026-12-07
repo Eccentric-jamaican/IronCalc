@@ -964,7 +964,7 @@ pub(super) fn load_sheet<R: Read + std::io::Seek>(
                 if row == merged_cell.row && column == merged_cell.column {
                     continue;
                 }
-                if let Some(cell) = sheet_data.cell_mut(row, column) {
+                if let Some(cell) = sheet_data.cell_mut(row, column).as_deref_mut() {
                     *cell = Cell::EmptyCell {
                         s: cell.get_style(),
                     };

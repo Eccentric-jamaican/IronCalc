@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use bitcode::{Decode, Encode};
 
+use super::packed::CellMut;
 use super::prior::{Prior, PriorCells};
 use super::row::Row;
 use crate::constants::LAST_ROW;
@@ -116,7 +117,7 @@ impl SheetData {
     }
 
     /// The cell at a position, to be changed in place.
-    pub fn cell_mut(&mut self, row: i32, column: i32) -> Option<&mut Cell> {
+    pub fn cell_mut(&mut self, row: i32, column: i32) -> Option<CellMut<'_>> {
         self.note(row, column);
         self.row_mut(row)?.get_mut(column)
     }

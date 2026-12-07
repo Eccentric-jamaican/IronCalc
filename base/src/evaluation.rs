@@ -1656,7 +1656,7 @@ impl<'a> Model<'a> {
                 .map(|(row, column, _)| (row, column))
                 .collect();
             for (row, column) in computed {
-                match worksheet.cell_mut(row, column) {
+                match worksheet.cell_mut(row, column).as_deref_mut() {
                     Some(Cell::CellFormula { v, .. }) => *v = FormulaValue::Unevaluated,
                     Some(Cell::ArrayFormula { r, kind, v, .. }) => {
                         if matches!(kind, ArrayKind::Dynamic) {

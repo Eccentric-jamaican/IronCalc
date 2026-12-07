@@ -4,6 +4,7 @@ use crate::constants::{self, LAST_COLUMN, LAST_ROW};
 use crate::expressions::types::CellReferenceIndex;
 use crate::expressions::utils::{is_valid_column_number, is_valid_row};
 use crate::model::CellStructure;
+use crate::sheet_data::CellMut;
 use crate::{expressions::token::Error, types::*};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,7 +43,7 @@ impl Worksheet {
         self.sheet_data.cell(row, column)
     }
 
-    pub(crate) fn cell_mut(&mut self, row: i32, column: i32) -> Option<&mut Cell> {
+    pub(crate) fn cell_mut(&mut self, row: i32, column: i32) -> Option<CellMut<'_>> {
         self.sheet_data.cell_mut(row, column)
     }
 
@@ -219,13 +220,15 @@ impl Worksheet {
         column: i32,
         style_index: i32,
     ) -> Result<(), String> {
-        match self.cell_mut(row, column) {
-            Some(cell) => {
+        let styled = match self.cell_mut(row, column) {
+            Some(mut cell) => {
                 cell.set_style(style_index);
+                true
             }
-            None => {
-                self.cell_clear_contents_with_style(row, column, style_index)?;
-            }
+            None => false,
+        };
+        if !styled {
+            self.cell_clear_contents_with_style(row, column, style_index)?;
         }
         Ok(())
 

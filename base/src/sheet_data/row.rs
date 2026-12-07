@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 
+use super::packed::{CellMut, Slot};
 use crate::types::Cell;
 
 /// Rows this short are searched from the left; longer ones by bisection.
@@ -12,7 +13,7 @@ const LINEAR_SEARCH_LIMIT: usize = 8;
 #[derive(Debug, Clone)]
 pub(super) enum Row {
     /// Any cells, with their column, sorted by column.
-    Cells(Vec<(i32, Cell)>),
+    Cells(Vec<Slot>),
     /// Numbers in consecutive columns, the first of them in `first_column`.
     Numbers {
         first_column: i32,
@@ -47,22 +48,26 @@ impl Default for Row {
 
 /// Where the column is among the cells, or where it would go.
 #[inline]
-fn position(cells: &[(i32, Cell)], column: i32) -> Result<usize, usize> {
+fn position(cells: &[Slot], column: i32) -> Result<usize, usize> {
     if cells.len() <= LINEAR_SEARCH_LIMIT {
-        for (index, (c, _)) in cells.iter().enumerate() {
-            if *c >= column {
-                return if *c == column { Ok(index) } else { Err(index) };
+        for (index, slot) in cells.iter().enumerate() {
+            if slot.column >= column {
+                return if slot.column == column {
+                    Ok(index)
+                } else {
+                    Err(index)
+                };
             }
         }
         Err(cells.len())
     } else {
-        cells.binary_search_by_key(&column, |(c, _)| *c)
+        cells.binary_search_by_key(&column, |slot| slot.column)
     }
 }
 
 /// The cells of a row from some column on, in ascending order of column.
 pub(super) enum RowIter<'a> {
-    Cells(std::slice::Iter<'a, (i32, Cell)>),
+    Cells(std::slice::Iter<'a, Slot>),
     Numbers {
         /// The column of the next value, and where it is in the row.
         column: i32,
@@ -80,9 +85,7 @@ impl<'a> Iterator for RowIter<'a> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            RowIter::Cells(cells) => cells
-                .next()
-                .map(|(column, cell)| (*column, Cow::Borrowed(cell))),
+            RowIter::Cells(cells) => cells.next().map(|slot| (slot.column, slot.cell())),
             RowIter::Numbers {
                 column,
                 offset,
@@ -113,7 +116,7 @@ impl Row {
     pub(super) fn from_cells(cells: Vec<(i32, Cell)>) -> Row {
         let first_column = match cells.first() {
             Some((column, Cell::NumberCell { .. })) => *column,
-            _ => return Row::Cells(cells),
+            _ => return Row::packed(cells),
         };
         // The style most of them have, if most of them have one: the one
         // left standing when each is set against one that differs.
@@ -131,7 +134,7 @@ impl Row {
                     }
                     lead += if *s == style { 1 } else { -1 };
                 }
-                _ => return Row::Cells(cells),
+                _ => return Row::packed(cells),
             }
         }
         let other_styles = cells
@@ -150,6 +153,15 @@ impl Row {
         }
     }
 
+    fn packed(cells: Vec<(i32, Cell)>) -> Row {
+        let mut slots: Vec<Slot> = cells
+            .into_iter()
+            .map(|(column, cell)| Slot::new(column, cell))
+            .collect();
+        slots.shrink_to_fit();
+        Row::Cells(slots)
+    }
+
     /// The cells of the row with their column, each one made if need be.
     pub(super) fn to_cells(&self) -> Vec<(i32, Cell)> {
         self.iter()
@@ -159,9 +171,9 @@ impl Row {
 
     /// The cells of the row, to be changed: a row of numbers becomes a row of
     /// cells first.
-    fn cells_mut(&mut self) -> &mut Vec<(i32, Cell)> {
+    fn cells_mut(&mut self) -> &mut Vec<Slot> {
         if let Row::Numbers { .. } = self {
-            *self = Row::Cells(self.to_cells());
+            *self = Row::packed(self.to_cells());
         }
         match self {
             Row::Cells(cells) => cells,
@@ -172,12 +184,19 @@ impl Row {
 
     /// The cell at a column, to be changed in place. A row of numbers becomes
     /// a row of cells first, if the cell is there at all.
-    pub(super) fn get_mut(&mut self, column: i32) -> Option<&mut Cell> {
+    pub(super) fn get_mut(&mut self, column: i32) -> Option<CellMut<'_>> {
         // A row of numbers stays one if the cell is not there
-        self.get(column)?;
+        if let Row::Numbers {
+            first_column,
+            values,
+            ..
+        } = self
+        {
+            Row::offset(*first_column, values, column)?;
+        }
         let cells = self.cells_mut();
         let index = position(cells, column).ok()?;
-        Some(&mut cells[index].1)
+        Some(cells[index].edit())
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -203,7 +222,7 @@ impl Row {
         match self {
             Row::Cells(cells) => {
                 let index = position(cells, column).ok()?;
-                Some(Cow::Borrowed(&cells[index].1))
+                Some(cells[index].cell())
             }
             Row::Numbers {
                 first_column,
@@ -292,14 +311,14 @@ impl Row {
         }
         let cells = self.cells_mut();
         // Rows are mostly filled from left to right.
-        if cells.last().is_none_or(|(last, _)| *last < column) {
-            cells.push((column, cell));
+        if cells.last().is_none_or(|last| last.column < column) {
+            cells.push(Slot::new(column, cell));
             return None;
         }
         match position(cells, column) {
-            Ok(index) => Some(std::mem::replace(&mut cells[index].1, cell)),
+            Ok(index) => Some(cells[index].replace(cell)),
             Err(index) => {
-                cells.insert(index, (column, cell));
+                cells.insert(index, Slot::new(column, cell));
                 None
             }
         }
@@ -323,7 +342,7 @@ impl Row {
         }
         let cells = self.cells_mut();
         let index = position(cells, column).ok()?;
-        Some(cells.remove(index).1)
+        Some(cells.remove(index).into_cell())
     }
 }
 

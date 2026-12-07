@@ -656,7 +656,7 @@ impl Model<'_> {
             if !survives {
                 continue;
             }
-            if let Some(cell) = worksheet.cell_mut(row, column) {
+            if let Some(cell) = worksheet.cell_mut(row, column).as_deref_mut() {
                 let before = cell.clone();
                 if let Cell::ArrayFormula { r, v, .. } = cell {
                     *r = (1, 1);
@@ -779,7 +779,8 @@ impl Model<'_> {
         let static_result = run_static_analysis_on_node(&node);
         let index = self.shared_formula_index(sheet, node, static_result)?;
         let worksheet = self.workbook.worksheet_mut(sheet)?;
-        let Some(cell) = worksheet.cell_mut(row, column) else {
+        let mut held = worksheet.cell_mut(row, column);
+        let Some(cell) = held.as_deref_mut() else {
             return Ok(false);
         };
         let replaced = match cell {
@@ -840,7 +841,9 @@ impl Model<'_> {
             let moved = shift.place((sheet, anchor.0, anchor.1));
             match moved {
                 Some((_, anchor_row, anchor_column)) if (anchor_row, anchor_column) != anchor => {
-                    if let Some(Cell::SpillCell { a, .. }) = worksheet.cell_mut(row, column) {
+                    if let Some(Cell::SpillCell { a, .. }) =
+                        worksheet.cell_mut(row, column).as_deref_mut()
+                    {
                         *a = (anchor_row, anchor_column);
                     }
                 }

@@ -372,7 +372,7 @@ mod tests {
         model._set("B1", "=A1*2");
         model.evaluate();
         let ws = model.workbook.worksheet_mut(0).unwrap();
-        if let Some(Cell::CellFormula { v, .. }) = ws.cell_mut(1, 2) {
+        if let Some(Cell::CellFormula { v, .. }) = ws.cell_mut(1, 2).as_deref_mut() {
             *v = FormulaValue::Number(11.0);
         }
         let found = violations(&mut model);
@@ -386,7 +386,7 @@ mod tests {
         model._set("A1", "=SEQUENCE(3)");
         model.evaluate();
         let ws = model.workbook.worksheet_mut(0).unwrap();
-        if let Some(Cell::SpillCell { v, .. }) = ws.cell_mut(2, 1) {
+        if let Some(Cell::SpillCell { v, .. }) = ws.cell_mut(2, 1).as_deref_mut() {
             *v = SpillValue::Number(99.0);
         }
         let found = violations(&mut model);

@@ -1143,6 +1143,7 @@ impl<'a> Model<'a> {
                     };
                     *self.workbook.worksheets[sheet as usize]
                         .cell_mut(row, column)
+                        .as_deref_mut()
                         .ok_or("expected a cell")? = Cell::CellFormula {
                         f: formula,
                         s,
@@ -1239,11 +1240,15 @@ impl<'a> Model<'a> {
         // write into it rather than build a cell to replace it. This runs once
         // for every formula of every evaluation.
         let worksheet = &mut self.workbook.worksheets[sheet as usize];
-        match (worksheet.cell_mut(row, column), original_range) {
+        let unwritten = match (
+            worksheet.cell_mut(row, column).as_deref_mut(),
+            original_range,
+        ) {
             (Some(Cell::CellFormula { f, s: style, v }), None) => {
                 *f = formula;
                 *style = s;
                 *v = formula_value;
+                None
             }
             (
                 Some(Cell::ArrayFormula {
@@ -1264,34 +1269,36 @@ impl<'a> Model<'a> {
                     (ArrayKind::Cse, area)
                 };
                 *v = formula_value;
+                None
             }
             // Not expected: the cell is not the formula cell it was when its
             // formula started to run. Replace whatever is there.
-            (_, original_range) => {
-                let new_cell = match original_range {
-                    Some((is_dynamic, area)) => {
-                        let (kind, r) = if is_dynamic {
-                            (ArrayKind::Dynamic, (1, 1))
-                        } else {
-                            (ArrayKind::Cse, area)
-                        };
-                        Cell::ArrayFormula {
-                            f: formula,
-                            s,
-                            r,
-                            kind,
-                            v: formula_value,
-                        }
-                    }
-                    None => Cell::CellFormula {
+            (_, original_range) => Some((formula_value, original_range)),
+        };
+        if let Some((formula_value, original_range)) = unwritten {
+            let new_cell = match original_range {
+                Some((is_dynamic, area)) => {
+                    let (kind, r) = if is_dynamic {
+                        (ArrayKind::Dynamic, (1, 1))
+                    } else {
+                        (ArrayKind::Cse, area)
+                    };
+                    Cell::ArrayFormula {
                         f: formula,
                         s,
+                        r,
+                        kind,
                         v: formula_value,
-                    },
-                };
-                worksheet.update_cell(row, column, new_cell)?;
-                self.note_cells_written(sheet, row, column);
-            }
+                    }
+                }
+                None => Cell::CellFormula {
+                    f: formula,
+                    s,
+                    v: formula_value,
+                },
+            };
+            self.workbook.worksheets[sheet as usize].update_cell(row, column, new_cell)?;
+            self.note_cells_written(sheet, row, column);
         }
         Ok(())
     }
@@ -3567,7 +3574,7 @@ impl<'a> Model<'a> {
         for (row, column, f, s, width, height) in anchors {
             let ws = self.workbook.worksheet_mut(sheet)?;
             // Reset the anchor cell to DynamicFormula with r = (1, 1)
-            if let Some(cell) = ws.cell_mut(row, column) {
+            if let Some(cell) = ws.cell_mut(row, column).as_deref_mut() {
                 *cell = Cell::ArrayFormula {
                     f,
                     s,
