@@ -40,6 +40,7 @@ use crate::{
 use crate::evaluation::{
     circular_reference, key, CellKey, Evaluation, FormulaCell, RunningName, Seen,
 };
+use crate::sheet_data::PriorCells;
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -3607,6 +3608,31 @@ impl<'a> Model<'a> {
             .map(|c| self.workbook.styles.get_style(c.get_style()))
             .transpose();
         style
+    }
+
+    /// Starts keeping, on every sheet, what each cell holds before it is
+    /// next written, by an edit or by an evaluation, until
+    /// [Model::take_prior_cells]. Comparing what was kept with what the cells
+    /// hold then tells which cells changed, with no copy of the workbook.
+    pub fn keep_prior_cells(&mut self) {
+        for worksheet in &mut self.workbook.worksheets {
+            worksheet.sheet_data.keep_prior_cells();
+        }
+    }
+
+    /// What each sheet kept since [Model::keep_prior_cells], by sheet id, in
+    /// the order of the sheets, and stops keeping it. A sheet that was not
+    /// keeping prior cells, such as one added or brought back since, is not
+    /// listed: all of its cells are new.
+    pub fn take_prior_cells(&mut self) -> Vec<(u32, PriorCells)> {
+        self.workbook
+            .worksheets
+            .iter_mut()
+            .filter_map(|worksheet| {
+                let kept = worksheet.sheet_data.take_prior_cells()?;
+                Some((worksheet.sheet_id, kept))
+            })
+            .collect()
     }
 
     /// Returns an internal binary representation of the workbook

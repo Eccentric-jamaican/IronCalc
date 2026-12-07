@@ -20,6 +20,7 @@ use crate::{
     },
 };
 
+use crate::sheet_data::PriorCells;
 use crate::structural::names_a_sheet;
 use crate::user_model::history::{
     ColumnData, Diff, DiffList, DiffType, History, QueueDiffs, RowData, SavedText,
@@ -450,6 +451,16 @@ impl<'a> UserModel<'a> {
         target: &CellReferenceIndex,
     ) -> Result<String, String> {
         self.model.extend_copied_value(value, source, target)
+    }
+
+    /// See [Model::keep_prior_cells].
+    pub fn keep_prior_cells(&mut self) {
+        self.model.keep_prior_cells();
+    }
+
+    /// See [Model::take_prior_cells].
+    pub fn take_prior_cells(&mut self) -> Vec<(u32, PriorCells)> {
+        self.model.take_prior_cells()
     }
 
     /// Forgets every change that could be undone or redone. A server that

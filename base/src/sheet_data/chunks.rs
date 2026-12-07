@@ -5,6 +5,7 @@ use std::borrow::Cow;
 
 use bitcode::{Decode, Encode};
 
+use super::prior::{Prior, PriorCells};
 use super::row::Row;
 use crate::constants::LAST_ROW;
 use crate::types::Cell;
@@ -29,6 +30,7 @@ pub struct SheetData {
     chunks: Vec<Option<Box<Chunk>>>,
     /// How many rows exist.
     row_count: usize,
+    prior: Prior,
 }
 
 #[derive(Encode, Decode, Debug, Clone)]
@@ -115,16 +117,20 @@ impl SheetData {
 
     /// The cell at a position, to be changed in place.
     pub fn cell_mut(&mut self, row: i32, column: i32) -> Option<&mut Cell> {
+        self.note(row, column);
         self.row_mut(row)?.get_mut(column)
     }
 
     /// Puts a cell at a position and returns the one that was there.
     pub fn set_cell(&mut self, row: i32, column: i32, cell: Cell) -> Option<Cell> {
+        locate(row)?;
+        self.note(row, column);
         self.row_or_insert(row)?.insert(column, cell)
     }
 
     /// Removes the cell at a position and returns it.
     pub fn remove_cell(&mut self, row: i32, column: i32) -> Option<Cell> {
+        self.note(row, column);
         let row_data = self.row_mut(row)?;
         let cell = row_data.remove(column)?;
         if row_data.is_empty() {
@@ -214,6 +220,7 @@ impl SheetData {
         let Some((chunk_index, index)) = locate(row) else {
             return;
         };
+        self.note_row(row);
         let Some(Some(chunk)) = self.chunks.get_mut(chunk_index) else {
             return;
         };
@@ -252,6 +259,7 @@ impl SheetData {
     /// them. A row pushed past the last row is dropped. The cells move as they
     /// are; nothing in them changes.
     pub fn shift_rows(&mut self, at: i32, delta: i32) {
+        self.note_moved();
         let rows: Vec<i32> = self.rows().into_iter().filter(|row| *row >= at).collect();
         if delta > 0 {
             for row in rows.into_iter().rev() {
@@ -274,6 +282,7 @@ impl SheetData {
     /// Moves every cell from column `at` on by `delta` columns, as
     /// `shift_rows` does with rows.
     pub fn shift_columns(&mut self, at: i32, delta: i32) {
+        self.note_moved();
         for row in self.rows() {
             let Some(cells) = self.row(row) else {
                 continue;
@@ -306,9 +315,9 @@ impl SheetData {
     /// Replaces the cells of a row. The row exists afterwards, even with no
     /// cells. If a column is given twice the last one stays.
     pub fn set_row(&mut self, row: i32, cells: impl IntoIterator<Item = (i32, Cell)>) {
-        let Some(row_data) = self.row_or_insert(row) else {
+        if locate(row).is_none() {
             return;
-        };
+        }
         // Collected at its exact size: a row grown cell by cell from empty
         // starts with room for four, and a sheet with a million short rows
         // paid for that four times over.
@@ -328,8 +337,55 @@ impl SheetData {
                 }
             });
         }
+        if self.prior.0.is_some() {
+            self.note_row(row);
+            for (column, _) in &cells {
+                self.note(row, *column);
+            }
+        }
         cells.shrink_to_fit();
+        let Some(row_data) = self.row_or_insert(row) else {
+            return;
+        };
         *row_data = Row::from_cells(cells);
+    }
+
+    pub fn keep_prior_cells(&mut self) {
+        self.prior = Prior(Some(Box::default()));
+    }
+
+    pub fn take_prior_cells(&mut self) -> Option<PriorCells> {
+        self.prior.0.take().map(|kept| *kept)
+    }
+
+    #[inline]
+    fn note(&mut self, row: i32, column: i32) {
+        let Some(kept) = self.prior.0.as_deref() else {
+            return;
+        };
+        if kept.moved || kept.cells.contains_key(&(row, column)) {
+            return;
+        }
+        let held = self.cell(row, column).map(Cow::into_owned);
+        if let Some(kept) = self.prior.0.as_deref_mut() {
+            kept.cells.insert((row, column), held);
+        }
+    }
+
+    fn note_row(&mut self, row: i32) {
+        if self.prior.0.is_none() {
+            return;
+        }
+        for column in self.columns_in_row(row) {
+            self.note(row, column);
+        }
+    }
+
+    fn note_moved(&mut self) {
+        if let Some(kept) = self.prior.0.as_deref_mut() {
+            kept.moved = true;
+            kept.cells = Default::default();
+        }
     }
 }
 

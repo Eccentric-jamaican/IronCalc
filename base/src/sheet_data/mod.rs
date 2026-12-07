@@ -37,9 +37,11 @@
 //! large sheet cost more than running the formulas.
 
 mod chunks;
+mod prior;
 mod row;
 mod saved;
 #[cfg(test)]
 mod test;
 
 pub use chunks::SheetData;
+pub use prior::PriorCells;
