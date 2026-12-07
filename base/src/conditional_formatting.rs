@@ -1124,6 +1124,19 @@ impl<'a> Model<'a> {
 
     // -----------------------------------------------------------------------
 
+    /// The cells of `sheet` that a conditional format matched at the last
+    /// evaluation, as `(row, column)` sorted by row and then column.
+    pub fn conditional_cells(&self, sheet: u32) -> Vec<(i32, i32)> {
+        let mut cells: Vec<(i32, i32)> = self
+            .cf_cache
+            .keys()
+            .filter(|(at_sheet, _, _)| *at_sheet == sheet)
+            .map(|(_, row, column)| (*row, *column))
+            .collect();
+        cells.sort_unstable();
+        cells
+    }
+
     /// Returns the extended cell style for (`sheet`, `row`, `column`), including
     /// any conditional-formatting overlay computed by the last evaluate() call.
     pub fn get_extended_style_for_cell(
