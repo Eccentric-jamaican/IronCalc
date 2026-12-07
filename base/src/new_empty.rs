@@ -25,6 +25,7 @@ use crate::{
 
 use crate::evaluation::{CellKey, KeptSheet, SheetShift};
 use crate::expressions::types::CellReferenceIndex;
+use crate::string_index::StringIndex;
 use crate::tz::Tz;
 
 pub const APPLICATION: &str = "IronCalc Sheets";
@@ -870,7 +871,7 @@ impl<'a> Model<'a> {
 
         let mut model = Model {
             workbook,
-            shared_strings: HashMap::new(),
+            shared_strings: StringIndex::default(),
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             parsed_defined_names: HashMap::new(),

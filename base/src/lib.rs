@@ -60,6 +60,7 @@ pub mod links;
 mod merged_cells;
 mod model;
 mod shared_work;
+mod string_index;
 mod structural;
 mod styles;
 mod tz;

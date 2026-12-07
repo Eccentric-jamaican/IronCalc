@@ -41,6 +41,7 @@ use crate::evaluation::{
     circular_reference, key, CellKey, Evaluation, FormulaCell, RunningName, Seen,
 };
 use crate::sheet_data::PriorCells;
+use crate::string_index::StringIndex;
 use crate::{cf_types::CfCellResult, tz::Tz};
 
 #[cfg(any(test, feature = "mock_time"))]
@@ -207,8 +208,7 @@ pub struct Model<'a> {
     pub parsed_formulas: Vec<Vec<(Arc<Node>, StaticResult)>>,
     /// A list of parsed defined names
     pub(crate) parsed_defined_names: HashMap<(Option<u32>, String), ParsedDefinedName>,
-    /// An optimization to lookup strings faster
-    pub(crate) shared_strings: HashMap<String, usize>,
+    pub(crate) shared_strings: StringIndex,
     /// An instance of the parser
     pub(crate) parser: Parser<'a>,
     /// The locale of the model
@@ -1936,10 +1936,7 @@ impl<'a> Model<'a> {
             locale,
             language,
         );
-        let mut shared_strings = HashMap::new();
-        for (index, s) in workbook.shared_strings.iter().enumerate() {
-            shared_strings.insert(s.to_string(), index);
-        }
+        let shared_strings = StringIndex::new(&workbook.shared_strings);
 
         let mut model = Model {
             workbook,
@@ -2969,19 +2966,23 @@ impl<'a> Model<'a> {
         value: &str,
         style: i32,
     ) -> Result<(), String> {
-        match self.shared_strings.get(value) {
+        match self
+            .shared_strings
+            .get(&self.workbook.shared_strings, value)
+        {
             Some(string_index) => {
                 self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
                     row,
                     column,
-                    *string_index as i32,
+                    string_index as i32,
                     style,
                 )?;
             }
             None => {
                 let string_index = self.workbook.shared_strings.len();
                 self.workbook.shared_strings.push(value.to_string());
-                self.shared_strings.insert(value.to_string(), string_index);
+                self.shared_strings
+                    .insert(&self.workbook.shared_strings, string_index);
                 self.workbook.worksheet_mut(sheet)?.set_cell_with_string(
                     row,
                     column,
