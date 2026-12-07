@@ -430,6 +430,9 @@ impl Worksheet {
             return Err(format!("Can not set a negative height: {height}"));
         }
         let hidden = self.is_row_hidden(row)?;
+        if height == constants::DEFAULT_ROW_HEIGHT && !hidden {
+            self.rows.retain(|r| r.r != row || r.custom_format);
+        }
         let rows = &mut self.rows;
         for r in rows.iter_mut() {
             if r.r == row {
@@ -437,6 +440,9 @@ impl Worksheet {
                 r.custom_height = true;
                 return Ok(());
             }
+        }
+        if height == constants::DEFAULT_ROW_HEIGHT && !hidden {
+            return Ok(());
         }
         rows.push(Row {
             height: height / constants::ROW_HEIGHT_FACTOR,
