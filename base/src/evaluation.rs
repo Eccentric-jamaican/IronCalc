@@ -318,8 +318,73 @@ impl AreaIndex {
 
 #[derive(Default, Debug, Clone)]
 pub(crate) struct Reads {
-    cells: Vec<CellKey>,
-    areas: Vec<Area>,
+    cells: Box<[CellKey]>,
+    areas: Box<[Area]>,
+}
+
+fn pushed<T: Copy>(list: &mut Box<[T]>, item: T) {
+    let mut grown = Vec::with_capacity(list.len() + 1);
+    grown.extend_from_slice(list);
+    grown.push(item);
+    *list = grown.into_boxed_slice();
+}
+
+#[derive(Debug, Clone)]
+enum Readers {
+    One(CellKey),
+    Many(HashSet<CellKey, KeyBuild>),
+}
+
+impl Readers {
+    fn insert(&mut self, formula: CellKey) {
+        match self {
+            Readers::One(first) if *first == formula => {}
+            Readers::One(first) => {
+                let mut all = HashSet::default();
+                all.insert(*first);
+                all.insert(formula);
+                *self = Readers::Many(all);
+            }
+            Readers::Many(all) => {
+                all.insert(formula);
+            }
+        }
+    }
+
+    fn remove(&mut self, formula: CellKey) -> bool {
+        match self {
+            Readers::One(first) => *first == formula,
+            Readers::Many(all) => {
+                all.remove(&formula);
+                all.is_empty()
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = CellKey> + '_ {
+        let (one, many) = match self {
+            Readers::One(first) => (Some(*first), None),
+            Readers::Many(all) => (None, Some(all.iter().copied())),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+}
+
+fn add_reader<K: std::hash::Hash + Eq>(
+    readers: &mut HashMap<K, Readers, KeyBuild>,
+    read: K,
+    formula: CellKey,
+) -> bool {
+    match readers.entry(read) {
+        std::collections::hash_map::Entry::Occupied(mut held) => {
+            held.get_mut().insert(formula);
+            false
+        }
+        std::collections::hash_map::Entry::Vacant(free) => {
+            free.insert(Readers::One(formula));
+            true
+        }
+    }
 }
 
 impl Reads {
@@ -388,8 +453,8 @@ pub(crate) struct Dependencies {
     /// is a full one.
     pub(crate) complete: bool,
     reads: HashMap<CellKey, Reads, KeyBuild>,
-    cell_readers: HashMap<CellKey, HashSet<CellKey, KeyBuild>, KeyBuild>,
-    area_readers: HashMap<Area, HashSet<CellKey, KeyBuild>, KeyBuild>,
+    cell_readers: HashMap<CellKey, Readers, KeyBuild>,
+    area_readers: HashMap<Area, Readers, KeyBuild>,
     /// Where the keys of `area_readers` lie.
     index: AreaIndex,
     /// The area each array anchor occupied when it last ran, its own cell
@@ -417,16 +482,14 @@ impl Dependencies {
         let reads = self.reads.remove(&formula)?;
         for cell in &reads.cells {
             if let Some(readers) = self.cell_readers.get_mut(cell) {
-                readers.remove(&formula);
-                if readers.is_empty() {
+                if readers.remove(formula) {
                     self.cell_readers.remove(cell);
                 }
             }
         }
         for area in &reads.areas {
             if let Some(readers) = self.area_readers.get_mut(area) {
-                readers.remove(&formula);
-                if readers.is_empty() {
+                if readers.remove(formula) {
                     self.area_readers.remove(area);
                     self.index.remove(*area);
                 }
@@ -440,8 +503,20 @@ impl Dependencies {
         if reads.areas.iter().any(|area| area.contains(cell)) || reads.cells.contains(&cell) {
             return;
         }
-        reads.cells.push(cell);
-        self.cell_readers.entry(cell).or_default().insert(formula);
+        pushed(&mut reads.cells, cell);
+        add_reader(&mut self.cell_readers, cell, formula);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sets_of_readers(&self) -> (usize, usize) {
+        let sets = |all: &mut dyn Iterator<Item = &Readers>| {
+            all.filter(|readers| matches!(readers, Readers::Many(_)))
+                .count()
+        };
+        (
+            sets(&mut self.cell_readers.values()),
+            sets(&mut self.area_readers.values()),
+        )
     }
 
     /// How many cells `formula` has on record one by one, outside the areas
@@ -458,12 +533,10 @@ impl Dependencies {
         if reads.areas.contains(&area) {
             return;
         }
-        reads.areas.push(area);
-        let readers = self.area_readers.entry(area).or_insert_with(|| {
+        pushed(&mut reads.areas, area);
+        if add_reader(&mut self.area_readers, area, formula) {
             self.index.insert(area);
-            HashSet::default()
-        });
-        readers.insert(formula);
+        }
     }
 
     /// Moves the record with the cells a shift moved, so that it stays true
@@ -480,10 +553,11 @@ impl Dependencies {
                 continue;
             };
             let mut changed = false;
-            let mut kept = Reads::default();
+            let mut cells = Vec::with_capacity(reads.cells.len());
+            let mut areas: Vec<Area> = Vec::with_capacity(reads.areas.len());
             for cell in reads.cells {
                 match shift.place(cell) {
-                    Some(cell) => kept.cells.push(cell),
+                    Some(cell) => cells.push(cell),
                     None => changed = true,
                 }
             }
@@ -499,22 +573,24 @@ impl Dependencies {
                         continue;
                     }
                 };
-                if !kept.areas.contains(&area) {
-                    kept.areas.push(area);
+                if !areas.contains(&area) {
+                    areas.push(area);
                 }
             }
             if changed {
                 dirty.push(moved);
             }
+            let kept = Reads {
+                cells: cells.into_boxed_slice(),
+                areas: areas.into_boxed_slice(),
+            };
             for cell in &kept.cells {
-                self.cell_readers.entry(*cell).or_default().insert(moved);
+                add_reader(&mut self.cell_readers, *cell, moved);
             }
             for area in &kept.areas {
-                let readers = self.area_readers.entry(*area).or_insert_with(|| {
+                if add_reader(&mut self.area_readers, *area, moved) {
                     self.index.insert(*area);
-                    HashSet::default()
-                });
-                readers.insert(moved);
+                }
             }
             self.reads.insert(moved, kept);
         }
@@ -599,7 +675,7 @@ impl Dependencies {
         if area.size() <= self.cell_readers.len().max(self.area_readers.len()) as i64 {
             for cell in area.cells() {
                 if let Some(by_cell) = self.cell_readers.get(&cell) {
-                    readers.extend(by_cell);
+                    readers.extend(by_cell.iter());
                 }
                 self.index.meeting_cell(cell, &mut |read| {
                     met.insert(*read);
@@ -608,14 +684,14 @@ impl Dependencies {
         } else {
             for (cell, by_cell) in &self.cell_readers {
                 if area.contains(*cell) {
-                    readers.extend(by_cell);
+                    readers.extend(by_cell.iter());
                 }
             }
             met.extend(self.area_readers.keys().filter(|read| read.meets(&area)));
         }
         for read in &met {
             if let Some(by_area) = self.area_readers.get(read) {
-                readers.extend(by_area);
+                readers.extend(by_area.iter());
             }
         }
         readers
@@ -2287,8 +2363,8 @@ impl<'a> Model<'a> {
         let Some(before) = self.evaluation.read_before.get(&formula) else {
             return false;
         };
-        let cells = before.cells.clone();
-        let areas = before.areas.clone();
+        let cells = before.cells.to_vec();
+        let areas = before.areas.to_vec();
         self.turns_move(turn, cells, areas)
     }
 
