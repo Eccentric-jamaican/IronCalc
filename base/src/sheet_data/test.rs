@@ -401,3 +401,93 @@ fn equality_is_about_cells_not_about_chunks() {
     b.set_cell(1, 2, number(1.0));
     assert_ne!(a, b);
 }
+
+fn kept(data: &mut SheetData) -> Vec<((i32, i32), Option<Cell>)> {
+    let mut cells: Vec<_> = data.take_prior_cells().unwrap().cells.into_iter().collect();
+    cells.sort_by_key(|(at, _)| *at);
+    cells
+}
+
+#[test]
+fn prior_cells_hold_what_each_written_cell_held_before_its_first_write() {
+    let mut data = SheetData::new();
+    data.set_cell(1, 1, number(1.0));
+    data.set_cell(1, 2, number(2.0));
+    data.set_cell(3, 1, number(3.0));
+    data.set_row(4, vec![(1, number(4.0)), (2, number(5.0))]);
+    assert!(data.take_prior_cells().is_none());
+    data.keep_prior_cells();
+    data.set_cell(1, 1, number(10.0));
+    data.set_cell(1, 1, number(11.0));
+    *data.cell_mut(1, 2).unwrap() = number(20.0);
+    data.set_cell(2, 5, number(30.0));
+    data.remove_cell(3, 1);
+    data.set_row(4, vec![(2, number(50.0)), (3, number(60.0))]);
+    assert_eq!(
+        kept(&mut data),
+        vec![
+            ((1, 1), Some(number(1.0))),
+            ((1, 2), Some(number(2.0))),
+            ((2, 5), None),
+            ((3, 1), Some(number(3.0))),
+            ((4, 1), Some(number(4.0))),
+            ((4, 2), Some(number(5.0))),
+            ((4, 3), None),
+        ]
+    );
+    assert!(data.take_prior_cells().is_none());
+    data.set_cell(1, 1, number(12.0));
+    assert!(data.take_prior_cells().is_none());
+}
+
+#[test]
+fn removing_a_row_keeps_every_cell_it_held() {
+    let mut data = SheetData::new();
+    data.set_row(7, vec![(1, number(1.0)), (4, number(4.0))]);
+    data.keep_prior_cells();
+    data.remove_row(7);
+    assert_eq!(
+        kept(&mut data),
+        vec![((7, 1), Some(number(1.0))), ((7, 4), Some(number(4.0)))]
+    );
+}
+
+#[test]
+fn moving_rows_or_columns_marks_the_prior_cells_moved() {
+    let shifts: [fn(&mut SheetData, i32, i32); 2] =
+        [SheetData::shift_rows, SheetData::shift_columns];
+    for shift in shifts {
+        let mut data = SheetData::new();
+        data.set_cell(2, 2, number(1.0));
+        data.keep_prior_cells();
+        data.set_cell(1, 1, number(5.0));
+        shift(&mut data, 1, 1);
+        data.set_cell(9, 9, number(9.0));
+        let prior = data.take_prior_cells().unwrap();
+        assert!(prior.moved);
+        assert!(prior.cells.is_empty());
+    }
+}
+
+#[test]
+fn a_copy_keeps_no_prior_cells_and_the_saved_bytes_stay_as_they_were() {
+    let mut data = SheetData::new();
+    data.set_cell(1, 1, number(1.5));
+    data.set_cell(2, 3, Cell::SharedString { si: 0, s: 1 });
+    data.set_row(5, vec![]);
+    let mut saved: Vec<u8> = vec![1, 1, 255, 4, 0, 4, 38];
+    saved.extend([0; 127]);
+    saved.extend([
+        10, 3, 4, 1, 3, 66, 0, 0, 0, 0, 0, 0, 0, 248, 63, 4, 0, 4, 0, 4, 1, 6, 3, 6, 3,
+    ]);
+    assert_eq!(bitcode::encode(&data), saved);
+    data.keep_prior_cells();
+    data.set_cell(9, 9, number(9.0));
+    data.remove_cell(9, 9);
+    assert_eq!(bitcode::encode(&data), saved);
+    let mut copy = data.clone();
+    assert!(copy.take_prior_cells().is_none());
+    let mut decoded: SheetData = bitcode::decode(&saved).unwrap();
+    assert!(decoded.take_prior_cells().is_none());
+    assert_eq!(decoded, data);
+}

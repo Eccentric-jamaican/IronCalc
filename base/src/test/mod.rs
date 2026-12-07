@@ -155,6 +155,7 @@ mod test_mod_quotient;
 mod test_networkdays;
 mod test_now;
 mod test_percentage;
+mod test_prior_cells;
 mod test_range_evaluation;
 mod test_scalar_functions_over_arrays;
 mod test_set_functions_error_handling;
