@@ -3220,12 +3220,31 @@ impl<'a> Model<'a> {
     /// that copies cells by their input, to fill or sort, uses this so text
     /// stays text.
     pub fn get_cell_input(&self, sheet: u32, row: i32, column: i32) -> Result<String, String> {
-        let content = self.get_localized_cell_content(sheet, row, column)?;
         let worksheet = self.workbook.worksheet(sheet)?;
         let Some(cell) = worksheet.cell(row, column) else {
-            return Ok(content);
+            return Ok(String::new());
         };
-        let unquoted_text = matches!(cell.as_ref(), Cell::SharedString { .. })
+        let at = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row,
+            column,
+        };
+        self.input_of(sheet, &cell, &at, None)
+    }
+
+    /// The input `cell` gives at `at` on sheet `sheet`, as `get_cell_input`
+    /// gives it for the cell in place, whether or not the sheet holds that
+    /// cell there now. A formula cell reads `formula` when one is given,
+    /// and otherwise the formula of `sheet` it names.
+    pub fn input_of(
+        &self,
+        sheet: u32,
+        cell: &Cell,
+        at: &CellReferenceRC,
+        formula: Option<&Node>,
+    ) -> Result<String, String> {
+        let content = self.content_of(sheet, cell, at, formula)?;
+        let unquoted_text = matches!(cell, Cell::SharedString { .. })
             && !self.workbook.styles.style_is_quote_prefix(cell.get_style());
         if unquoted_text && (content.starts_with('\'') || !self.types_as_text(&content)) {
             return Ok(format!("'{content}"));
@@ -3269,17 +3288,30 @@ impl<'a> Model<'a> {
             Some(c) => c,
             None => return Ok("".to_string()),
         };
+        let at = CellReferenceRC {
+            sheet: worksheet.get_name(),
+            row,
+            column,
+        };
+        self.content_of(sheet, &cell, &at, None)
+    }
+
+    fn content_of(
+        &self,
+        sheet: u32,
+        cell: &Cell,
+        at: &CellReferenceRC,
+        formula: Option<&Node>,
+    ) -> Result<String, String> {
         match cell.get_formula() {
             Some(formula_index) => {
-                let formula = &self.parsed_formulas[sheet as usize][formula_index as usize].0;
-                let cell_ref = CellReferenceRC {
-                    sheet: worksheet.get_name(),
-                    row,
-                    column,
+                let formula = match formula {
+                    Some(formula) => formula,
+                    None => &self.parsed_formulas[sheet as usize][formula_index as usize].0,
                 };
                 Ok(format!(
                     "={}",
-                    to_localized_string(formula, &cell_ref, self.locale, self.language)
+                    to_localized_string(formula, at, self.locale, self.language)
                 ))
             }
             None => {
