@@ -491,3 +491,201 @@ fn a_copy_keeps_no_prior_cells_and_the_saved_bytes_stay_as_they_were() {
     assert!(decoded.take_prior_cells().is_none());
     assert_eq!(decoded, data);
 }
+
+const EVERY_KIND_SAVED_HEAD: &str = "0203ffff040004000402";
+
+const EVERY_KIND_SAVED_ZEROS: usize = 249;
+
+const EVERY_KIND_SAVED_TAIL: &str = concat!(
+    "010000000000101004000102030405060708090a0b0c0d0e0f100205080b0e1114171a1d20232629",
+    "2c2f10325455556677771032545555667777040202030403030000000000000002c0000000000000",
+    "02c00404043304050504070704060604047946a4050403074e1b79044e1b790400009c7500883ce4",
+    "377e9c7500883ce4377e0505776f726473776f726473440909536865657431214131536865657431",
+    "21413104046e6f6e656e6f6e65040276760402dcdc040832040677054a0000000000000000104000",
+    "0000000000104004050ee4e4040aff04090b00c9c903000000000000001640000000000000164005",
+    "057370696c747370696c74000601010602",
+);
+
+const EVERY_KIND_JSON: &str = concat!(
+    "[[1,[[1,{\"EmptyCell\":{\"s\":2}}],[2,{\"BooleanCell\":{\"v\":true,\"s\":3}}],[3",
+    ",{\"NumberCell\":{\"v\":-2.25,\"s\":4}}],[4,{\"ErrorCell\":{\"ei\":\"DIV\",\"s\":5}}",
+    "],[5,{\"SharedString\":{\"si\":7,\"s\":6}}],[6,{\"CellFormula\":{\"f\":1,\"s\":7,\"",
+    "v\":\"Unevaluated\"}}],[7,{\"CellFormula\":{\"f\":2,\"s\":8,\"v\":{\"Boolean\":fals",
+    "e}}}],[8,{\"CellFormula\":{\"f\":3,\"s\":9,\"v\":{\"Number\":1e+300}}}],[9,{\"Cel",
+    "lFormula\":{\"f\":4,\"s\":10,\"v\":{\"Text\":\"words\"}}}],[10,{\"CellFormula\":{\"f",
+    "\":5,\"s\":11,\"v\":{\"Error\":{\"ei\":\"NA\",\"d\":{\"o\":\"Sheet1!A1\",\"m\":\"none\"}}}}",
+    "}],[11,{\"ArrayFormula\":{\"f\":6,\"s\":12,\"r\":[2,3],\"kind\":\"Dynamic\",\"v\":{\"",
+    "Number\":4.0}}}],[12,{\"ArrayFormula\":{\"f\":7,\"s\":13,\"r\":[1,1],\"kind\":\"Cs",
+    "e\",\"v\":\"Unevaluated\"}}],[13,{\"SpillCell\":{\"s\":14,\"a\":[1,11],\"v\":{\"Numb",
+    "er\":5.5}}}],[14,{\"SpillCell\":{\"s\":15,\"a\":[1,11],\"v\":{\"Text\":\"spilt\"}}}",
+    "],[15,{\"SpillCell\":{\"s\":16,\"a\":[1,11],\"v\":{\"Boolean\":true}}}],[16,{\"Sp",
+    "illCell\":{\"s\":17,\"a\":[1,11],\"v\":{\"Error\":\"REF\"}}}]]],[2000,[[2,{\"Empty",
+    "Cell\":{\"s\":2}}],[5,{\"BooleanCell\":{\"v\":true,\"s\":3}}],[8,{\"NumberCell\":",
+    "{\"v\":-2.25,\"s\":4}}],[11,{\"ErrorCell\":{\"ei\":\"DIV\",\"s\":5}}],[14,{\"Shared",
+    "String\":{\"si\":7,\"s\":6}}],[17,{\"CellFormula\":{\"f\":1,\"s\":7,\"v\":\"Unevalua",
+    "ted\"}}],[20,{\"CellFormula\":{\"f\":2,\"s\":8,\"v\":{\"Boolean\":false}}}],[23,{",
+    "\"CellFormula\":{\"f\":3,\"s\":9,\"v\":{\"Number\":1e+300}}}],[26,{\"CellFormula\"",
+    ":{\"f\":4,\"s\":10,\"v\":{\"Text\":\"words\"}}}],[29,{\"CellFormula\":{\"f\":5,\"s\":1",
+    "1,\"v\":{\"Error\":{\"ei\":\"NA\",\"d\":{\"o\":\"Sheet1!A1\",\"m\":\"none\"}}}}}],[32,{\"",
+    "ArrayFormula\":{\"f\":6,\"s\":12,\"r\":[2,3],\"kind\":\"Dynamic\",\"v\":{\"Number\":4",
+    ".0}}}],[35,{\"ArrayFormula\":{\"f\":7,\"s\":13,\"r\":[1,1],\"kind\":\"Cse\",\"v\":\"U",
+    "nevaluated\"}}],[38,{\"SpillCell\":{\"s\":14,\"a\":[1,11],\"v\":{\"Number\":5.5}}",
+    "}],[41,{\"SpillCell\":{\"s\":15,\"a\":[1,11],\"v\":{\"Text\":\"spilt\"}}}],[44,{\"S",
+    "pillCell\":{\"s\":16,\"a\":[1,11],\"v\":{\"Boolean\":true}}}],[47,{\"SpillCell\":",
+    "{\"s\":17,\"a\":[1,11],\"v\":{\"Error\":\"REF\"}}}]]]]",
+);
+
+fn every_kind_of_cell() -> Vec<Cell> {
+    use crate::expressions::token::Error;
+    use crate::types::{ArrayKind, FormulaValue, SpillValue};
+    let formula = |f, s, v| Cell::CellFormula { f, s, v };
+    let spill = |s, v| Cell::SpillCell { s, a: (1, 11), v };
+    vec![
+        Cell::EmptyCell { s: 2 },
+        Cell::BooleanCell { v: true, s: 3 },
+        Cell::NumberCell { v: -2.25, s: 4 },
+        Cell::ErrorCell {
+            ei: Error::DIV,
+            s: 5,
+        },
+        Cell::SharedString { si: 7, s: 6 },
+        formula(1, 7, FormulaValue::Unevaluated),
+        formula(2, 8, FormulaValue::Boolean(false)),
+        formula(3, 9, FormulaValue::Number(1e300)),
+        formula(4, 10, FormulaValue::Text("words".to_string())),
+        formula(
+            5,
+            11,
+            FormulaValue::new_error(Error::NA, "Sheet1!A1".to_string(), "none".to_string()),
+        ),
+        Cell::ArrayFormula {
+            f: 6,
+            s: 12,
+            r: (2, 3),
+            kind: ArrayKind::Dynamic,
+            v: FormulaValue::Number(4.0),
+        },
+        Cell::ArrayFormula {
+            f: 7,
+            s: 13,
+            r: (1, 1),
+            kind: ArrayKind::Cse,
+            v: FormulaValue::Unevaluated,
+        },
+        spill(14, SpillValue::Number(5.5)),
+        spill(15, SpillValue::Text("spilt".to_string())),
+        spill(16, SpillValue::Boolean(true)),
+        spill(17, SpillValue::Error(Error::REF)),
+    ]
+}
+
+fn from_hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn a_cell_in_a_row_of_cells_takes_24_bytes_with_its_column() {
+    assert_eq!(std::mem::size_of::<super::packed::Slot>(), 24);
+}
+
+#[test]
+fn every_kind_of_cell_reads_back_as_written_and_saves_as_before() {
+    let cells = every_kind_of_cell();
+    let mut data = SheetData::new();
+    for (index, cell) in cells.iter().enumerate() {
+        data.set_cell(1, index as i32 + 1, cell.clone());
+        data.set_cell(2000, index as i32 * 3 + 2, cell.clone());
+    }
+    for (index, cell) in cells.iter().enumerate() {
+        assert_eq!(data.cell(1, index as i32 + 1).as_deref(), Some(cell));
+        assert_eq!(data.cell(2000, index as i32 * 3 + 2).as_deref(), Some(cell));
+    }
+    let read: Vec<Cell> = data
+        .cells_in_row(1)
+        .into_iter()
+        .map(|(_, cell)| cell.into_owned())
+        .collect();
+    assert_eq!(read, cells);
+    let mut saved = from_hex(EVERY_KIND_SAVED_HEAD);
+    saved.extend(std::iter::repeat_n(0, EVERY_KIND_SAVED_ZEROS));
+    saved.extend(from_hex(EVERY_KIND_SAVED_TAIL));
+    assert_eq!(bitcode::encode(&data), saved);
+    assert_eq!(serde_json::to_string(&data).unwrap(), EVERY_KIND_JSON);
+    let decoded: SheetData = bitcode::decode(&saved).unwrap();
+    assert_eq!(decoded, data);
+    let read: SheetData = serde_json::from_str(EVERY_KIND_JSON).unwrap();
+    assert_eq!(read, data);
+}
+
+#[test]
+fn a_cell_changed_in_place_reads_back_as_it_was_left() {
+    use crate::types::FormulaValue;
+    let mut data = SheetData::new();
+    data.set_cell(
+        1,
+        1,
+        Cell::CellFormula {
+            f: 0,
+            s: 3,
+            v: FormulaValue::Unevaluated,
+        },
+    );
+    data.set_cell(1, 2, Cell::SharedString { si: 0, s: 0 });
+    let values = [
+        FormulaValue::Number(2.5),
+        FormulaValue::Text("text".to_string()),
+        FormulaValue::Text("longer text".to_string()),
+        FormulaValue::Boolean(true),
+        FormulaValue::Unevaluated,
+        FormulaValue::new_error(
+            crate::expressions::token::Error::DIV,
+            "A1".to_string(),
+            "zero".to_string(),
+        ),
+        FormulaValue::Number(-1.0),
+    ];
+    for value in values {
+        if let Some(Cell::CellFormula { v, .. }) = data.cell_mut(1, 1).as_deref_mut() {
+            *v = value.clone();
+        }
+        let expected = Cell::CellFormula {
+            f: 0,
+            s: 3,
+            v: value,
+        };
+        assert_eq!(data.cell(1, 1).as_deref(), Some(&expected));
+        assert_eq!(
+            data.cell(1, 2).as_deref(),
+            Some(&Cell::SharedString { si: 0, s: 0 })
+        );
+    }
+    data.cell_mut(1, 1).unwrap().set_style(9);
+    assert_eq!(data.cell(1, 1).unwrap().get_style(), 9);
+    for cell in every_kind_of_cell() {
+        *data.cell_mut(1, 2).unwrap() = cell.clone();
+        assert_eq!(data.cell(1, 2).as_deref(), Some(&cell));
+        data.cell_mut(1, 2).unwrap().set_style(21);
+        assert_eq!(data.cell(1, 2).unwrap().get_style(), 21);
+    }
+}
+
+#[test]
+fn a_row_of_cells_set_at_once_holds_no_spare_slots() {
+    let mut data = SheetData::new();
+    let cells = every_kind_of_cell();
+    let count = cells.len();
+    data.set_row(
+        1,
+        cells
+            .into_iter()
+            .enumerate()
+            .map(|(index, cell)| (index as i32 + 1, cell)),
+    );
+    assert!(matches!(
+        data.row(1),
+        Some(Row::Cells(slots)) if slots.len() == count && slots.capacity() == count
+    ));
+}
