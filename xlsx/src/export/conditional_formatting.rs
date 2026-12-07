@@ -86,6 +86,16 @@ fn text_operator_to_type(op: &TextOperator) -> &'static str {
     }
 }
 
+fn text_operator_attribute(op: &TextOperator) -> &'static str {
+    match op {
+        TextOperator::Contains => "containsText",
+        TextOperator::DoesNotContain => "notContains",
+        TextOperator::BeginsWith => "beginsWith",
+        TextOperator::EndsWith => "endsWith",
+        TextOperator::Equals => "equal",
+    }
+}
+
 fn period_type_to_str(p: &PeriodType) -> Option<&'static str> {
     match p {
         PeriodType::Yesterday => Some("yesterday"),
@@ -352,8 +362,9 @@ fn build_cf_rule_xml(
                 )
             } else {
                 let type_str = text_operator_to_type(operator);
+                let operator_str = text_operator_attribute(operator);
                 format!(
-                    r#"<conditionalFormatting sqref="{range}"><cfRule type="{type_str}" dxfId="{dxf_id}" priority="{excel_priority}"{sif} text="{}"><formula>{}</formula></cfRule></conditionalFormatting>"#,
+                    r#"<conditionalFormatting sqref="{range}"><cfRule type="{type_str}" dxfId="{dxf_id}" priority="{excel_priority}"{sif} operator="{operator_str}" text="{}"><formula>{}</formula></cfRule></conditionalFormatting>"#,
                     escape_xml(value),
                     escape_xml(&formula),
                 )
