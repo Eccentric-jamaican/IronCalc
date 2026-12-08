@@ -3,6 +3,7 @@
 mod _rels;
 mod carry;
 mod comments;
+pub use comments::default_note_shape;
 mod conditional_formatting;
 mod doc_props;
 mod dxfs_styles;

@@ -43,7 +43,9 @@ pub struct Writes {
     /// cell, row, column and anchor of such a sheet may change place.
     pub moved: BTreeSet<u32>,
     /// Sheets whose notes, links, conditional formats, merged cells, frozen
-    /// panes or grid lines are written. Some diffs write the whole list.
+    /// panes, grid lines or carried pieces (data validation, filters, print
+    /// setup, outline levels, drawings) are written. Some diffs write the
+    /// whole list.
     pub anchors: BTreeSet<u32>,
     /// Whether the workbook's defined names or tables are written.
     pub names: bool,
@@ -163,7 +165,8 @@ impl Writes {
             | Diff::UpdateConditionalFormatting { sheet, .. }
             | Diff::SwapConditionalFormattingPriority { sheet, .. }
             | Diff::SetMergedCells { sheet, .. }
-            | Diff::SetSheetAnchors { sheet, .. } => {
+            | Diff::SetSheetAnchors { sheet, .. }
+            | Diff::SetSheetCarried { sheet, .. } => {
                 self.anchors.insert(*sheet);
             }
             Diff::CreateDefinedName { .. }

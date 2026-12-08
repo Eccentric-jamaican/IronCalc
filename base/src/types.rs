@@ -433,12 +433,25 @@ impl Default for Cell {
     }
 }
 
-#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone)]
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Eq, Clone, Default)]
 pub struct Comment {
     pub text: String,
     pub author_name: String,
     pub author_id: Option<String>,
     pub cell_ref: String,
+    /// The `<comment>` element the note was read from, with its text runs and
+    /// the attributes IronCalc does not model, such as the `xr:uid` that ties
+    /// a note to an Excel 365 threaded comment. It is written back while the
+    /// text of its runs is `text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bitcode(skip)]
+    pub element: Option<String>,
+    /// The note's own shape in the sheet's VML drawing: its size, its place
+    /// beside the cell, whether it is shown, and how it is drawn. It is
+    /// written back with its cell and its id brought up to date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[bitcode(skip)]
+    pub shape: Option<String>,
 }
 
 // ECMA-376-1:2016 section 18.5.1.2

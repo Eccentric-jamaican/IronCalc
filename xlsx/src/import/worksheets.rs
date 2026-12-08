@@ -341,8 +341,10 @@ fn load_comments<R: Read + std::io::Seek>(
     path: &str,
 ) -> Result<Vec<Comment>, XlsxError> {
     let mut comments = Vec::new();
-    let file = archive.by_name(path)?;
-    let doc = XmlNode::parse(BufReader::new(file))?;
+    let mut text = String::new();
+    archive.by_name(path)?.read_to_string(&mut text)?;
+    let elements = super::carry::comment_elements(&text);
+    let doc = XmlNode::parse(BufReader::new(text.as_bytes()))?;
     let ws = &doc;
     let authors: Vec<String> = ws
         .children()
@@ -356,7 +358,7 @@ fn load_comments<R: Read + std::io::Seek>(
         .filter(|n| n.has_tag_name("commentList"))
         .collect::<Vec<&XmlNode>>();
     if comment_list.len() == 1 {
-        for comment in comment_list[0].children() {
+        for (index, comment) in comment_list[0].children().enumerate() {
             let text = comment
                 .descendants()
                 .filter(|n| n.has_tag_name("t"))
@@ -375,6 +377,8 @@ fn load_comments<R: Read + std::io::Seek>(
                 author_name,
                 author_id: None,
                 cell_ref,
+                element: elements.get(index).cloned(),
+                shape: None,
             });
         }
     }

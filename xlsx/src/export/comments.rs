@@ -6,6 +6,7 @@
 use ironcalc_base::expressions::utils::parse_reference_a1;
 use ironcalc_base::types::Comment;
 
+use ironcalc_base::carried::xml::{self, Element};
 use ironcalc_base::carried::CarriedSheet;
 
 use super::{carry, escape::escape_xml, xml_constants::XML_DECLARATION};
@@ -39,6 +40,9 @@ pub(crate) fn get_comments_xml(comments: &[Comment]) -> String {
                 .iter()
                 .position(|author| *author == comment.author_name)
                 .unwrap_or(0);
+            if let Some(kept) = kept_element(comment, author_id) {
+                return kept;
+            }
             format!(
                 "<comment ref=\"{}\" authorId=\"{author_id}\"><text><t xml:space=\"preserve\">{}</t></text></comment>",
                 escape_xml(&comment.cell_ref),
@@ -49,6 +53,114 @@ pub(crate) fn get_comments_xml(comments: &[Comment]) -> String {
     format!(
         "{XML_DECLARATION}\n<comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors>{authors_xml}</authors><commentList>{list}</commentList></comments>"
     )
+}
+
+/// The text a `<comment>` element shows: every `<t>` in it, as the importer
+/// reads it.
+fn shown_text(element: &Element) -> String {
+    let mut text = String::new();
+    element.walk(&mut |node| {
+        if node.local() == "t" {
+            text.push_str(&node.text());
+        }
+    });
+    text
+}
+
+/// The note's own `<comment>` element, at its cell and with its author, when
+/// its runs still show the note's text.
+fn kept_element(comment: &Comment, author_id: usize) -> Option<String> {
+    let mut element = xml::parse_element(comment.element.as_deref()?).ok()?;
+    if shown_text(&element) != comment.text {
+        return None;
+    }
+    element.set("ref", &comment.cell_ref);
+    element.set("authorId", &author_id.to_string());
+    Some(element.to_xml())
+}
+
+/// A shape for a note at `row` and `column`, counted from 0, the way Excel
+/// draws a new note: hidden until its cell is hovered, 108 by 59.25 points,
+/// to the right of the cell.
+pub fn default_note_shape(row: i32, column: i32) -> String {
+    format!(
+        "<v:shape id=\"_x0000_s0\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:1;visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\">\
+<v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/>\
+<v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox>\
+<x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/>\
+<x:Anchor>{left}, 15, {row}, 2, {right}, 15, {bottom}, 16</x:Anchor><x:AutoFill>False</x:AutoFill>\
+<x:Row>{row}</x:Row><x:Column>{column}</x:Column></x:ClientData></v:shape>",
+        left = column + 1,
+        right = column + 3,
+        bottom = row + 4,
+    )
+}
+
+/// The note's shape with its id, its cell and its anchor brought to `row`
+/// and `column`, counted from 0. A shape that cannot be read is drawn anew.
+fn placed_shape(shape: Option<&str>, id: usize, z: usize, row: i32, column: i32) -> String {
+    let fresh = || {
+        default_note_shape(row, column)
+            .replacen("_x0000_s0", &format!("_x0000_s{id}"), 1)
+            .replacen("z-index:1;", &format!("z-index:{z};"), 1)
+    };
+    let Some(mut element) = shape.and_then(|shape| xml::parse_element(shape).ok()) else {
+        return fresh();
+    };
+    let name = format!("_x0000_s{id}");
+    element.set("id", &name);
+    if element.get("o:spid").is_some() {
+        element.set("o:spid", &name);
+    }
+    let mut placed = false;
+    element.walk_mut(&mut |node| {
+        if node.local() != "ClientData" || node.get("ObjectType") != Some("Note") {
+            return;
+        }
+        let read = |node: &Element, name: &str| {
+            node.child(name)
+                .and_then(|child| child.text().trim().parse::<i32>().ok())
+        };
+        let (Some(old_row), Some(old_column)) = (read(node, "Row"), read(node, "Column")) else {
+            return;
+        };
+        let (down, across) = (row - old_row, column - old_column);
+        if let Some(anchor) = node.child_mut("Anchor") {
+            let numbers: Vec<Option<i32>> = anchor
+                .text()
+                .split(',')
+                .map(|part| part.trim().parse::<i32>().ok())
+                .collect();
+            if numbers.len() == 8 && numbers.iter().all(Option::is_some) {
+                let moved: Vec<String> = numbers
+                    .iter()
+                    .enumerate()
+                    .map(|(index, number)| {
+                        let number = number.unwrap_or(0);
+                        match index {
+                            0 | 4 => (number + across).max(0),
+                            2 | 6 => (number + down).max(0),
+                            _ => number,
+                        }
+                        .to_string()
+                    })
+                    .collect();
+                anchor.set_text(&moved.join(", "));
+            }
+        }
+        if let Some(child) = node.child_mut("Row") {
+            child.set_text(&row.to_string());
+        }
+        if let Some(child) = node.child_mut("Column") {
+            child.set_text(&column.to_string());
+        }
+        placed = true;
+    });
+    if placed {
+        element.to_xml()
+    } else {
+        fresh()
+    }
 }
 
 /// The `xl/drawings/vmlDrawingN.vml` part of the sheet numbered `sheet_number`
@@ -103,20 +215,13 @@ pub(crate) fn get_vml_drawing_xml(
         .iter()
         .enumerate()
         .filter_map(|(index, comment)| {
-            let at = parse_reference_a1(&comment.cell_ref)?;
-            let (row, column) = (at.row - 1, at.column - 1);
-            let id = first_id + index + 1;
-            Some(format!(
-                "<v:shape id=\"_x0000_s{id}\" type=\"#_x0000_t202\" style=\"position:absolute;margin-left:59.25pt;margin-top:1.5pt;width:108pt;height:59.25pt;z-index:{z};visibility:hidden\" fillcolor=\"#ffffe1\" o:insetmode=\"auto\">\
-<v:fill color2=\"#ffffe1\"/><v:shadow on=\"t\" color=\"black\" obscured=\"t\"/><v:path o:connecttype=\"none\"/>\
-<v:textbox style=\"mso-direction-alt:auto\"><div style=\"text-align:left\"></div></v:textbox>\
-<x:ClientData ObjectType=\"Note\"><x:MoveWithCells/><x:SizeWithCells/>\
-<x:Anchor>{left}, 15, {row}, 2, {right}, 15, {bottom}, 16</x:Anchor><x:AutoFill>False</x:AutoFill>\
-<x:Row>{row}</x:Row><x:Column>{column}</x:Column></x:ClientData></v:shape>",
-                z = index + 1,
-                left = column + 1,
-                right = column + 3,
-                bottom = row + 4,
+            let at = parse_reference_a1(&comment.cell_ref.to_uppercase())?;
+            Some(placed_shape(
+                comment.shape.as_deref(),
+                first_id + index + 1,
+                index + 1,
+                at.row - 1,
+                at.column - 1,
             ))
         })
         .collect();

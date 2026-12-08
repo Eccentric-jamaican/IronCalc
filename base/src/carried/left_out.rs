@@ -101,6 +101,7 @@ pub fn report_note(comments: &[Comment], text: &str) -> Comment {
         author_name: AUTHOR.to_string(),
         author_id: None,
         cell_ref,
+        ..Default::default()
     }
 }
 

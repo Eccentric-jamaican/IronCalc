@@ -414,6 +414,15 @@ pub(crate) enum Diff {
         old_value: String,
         new_value: String,
     },
+    /// Sets what is carried for one sheet: its record of the worksheet
+    /// pieces IronCalc does not model and the text parts listed, each as
+    /// [crate::carried::SheetPieces] in JSON. Apply installs `new_value`,
+    /// undo installs `old_value`.
+    SetSheetCarried {
+        sheet: u32,
+        old_value: String,
+        new_value: String,
+    },
 }
 
 pub(crate) type DiffList = Vec<Diff>;
