@@ -116,7 +116,17 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
         .map(|s| s.name.clone())
         .collect::<Vec<_>>();
     for dn in &mut workbook.defined_names {
-        dn.formula = reparse_formula_hack(&dn.formula, &worksheet_names)?;
+        let mut failed = None;
+        let formula = ironcalc_base::carried::refs::each_piece(&dn.formula, |piece| {
+            reparse_formula_hack(piece, &worksheet_names).unwrap_or_else(|error| {
+                failed = Some(error);
+                String::new()
+            })
+        });
+        if let Some(error) = failed {
+            return Err(error);
+        }
+        dn.formula = formula;
     }
     let listed: Vec<carry::ListedSheet> = workbook
         .worksheets

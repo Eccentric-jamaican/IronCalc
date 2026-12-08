@@ -435,7 +435,7 @@ impl UserModel<'_> {
         sheet: u32,
         formula: Option<&str>,
     ) -> Result<(), String> {
-        let old_value = self.model.put_reserved_name(name, sheet, formula)?;
+        let (old_value, at) = self.model.put_reserved_name(name, sheet, formula, None)?;
         let new_value = formula.map(str::to_string);
         if old_value == new_value {
             return Ok(());
@@ -443,6 +443,7 @@ impl UserModel<'_> {
         self.push_diff_list(vec![Diff::SetReservedName {
             sheet,
             name: name.to_string(),
+            at: at as u32,
             old_value,
             new_value,
         }]);

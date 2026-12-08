@@ -2390,6 +2390,9 @@ impl<'a> UserModel<'a> {
 
     /// Delete an existing defined name
     pub fn delete_defined_name(&mut self, name: &str, scope: Option<u32>) -> Result<(), String> {
+        if let (true, Some(sheet)) = (crate::model::is_reserved_name(name), scope) {
+            return self.set_reserved_name(name, sheet, None);
+        }
         let old_value = self.model.get_defined_name_formula(name, scope)?;
         let diff_list = vec![Diff::DeleteDefinedName {
             name: name.to_string(),

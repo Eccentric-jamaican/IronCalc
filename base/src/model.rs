@@ -4070,7 +4070,8 @@ impl<'a> Model<'a> {
         name: &str,
         sheet: u32,
         formula: Option<&str>,
-    ) -> Result<Option<String>, String> {
+        at: Option<usize>,
+    ) -> Result<(Option<String>, usize), String> {
         if !is_reserved_name(name) {
             return Err(format!("{name} is not a name Excel reserves"));
         }
@@ -4079,28 +4080,35 @@ impl<'a> Model<'a> {
         let found = names.iter().position(|defined| {
             defined.sheet_id == sheet_id && defined.name.eq_ignore_ascii_case(name)
         });
-        let old = match (found, formula) {
-            (Some(index), Some(formula)) => Some(std::mem::replace(
-                &mut names[index].formula,
-                formula.to_string(),
-            )),
-            (Some(index), None) => Some(names.remove(index).formula),
+        let placed = at.unwrap_or(names.len()).min(names.len());
+        let (old, index) = match (found, formula) {
+            (Some(index), Some(formula)) => (
+                Some(std::mem::replace(
+                    &mut names[index].formula,
+                    formula.to_string(),
+                )),
+                index,
+            ),
+            (Some(index), None) => (Some(names.remove(index).formula), index),
             (None, Some(formula)) => {
-                names.push(DefinedName {
-                    name: name.to_string(),
-                    formula: formula.to_string(),
-                    sheet_id,
-                });
-                None
+                names.insert(
+                    placed,
+                    DefinedName {
+                        name: name.to_string(),
+                        formula: formula.to_string(),
+                        sheet_id,
+                    },
+                );
+                (None, placed)
             }
-            (None, None) => None,
+            (None, None) => (None, placed),
         };
         let defined_names = self.workbook.get_defined_names_with_scope();
         self.parser
             .set_worksheets_and_names(self.workbook.get_worksheet_names(), defined_names);
         self.parsed_defined_names = HashMap::new();
         self.parse_defined_names();
-        Ok(old)
+        Ok((old, index))
     }
 
     /// Update defined name
