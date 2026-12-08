@@ -35,7 +35,7 @@ use ironcalc_base::expressions::parser::{new_parser_english, stringify::to_excel
 use ironcalc_base::expressions::types::CellReferenceRC;
 use ironcalc_base::types::{SheetState, Workbook};
 
-use ironcalc_base::carried::{xml, CarriedText};
+use ironcalc_base::carried::{refs::union_pieces, xml, CarriedText};
 
 use super::carry::{attributes_text, workbook_slots, Listed};
 use super::escape::escape_xml;
@@ -129,8 +129,11 @@ pub(crate) fn get_workbook_xml(
             .formula
             .strip_prefix('=')
             .unwrap_or(&defined_name.formula);
-        let node = parser.parse(formula_body, &parse_context);
-        let formula = to_excel_string(&node, &parse_context);
+        let formula = union_pieces(formula_body)
+            .into_iter()
+            .map(|piece| to_excel_string(&parser.parse(piece, &parse_context), &parse_context))
+            .collect::<Vec<String>>()
+            .join(",");
         let formula = escape_xml(&formula);
         defined_names_str.push(format!(
             "<definedName name=\"{name}\"{local_sheet_id}>{formula}</definedName>"

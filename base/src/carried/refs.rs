@@ -674,3 +674,40 @@ pub fn sheet_name(shift: &Shift, name: &str) -> Option<String> {
         _ => Some(name.to_string()),
     }
 }
+
+/// The pieces of a name's formula split at its top-level commas, so a union
+/// such as `Sheet1!$A$1:$B$2,Sheet1!$D:$D`, the form Excel writes print areas
+/// and titles in, moves piece by piece. Commas inside quoted sheet names,
+/// strings, brackets and function calls stay in their piece.
+pub fn union_pieces(formula: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut quoted = false;
+    let mut text = false;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, c) in formula.char_indices() {
+        match c {
+            '\'' if !text => quoted = !quoted,
+            '"' if !quoted => text = !text,
+            '(' | '{' | '[' if !quoted && !text => depth += 1,
+            ')' | '}' | ']' if !quoted && !text => depth = depth.saturating_sub(1),
+            ',' if !quoted && !text && depth == 0 => {
+                pieces.push(formula[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(formula[start..].trim());
+    pieces
+}
+
+/// `formula` with `rewrite` applied to each of its top-level pieces, joined
+/// again with commas, so a union keeps every piece.
+pub fn each_piece(formula: &str, mut rewrite: impl FnMut(&str) -> String) -> String {
+    union_pieces(formula)
+        .into_iter()
+        .map(&mut rewrite)
+        .collect::<Vec<String>>()
+        .join(",")
+}

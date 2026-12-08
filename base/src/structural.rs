@@ -584,19 +584,21 @@ impl Model<'_> {
             let formula = self.workbook.defined_names[index].formula.clone();
             let trimmed = formula.trim();
             let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
-            let node = self.parse_internal_formula(body, &context);
-            let mut walk = Walk {
-                shift,
-                old: (context.row, context.column),
-                new: (context.row, context.column),
-                changed_names: &none,
-                rewritten: false,
-                reads_other_cells: false,
-                by_text: false,
-            };
-            walk.node(&node);
-            if walk.reads_other_cells || walk.by_text {
-                changed.insert(name);
+            for piece in crate::carried::refs::union_pieces(body) {
+                let node = self.parse_internal_formula(piece, &context);
+                let mut walk = Walk {
+                    shift,
+                    old: (context.row, context.column),
+                    new: (context.row, context.column),
+                    changed_names: &none,
+                    rewritten: false,
+                    reads_other_cells: false,
+                    by_text: false,
+                };
+                walk.node(&node);
+                if walk.reads_other_cells || walk.by_text {
+                    changed.insert(name.clone());
+                }
             }
         }
         changed

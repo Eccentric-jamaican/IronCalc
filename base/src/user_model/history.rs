@@ -425,9 +425,11 @@ pub(crate) enum Diff {
     },
     /// Sets one of the names Excel reserves for a sheet, such as
     /// `_xlnm.Print_Area`, to a formula as written; `None` is no name.
+    /// `at` is where the name stands in the workbook's list.
     SetReservedName {
         sheet: u32,
         name: String,
+        at: u32,
         old_value: Option<String>,
         new_value: Option<String>,
     },

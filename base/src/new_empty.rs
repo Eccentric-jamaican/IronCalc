@@ -485,10 +485,23 @@ impl<'a> Model<'a> {
                 .formula
                 .strip_prefix('=')
                 .unwrap_or(&defined_name.formula);
-            let mut node = self.parse_internal_formula(body, &context);
-            let before = to_english_string(&node, &context);
-            rename_sheet_in_node(&mut node, source_index, &new_name);
-            let after = to_english_string(&node, &context);
+            let pieces: Vec<_> = crate::carried::refs::union_pieces(body)
+                .into_iter()
+                .map(|piece| self.parse_internal_formula(piece, &context))
+                .collect();
+            let written = |pieces: &[Node]| {
+                pieces
+                    .iter()
+                    .map(|node| to_english_string(node, &context))
+                    .collect::<Vec<String>>()
+                    .join(",")
+            };
+            let before = written(&pieces);
+            let mut pieces = pieces;
+            for node in &mut pieces {
+                rename_sheet_in_node(node, source_index, &new_name);
+            }
+            let after = written(&pieces);
 
             // Global names are only duplicated when they actually reference the
             // source sheet (matching Excel). Local names are always duplicated.
@@ -593,9 +606,13 @@ impl<'a> Model<'a> {
             column: 1,
         };
         for defined_name in &mut self.workbook.defined_names {
-            let mut t = self.parser.parse(&defined_name.formula, cell_reference);
-            rename_sheet_in_node(&mut t, sheet_index, new_name);
-            let formula = to_localized_string(&t, cell_reference, self.locale, self.language);
+            let parser = &mut self.parser;
+            let (locale, language) = (self.locale, self.language);
+            let formula = crate::carried::refs::each_piece(&defined_name.formula, |piece| {
+                let mut t = parser.parse(piece, cell_reference);
+                rename_sheet_in_node(&mut t, sheet_index, new_name);
+                to_localized_string(&t, cell_reference, locale, language)
+            });
             defined_names.push(DefinedName {
                 name: defined_name.name.clone(),
                 formula,
@@ -701,9 +718,14 @@ impl<'a> Model<'a> {
             let had_equals = defined_name.formula.trim_start().starts_with('=');
             let body = defined_name.formula.trim_start();
             let body = body.strip_prefix('=').unwrap_or(body);
-            let mut t = self.parser.parse(body, &context);
-            if cut_sheet_in_node(&mut t, name) {
-                let english = to_english_string(&t, &context);
+            let parser = &mut self.parser;
+            let mut cut = false;
+            let english = crate::carried::refs::each_piece(body, |piece| {
+                let mut t = parser.parse(piece, &context);
+                cut |= cut_sheet_in_node(&mut t, name);
+                to_english_string(&t, &context)
+            });
+            if cut {
                 defined_name.formula = if had_equals {
                     format!("={english}")
                 } else {

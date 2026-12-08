@@ -731,11 +731,16 @@ impl<'a> UserModel<'a> {
                 Diff::SetReservedName {
                     sheet,
                     name,
+                    at,
                     old_value,
                     new_value: _,
                 } => {
-                    self.model
-                        .put_reserved_name(name, *sheet, old_value.as_deref())?;
+                    self.model.put_reserved_name(
+                        name,
+                        *sheet,
+                        old_value.as_deref(),
+                        Some(*at as usize),
+                    )?;
                 }
             }
             match diff {
@@ -1271,11 +1276,16 @@ impl<'a> UserModel<'a> {
                 Diff::SetReservedName {
                     sheet,
                     name,
+                    at,
                     new_value,
                     old_value: _,
                 } => {
-                    self.model
-                        .put_reserved_name(name, *sheet, new_value.as_deref())?;
+                    self.model.put_reserved_name(
+                        name,
+                        *sheet,
+                        new_value.as_deref(),
+                        Some(*at as usize),
+                    )?;
                 }
             }
             self.journal_written(diff);
