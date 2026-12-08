@@ -2740,3 +2740,57 @@ fn every_excel_package_type_is_read_and_written_by_its_row_of_the_table() {
         }
     }
 }
+
+fn with_svg_part(bytes: &[u8], content_type: &str) -> Vec<u8> {
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    for (name, data) in parts(bytes) {
+        out.start_file(name.as_str(), options).unwrap();
+        if name == "[Content_Types].xml" {
+            let types = String::from_utf8(data).unwrap().replacen(
+                "<Default ",
+                &format!("<Default Extension=\"svg\" ContentType=\"{content_type}\"/><Default "),
+                1,
+            );
+            out.write_all(types.as_bytes()).unwrap();
+        } else {
+            out.write_all(&data).unwrap();
+        }
+    }
+    out.start_file("xl/media/drawn.svg", options).unwrap();
+    out.write_all(SVG.as_bytes()).unwrap();
+    out.finish().unwrap().into_inner()
+}
+
+const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><rect width=\"4\" height=\"4\"/></svg>";
+
+#[test]
+fn an_xml_part_is_carried_as_text_whatever_the_case_or_parameters_of_its_type() {
+    for content_type in [
+        "image/svg+xml",
+        "image/svg+XML",
+        "IMAGE/SVG+XML",
+        "image/svg+xml; charset=utf-8",
+        "image/svg+XML;charset=UTF-8",
+        "image/svg+xml ; profile=x",
+        "application/XML",
+    ] {
+        let model = opened(&with_svg_part(CARRY, content_type));
+        let carried = &model.workbook.carried;
+        assert!(
+            carried
+                .text
+                .parts
+                .iter()
+                .any(|part| part.path == "xl/media/drawn.svg"),
+            "{content_type}"
+        );
+        assert!(
+            !carried
+                .binaries
+                .iter()
+                .any(|part| part.path == "xl/media/drawn.svg"),
+            "{content_type}"
+        );
+    }
+}
