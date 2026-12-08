@@ -111,3 +111,17 @@ fn each_piece_of_a_union_name_moves_with_inserted_and_deleted_lines() {
         Some("Sheet1!$A:$B,Sheet1!$1:$2")
     );
 }
+
+#[test]
+fn a_print_name_is_written_by_its_sheet_and_the_book_names() {
+    let mut model = new_empty_user_model();
+    model.new_sheet().unwrap();
+    model.flush_send_queue();
+    model
+        .set_reserved_name("_xlnm.Print_Area", 1, Some("Sheet2!$A$1:$B$2"))
+        .unwrap();
+    let writes = UserModel::written_by(&model.flush_send_queue()).unwrap();
+    assert!(writes.names);
+    assert!(writes.anchors.contains(&1));
+    assert!(!writes.anchors.contains(&0));
+}
