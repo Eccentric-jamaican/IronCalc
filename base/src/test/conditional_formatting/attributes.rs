@@ -279,3 +279,18 @@ fn a_reversed_icon_set_swaps_the_first_and_last_icons() {
     assert_eq!(icon_at(&reversed, 2), Icon::ArrowRight);
     assert_eq!(icon_at(&reversed, 3), Icon::ArrowDown);
 }
+
+#[test]
+fn standard_deviations_are_the_population_deviation_not_the_sample_estimate() {
+    let values = [0, 1, 2, 8, 9];
+    let mut above_one = column_of(&values);
+    assert_eq!(
+        matched_rows(&mut above_one, "A1:A5", above(false, 1)),
+        vec![4, 5]
+    );
+    let mut below_one = column_of(&values);
+    assert_eq!(
+        matched_rows(&mut below_one, "A1:A5", below(false, 1)),
+        vec![1]
+    );
+}

@@ -280,3 +280,36 @@ fn test_top_ignores_text_cells() {
     assert!(!is_red(&model, 2), "5 is not the top value");
     assert!(is_red(&model, 3), "10 is the top value");
 }
+
+fn fifteen_values() -> crate::Model<'static> {
+    let mut model = new_empty_model();
+    for row in 1..=15 {
+        model.set_user_input(0, row, 1, row.to_string()).unwrap();
+    }
+    model.evaluate();
+    model
+}
+
+fn red_rows(model: &crate::Model<'static>, last: i32) -> Vec<i32> {
+    (1..=last).filter(|row| is_red(model, *row)).collect()
+}
+
+#[test]
+fn top_percent_rounds_the_count_down() {
+    let mut model = fifteen_values();
+    model
+        .add_conditional_formatting(0, "A1:A15", top_n(10, true))
+        .unwrap();
+    model.evaluate();
+    assert_eq!(red_rows(&model, 15), vec![15]);
+}
+
+#[test]
+fn bottom_percent_rounds_the_count_down() {
+    let mut model = fifteen_values();
+    model
+        .add_conditional_formatting(0, "A1:A15", bottom_n(10, true))
+        .unwrap();
+    model.evaluate();
+    assert_eq!(red_rows(&model, 15), vec![1]);
+}
