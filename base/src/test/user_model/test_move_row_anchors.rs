@@ -12,6 +12,7 @@ fn note(cell: &str, text: &str) -> Comment {
         author_name: "Ann".to_string(),
         author_id: None,
         cell_ref: cell.to_string(),
+        ..Default::default()
     }
 }
 

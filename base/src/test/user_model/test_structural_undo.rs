@@ -48,6 +48,7 @@ pub(super) fn workbook() -> UserModel<'static> {
         author_name: "Ann".to_string(),
         author_id: None,
         cell_ref: "B5".to_string(),
+        ..Default::default()
     });
     worksheet.links.insert(
         (5, 3),
