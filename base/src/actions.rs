@@ -696,19 +696,28 @@ impl<'a> Model<'a> {
             let trimmed = formula.trim();
             let had_equals = trimmed.starts_with('=');
             let body = trimmed.strip_prefix('=').unwrap_or(trimmed);
-            let node = self.parse_internal_formula(body, &context);
-            if let Node::ParseErrorKind { .. } = node {
+            let english = get_default_language();
+            let pieces: Vec<Node> = union_pieces(body)
+                .into_iter()
+                .map(|piece| self.parse_internal_formula(piece, &context))
+                .collect();
+            if pieces
+                .iter()
+                .any(|piece| matches!(piece, Node::ParseErrorKind { .. }))
+            {
                 continue;
             }
-            let english = get_default_language();
-            let before = to_string_displaced(
-                &node,
-                &context,
-                &DisplaceData::None,
-                get_default_locale(),
-                english,
-            );
-            let after = to_string_displaced(&node, &context, data, get_default_locale(), english);
+            let written = |data: &DisplaceData| {
+                pieces
+                    .iter()
+                    .map(|piece| {
+                        to_string_displaced(piece, &context, data, get_default_locale(), english)
+                    })
+                    .collect::<Vec<String>>()
+                    .join(",")
+            };
+            let before = written(&DisplaceData::None);
+            let after = written(data);
             if before != after {
                 self.workbook.defined_names[index].formula = if had_equals {
                     format!("={after}")
@@ -2145,4 +2154,31 @@ impl<'a> Model<'a> {
 
         Ok(())
     }
+}
+
+/// The pieces of a name's formula split at its top-level commas, so a union
+/// such as `Sheet1!$A$1:$B$2,Sheet1!$D:$D`, the form Excel writes print areas
+/// and titles in, moves piece by piece. Commas inside quoted sheet names,
+/// strings, brackets and function calls stay in their piece.
+fn union_pieces(formula: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut quoted = false;
+    let mut text = false;
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (index, c) in formula.char_indices() {
+        match c {
+            '\'' if !text => quoted = !quoted,
+            '"' if !quoted => text = !text,
+            '(' | '{' | '[' if !quoted && !text => depth += 1,
+            ')' | '}' | ']' if !quoted && !text => depth = depth.saturating_sub(1),
+            ',' if !quoted && !text && depth == 0 => {
+                pieces.push(formula[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    pieces.push(formula[start..].trim());
+    pieces
 }

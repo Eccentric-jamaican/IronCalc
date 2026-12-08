@@ -734,6 +734,15 @@ impl<'a> UserModel<'a> {
                         .text
                         .put_sheet_pieces(sheet_id, &pieces);
                 }
+                Diff::SetReservedName {
+                    sheet,
+                    name,
+                    old_value,
+                    new_value: _,
+                } => {
+                    self.model
+                        .put_reserved_name(name, *sheet, old_value.as_deref())?;
+                }
             }
             match diff {
                 Diff::DeleteRows {
@@ -1264,6 +1273,15 @@ impl<'a> UserModel<'a> {
                         .carried
                         .text
                         .put_sheet_pieces(sheet_id, &pieces);
+                }
+                Diff::SetReservedName {
+                    sheet,
+                    name,
+                    new_value,
+                    old_value: _,
+                } => {
+                    self.model
+                        .put_reserved_name(name, *sheet, new_value.as_deref())?;
                 }
             }
             self.journal_written(diff);
