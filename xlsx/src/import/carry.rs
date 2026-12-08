@@ -868,7 +868,13 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
         let Some(bytes) = read_bytes(archive, path) else {
             continue;
         };
-        let is_xml = content_type.ends_with("xml")
+        let media_type = content_type
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let is_xml = media_type.ends_with("xml")
             || path.to_lowercase().ends_with(".xml")
             || path.to_lowercase().ends_with(".vml");
         match (is_xml, String::from_utf8(bytes)) {
