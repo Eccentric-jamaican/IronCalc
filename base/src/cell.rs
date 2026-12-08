@@ -4,7 +4,7 @@ use crate::{
 };
 
 /// A CellValue is the representation of the cell content.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CellValue {
     None,
     String(String),

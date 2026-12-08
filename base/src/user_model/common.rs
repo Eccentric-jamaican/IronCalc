@@ -618,6 +618,17 @@ impl<'a> UserModel<'a> {
         Ok(())
     }
 
+    /// See [Model::evaluate_formula_at].
+    pub fn evaluate_formula_at(
+        &mut self,
+        sheet: u32,
+        anchor: (i32, i32),
+        formula: &str,
+        at: (i32, i32),
+    ) -> Result<crate::FormulaResult, String> {
+        self.model.evaluate_formula_at(sheet, anchor, formula, at)
+    }
+
     /// Returns the content of a cell
     ///
     /// See also:

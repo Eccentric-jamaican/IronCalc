@@ -47,7 +47,9 @@ fn a_range_gives_its_area_and_a_whole_column_stops_at_the_used_area() {
         expected
     );
     assert_eq!(
-        model.evaluate_formula_at(0, (1, 1), "$D:$D", (5, 1)).unwrap(),
+        model
+            .evaluate_formula_at(0, (1, 1), "$D:$D", (5, 1))
+            .unwrap(),
         expected
     );
 }

@@ -276,6 +276,29 @@ pub struct CellIndex {
     pub column: i32,
 }
 
+/// What [Model::evaluate_formula_at] gives.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FormulaResult {
+    /// One value. An empty cell is [CellValue::None].
+    Value(CellValue),
+    /// An error, by its Excel name such as `#N/A`.
+    Error(String),
+    /// The values of an array, row by row. An error inside one is its
+    /// Excel name as text.
+    Cells(Vec<Vec<CellValue>>),
+    /// A range of the sheet at index `sheet`, from `first` to `last`, each
+    /// (row, column). It stops at the sheet's used area, so a whole column
+    /// ends at its last filled row and `last` can come before `first`.
+    Range {
+        /// The sheet's index.
+        sheet: u32,
+        /// The first (row, column).
+        first: (i32, i32),
+        /// The last (row, column).
+        last: (i32, i32),
+    },
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn get_next_variable_id(&mut self) -> usize {
         let id = self.last_variable_id;
@@ -674,6 +697,78 @@ impl<'a> Model<'a> {
         match self.evaluate_node_in_context(&node, context_index) {
             CalcResult::Number(n) => Some(n),
             _ => None,
+        }
+    }
+
+    /// Evaluates `formula`, in IronCalc's English form, as if it were written
+    /// in the cell `anchor` (row, column) of the sheet at index `sheet` and
+    /// copied to `at`: relative references move with it, the way they do in
+    /// a data validation or conditional format rule over a range. Nothing is
+    /// written.
+    pub fn evaluate_formula_at(
+        &mut self,
+        sheet: u32,
+        anchor: (i32, i32),
+        formula: &str,
+        at: (i32, i32),
+    ) -> Result<FormulaResult, String> {
+        let name = self.workbook.worksheet(sheet)?.get_name();
+        let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+        if body.is_empty() {
+            return Ok(FormulaResult::Value(CellValue::None));
+        }
+        let context = CellReferenceRC {
+            sheet: name,
+            row: anchor.0,
+            column: anchor.1,
+        };
+        let node = self.parse_internal_formula(body, &context);
+        let cell = CellReferenceIndex {
+            sheet,
+            row: at.0,
+            column: at.1,
+        };
+        let result = self.evaluate_node_in_context(&node, cell);
+        Ok(self.formula_result(result))
+    }
+
+    fn formula_result(&self, result: CalcResult) -> FormulaResult {
+        let node_value = |node: &ArrayNode| match node {
+            ArrayNode::Boolean(value) => CellValue::Boolean(*value),
+            ArrayNode::Number(value) => CellValue::Number(*value),
+            ArrayNode::String(value) => CellValue::String(value.clone()),
+            ArrayNode::Error(error) => CellValue::String(error.to_string()),
+            ArrayNode::Empty => CellValue::None,
+        };
+        match result {
+            CalcResult::String(value) => FormulaResult::Value(CellValue::String(value)),
+            CalcResult::Number(value) => FormulaResult::Value(CellValue::Number(value)),
+            CalcResult::Boolean(value) => FormulaResult::Value(CellValue::Boolean(value)),
+            CalcResult::Error { error, .. } => FormulaResult::Error(error.to_string()),
+            CalcResult::EmptyCell | CalcResult::EmptyArg => FormulaResult::Value(CellValue::None),
+            CalcResult::Lambda(_) => FormulaResult::Error(Error::CALC.to_string()),
+            CalcResult::Array(rows) => FormulaResult::Cells(
+                rows.iter()
+                    .map(|row| row.iter().map(node_value).collect())
+                    .collect(),
+            ),
+            CalcResult::Range { left, right } => {
+                if left.sheet != right.sheet {
+                    return FormulaResult::Error(Error::REF.to_string());
+                }
+                let Ok(worksheet) = self.workbook.worksheet(left.sheet) else {
+                    return FormulaResult::Error(Error::REF.to_string());
+                };
+                let used = worksheet.dimension();
+                FormulaResult::Range {
+                    sheet: left.sheet,
+                    first: (left.row, left.column),
+                    last: (
+                        right.row.min(used.max_row),
+                        right.column.min(used.max_column),
+                    ),
+                }
+            }
         }
     }
 
