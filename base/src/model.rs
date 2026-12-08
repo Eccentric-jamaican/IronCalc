@@ -4060,6 +4060,49 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Puts `formula` as written under one of the names Excel reserves for a
+    /// sheet, such as `_xlnm.Print_Area`, or removes the name when it is
+    /// `None`, and returns what was there. Excel writes these as unions of
+    /// references the formula check refuses, and no cell reads them, so
+    /// nothing is evaluated again.
+    pub(crate) fn put_reserved_name(
+        &mut self,
+        name: &str,
+        sheet: u32,
+        formula: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        if !is_reserved_name(name) {
+            return Err(format!("{name} is not a name Excel reserves"));
+        }
+        let sheet_id = Some(self.workbook.worksheet(sheet)?.sheet_id);
+        let names = &mut self.workbook.defined_names;
+        let found = names.iter().position(|defined| {
+            defined.sheet_id == sheet_id && defined.name.eq_ignore_ascii_case(name)
+        });
+        let old = match (found, formula) {
+            (Some(index), Some(formula)) => Some(std::mem::replace(
+                &mut names[index].formula,
+                formula.to_string(),
+            )),
+            (Some(index), None) => Some(names.remove(index).formula),
+            (None, Some(formula)) => {
+                names.push(DefinedName {
+                    name: name.to_string(),
+                    formula: formula.to_string(),
+                    sheet_id,
+                });
+                None
+            }
+            (None, None) => None,
+        };
+        let defined_names = self.workbook.get_defined_names_with_scope();
+        self.parser
+            .set_worksheets_and_names(self.workbook.get_worksheet_names(), defined_names);
+        self.parsed_defined_names = HashMap::new();
+        self.parse_defined_names();
+        Ok(old)
+    }
+
     /// Update defined name
     pub fn update_defined_name(
         &mut self,
@@ -4423,4 +4466,12 @@ mod tests {
         assert_eq!(update_result, Ok(()));
         assert_eq!(model._get_formula("A1"), *"=-A2*2");
     }
+}
+
+/// Whether `name` is one Excel reserves for a sheet's print and filter
+/// settings, which start with `_xlnm.`.
+pub fn is_reserved_name(name: &str) -> bool {
+    name.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_xlnm."))
+        && name.len() > 6
 }

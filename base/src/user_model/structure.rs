@@ -426,6 +426,29 @@ impl UserModel<'_> {
         Ok(())
     }
 
+    /// Sets one of the names Excel reserves for sheet `sheet`, such as
+    /// `_xlnm.Print_Area` or `_xlnm.Print_Titles`, to `formula` as written,
+    /// or removes it when `formula` is `None`, as one undo step.
+    pub fn set_reserved_name(
+        &mut self,
+        name: &str,
+        sheet: u32,
+        formula: Option<&str>,
+    ) -> Result<(), String> {
+        let old_value = self.model.put_reserved_name(name, sheet, formula)?;
+        let new_value = formula.map(str::to_string);
+        if old_value == new_value {
+            return Ok(());
+        }
+        self.push_diff_list(vec![Diff::SetReservedName {
+            sheet,
+            name: name.to_string(),
+            old_value,
+            new_value,
+        }]);
+        Ok(())
+    }
+
     /// The index of `dxf` in the workbook's differential formats, adding it
     /// when no equal one is there yet. Like the formats conditional formats
     /// add, it is not part of the undo history: a format nothing points at

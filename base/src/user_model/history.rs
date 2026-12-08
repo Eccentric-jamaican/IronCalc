@@ -423,6 +423,14 @@ pub(crate) enum Diff {
         old_value: String,
         new_value: String,
     },
+    /// Sets one of the names Excel reserves for a sheet, such as
+    /// `_xlnm.Print_Area`, to a formula as written; `None` is no name.
+    SetReservedName {
+        sheet: u32,
+        name: String,
+        old_value: Option<String>,
+        new_value: Option<String>,
+    },
 }
 
 pub(crate) type DiffList = Vec<Diff>;

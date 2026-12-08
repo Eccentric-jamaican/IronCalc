@@ -170,6 +170,7 @@ impl Writes {
                 self.anchors.insert(*sheet);
             }
             Diff::CreateDefinedName { .. }
+            | Diff::SetReservedName { .. }
             | Diff::DeleteDefinedName { .. }
             | Diff::UpdateDefinedName { .. }
             | Diff::SetWorkbookAnchors { .. } => self.names = true,
