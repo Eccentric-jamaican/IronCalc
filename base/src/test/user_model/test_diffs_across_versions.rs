@@ -109,10 +109,17 @@ fn shown(model: &UserModel) -> serde_json::Value {
             ]));
         }
     }
+    let mut conditional =
+        serde_json::json!(model.workbook.worksheet(0).unwrap().conditional_formatting);
+    for rule in conditional.as_array_mut().into_iter().flatten() {
+        if let Some(rule) = rule.as_object_mut() {
+            rule.remove("id");
+        }
+    }
     serde_json::json!({
         "cells": cells,
         "sheets": model.workbook.get_worksheet_names(),
-        "conditional": model.workbook.worksheet(0).unwrap().conditional_formatting,
+        "conditional": conditional,
     })
 }
 

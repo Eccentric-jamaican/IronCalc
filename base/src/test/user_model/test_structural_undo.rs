@@ -66,6 +66,7 @@ pub(super) fn workbook() -> UserModel<'static> {
                 stop_if_true: false,
             },
             priority: 1,
+            id: crate::cf_types::fresh_rule_id(),
         });
     worksheet.merged_cells.push(MergedCell {
         row: 5,

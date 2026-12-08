@@ -6,8 +6,8 @@ use std::fs;
 
 use ironcalc_base::{
     cf_types::{
-        icon_set_icons, CfRule, CfRuleInput, Cfvo, ColorScaleThreshold, Icon, IconThreshold,
-        PeriodType, TextOperator, ValueOperator,
+        icon_set_icons, CfRule, CfRuleInput, Cfvo, ColorScaleThreshold, DataBarFormat, Icon,
+        IconThreshold, PeriodType, TextOperator, ValueOperator,
     },
     types::{Color, Dxf, DxfFont, Fill},
     Model,
@@ -235,6 +235,10 @@ fn test_cf_round_trip() {
                 negative_color: Color::Rgb("#FF0000".to_string()),
                 is_gradient: true,
                 show_value: true,
+                format: DataBarFormat {
+                    x14: Some(Default::default()),
+                    ..Default::default()
+                },
             },
         )
         .unwrap();
@@ -251,6 +255,10 @@ fn test_cf_round_trip() {
                 negative_color: Color::Rgb("#FF0000".to_string()),
                 is_gradient: false,
                 show_value: false,
+                format: DataBarFormat {
+                    x14: Some(Default::default()),
+                    ..Default::default()
+                },
             },
         )
         .unwrap();
@@ -277,6 +285,7 @@ fn test_cf_round_trip() {
                     })
                     .collect(),
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -305,6 +314,7 @@ fn test_cf_round_trip() {
                     })
                     .collect(),
                 show_value: false,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -323,6 +333,7 @@ fn test_cf_round_trip() {
                     (Cfvo::Percent(67.0), true),
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -343,6 +354,7 @@ fn test_cf_round_trip() {
                     (Cfvo::Percent(80.0), true),
                 ],
                 show_value: false,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -379,6 +391,8 @@ fn test_cf_round_trip() {
             CfRuleInput::AboveAverage {
                 format: fill_dxf("#FFEB9C"),
                 stop_if_true: false,
+                equal_average: false,
+                std_dev: 0,
             },
         )
         .unwrap();
@@ -391,6 +405,8 @@ fn test_cf_round_trip() {
             CfRuleInput::BelowAverage {
                 format: fill_dxf("#FFC7CE"),
                 stop_if_true: false,
+                equal_average: false,
+                std_dev: 0,
             },
         )
         .unwrap();
@@ -733,6 +749,7 @@ fn test_cf_round_trip() {
     if let CfRule::IconSet {
         thresholds,
         show_value,
+        ..
     } = r7
     {
         assert_eq!(thresholds.len(), 3);
@@ -748,6 +765,7 @@ fn test_cf_round_trip() {
     if let CfRule::IconSet {
         thresholds,
         show_value,
+        ..
     } = r8
     {
         assert_eq!(thresholds.len(), 5);
@@ -764,6 +782,7 @@ fn test_cf_round_trip() {
         color,
         thresholds,
         show_value,
+        ..
     } = r9
     {
         assert_eq!(*icon, Icon::Star);
@@ -1019,6 +1038,7 @@ fn test_cf_custom_icon_set_round_trip() {
                     },
                 ],
                 show_value: false,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -1037,6 +1057,7 @@ fn test_cf_custom_icon_set_round_trip() {
                     (Cfvo::Percent(67.0), true),
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -1062,6 +1083,7 @@ fn test_cf_custom_icon_set_round_trip() {
                     },
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -1081,7 +1103,7 @@ fn test_cf_custom_icon_set_round_trip() {
     // The mixed-icon set (A1:A10) should come back as an IconSet with 3 thresholds.
     let has_mixed = imp_cfs.iter().any(|cf| {
         cf.range == "A1:A10"
-            && matches!(&cf.cf_rule, CfRule::IconSet { thresholds, show_value: false } if thresholds.len() == 3)
+            && matches!(&cf.cf_rule, CfRule::IconSet { thresholds, show_value: false, .. } if thresholds.len() == 3)
     });
     assert!(
         has_mixed,

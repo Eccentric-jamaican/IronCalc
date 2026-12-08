@@ -307,6 +307,9 @@ pub(crate) enum Diff {
         range: String,
         rule: Box<CfRule>,
         priority: u32,
+        #[serde(default)]
+        #[bitcode(skip)]
+        id: String,
     },
     DeleteConditionalFormatting {
         sheet: u32,
@@ -314,6 +317,9 @@ pub(crate) enum Diff {
         old_range: String,
         old_rule: Box<CfRule>,
         old_priority: u32,
+        #[serde(default)]
+        #[bitcode(skip)]
+        id: String,
     },
     UpdateConditionalFormatting {
         sheet: u32,
@@ -323,6 +329,9 @@ pub(crate) enum Diff {
         old_priority: u32,
         new_range: String,
         new_rule: Box<CfRule>,
+        #[serde(default)]
+        #[bitcode(skip)]
+        id: String,
     },
     /// Sets (`new_value` is `Some`) or deletes (`new_value` is `None`) the link
     /// attached to a cell. `old_value` is the link previously in the cell if any.
@@ -341,6 +350,12 @@ pub(crate) enum Diff {
         index_b: u32,
         priority_a: u32,
         priority_b: u32,
+        #[serde(default)]
+        #[bitcode(skip)]
+        id_a: String,
+        #[serde(default)]
+        #[bitcode(skip)]
+        id_b: String,
     },
     /// Sets the full list of merged cells of a sheet: apply installs
     /// `new_value`, undo installs `old_value`. Structural actions (insert,

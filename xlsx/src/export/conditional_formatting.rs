@@ -1,7 +1,7 @@
 use super::escape::escape_xml;
 use ironcalc_base::cf_types::{
-    icon_set_icons, CfRule, Cfvo, ConditionalFormatting, Icon, IconThreshold, PeriodType,
-    TextOperator, ValueOperator,
+    icon_set_icons, CfRule, Cfvo, ConditionalFormatting, DataBarAxis, DataBarDirection,
+    DataBarFormat, Icon, IconSetFormat, IconThreshold, PeriodType, TextOperator, ValueOperator,
 };
 use ironcalc_base::types::Color;
 
@@ -29,19 +29,81 @@ fn cfvo_with_gte_xml(cfvo: &Cfvo, is_strict: bool) -> String {
 }
 
 fn cfvo_x14_xml(cfvo: &Cfvo) -> String {
+    cfvo_x14_gte_xml(cfvo, true)
+}
+
+fn cfvo_x14_gte_xml(cfvo: &Cfvo, is_strict: bool) -> String {
+    let gte = if is_strict { "" } else { r#" gte="0""# };
     match cfvo {
-        Cfvo::Min => r#"<x14:cfvo type="min"/>"#.to_string(),
-        Cfvo::Max => r#"<x14:cfvo type="max"/>"#.to_string(),
-        Cfvo::Number(n) => format!(r#"<x14:cfvo type="num"><xm:f>{n}</xm:f></x14:cfvo>"#),
-        Cfvo::Percent(p) => format!(r#"<x14:cfvo type="percent"><xm:f>{p}</xm:f></x14:cfvo>"#),
+        Cfvo::Min => format!(r#"<x14:cfvo type="min"{gte}/>"#),
+        Cfvo::Max => format!(r#"<x14:cfvo type="max"{gte}/>"#),
+        Cfvo::Number(n) => format!(r#"<x14:cfvo type="num"{gte}><xm:f>{n}</xm:f></x14:cfvo>"#),
+        Cfvo::Percent(p) => {
+            format!(r#"<x14:cfvo type="percent"{gte}><xm:f>{p}</xm:f></x14:cfvo>"#)
+        }
         Cfvo::Percentile(p) => {
-            format!(r#"<x14:cfvo type="percentile"><xm:f>{p}</xm:f></x14:cfvo>"#)
+            format!(r#"<x14:cfvo type="percentile"{gte}><xm:f>{p}</xm:f></x14:cfvo>"#)
         }
         Cfvo::Formula(f) => format!(
-            r#"<x14:cfvo type="formula"><xm:f>{}</xm:f></x14:cfvo>"#,
+            r#"<x14:cfvo type="formula"{gte}><xm:f>{}</xm:f></x14:cfvo>"#,
             escape_xml(f)
         ),
     }
+}
+
+fn x14_color_xml(tag: &str, color: &Option<Color>) -> String {
+    match color {
+        Some(color) => format!("<x14:{tag} {} />", color_to_hex(color)),
+        None => String::new(),
+    }
+}
+
+fn icon_set_attributes(format: &IconSetFormat, show_value: bool) -> String {
+    let mut attributes = String::new();
+    if !show_value {
+        attributes.push_str(r#" showValue="0""#);
+    }
+    match format.percent {
+        Some(false) => attributes.push_str(r#" percent="0""#),
+        Some(true) => attributes.push_str(r#" percent="1""#),
+        None => {}
+    }
+    if format.reverse {
+        attributes.push_str(r#" reverse="1""#);
+    }
+    attributes
+}
+
+const EXTENDED_ICON_SETS: &[&str] = &["3Triangles", "3Stars", "5Boxes"];
+
+fn icon_set_x14_xml(
+    range: &str,
+    excel_priority: u32,
+    set_name: &str,
+    format: &IconSetFormat,
+    show_value: bool,
+    cfvos: Vec<(&Cfvo, bool)>,
+    guid: &str,
+) -> String {
+    let custom = if format.custom_icons.is_some() {
+        r#" custom="1""#
+    } else {
+        ""
+    };
+    let attributes = icon_set_attributes(format, show_value);
+    let values: String = cfvos
+        .iter()
+        .map(|(cfvo, strict)| cfvo_x14_gte_xml(cfvo, *strict))
+        .collect();
+    let icons: String = format
+        .custom_icons
+        .iter()
+        .flatten()
+        .map(|(set, id)| format!(r#"<x14:cfIcon iconSet="{set}" iconId="{id}"/>"#))
+        .collect();
+    format!(
+        r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="iconSet" priority="{excel_priority}" id="{guid}"><x14:iconSet iconSet="{set_name}"{custom}{attributes}>{values}{icons}</x14:iconSet></x14:cfRule><xm:sqref>{range}</xm:sqref></x14:conditionalFormatting>"#
+    )
 }
 
 fn color_xml(color: &Color) -> String {
@@ -234,8 +296,30 @@ fn icon_rating_set_name(icon: &Icon, count: usize) -> Option<&'static str> {
     }
 }
 
+fn data_bar_lengths(format: &DataBarFormat) -> String {
+    let mut attributes = String::new();
+    if let Some(length) = format.min_length {
+        attributes.push_str(&format!(r#" minLength="{length}""#));
+    }
+    if let Some(length) = format.max_length {
+        attributes.push_str(&format!(r#" maxLength="{length}""#));
+    }
+    attributes
+}
+
 fn make_guid(idx: usize) -> String {
     format!("{{{:08X}-0000-0000-0000-000000000000}}", idx + 1)
+}
+
+fn average_attributes(equal_average: bool, std_dev: u32) -> String {
+    let mut attributes = String::new();
+    if std_dev > 0 {
+        attributes.push_str(&format!(r#" stdDev="{std_dev}""#));
+    }
+    if equal_average {
+        attributes.push_str(r#" equalAverage="1""#);
+    }
+    attributes
 }
 
 fn stop_if_true_attr(stop: bool) -> &'static str {
@@ -306,19 +390,25 @@ fn build_cf_rule_xml(
         CfRule::AboveAverage {
             dxf_id,
             stop_if_true,
+            equal_average,
+            std_dev,
         } => {
             let sif = stop_if_true_attr(*stop_if_true);
+            let extra = average_attributes(*equal_average, *std_dev);
             format!(
-                r#"<conditionalFormatting sqref="{range}"><cfRule type="aboveAverage" dxfId="{dxf_id}" priority="{excel_priority}"{sif}/></conditionalFormatting>"#
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="aboveAverage" dxfId="{dxf_id}" priority="{excel_priority}"{sif}{extra}/></conditionalFormatting>"#
             )
         }
         CfRule::BelowAverage {
             dxf_id,
             stop_if_true,
+            equal_average,
+            std_dev,
         } => {
             let sif = stop_if_true_attr(*stop_if_true);
+            let extra = average_attributes(*equal_average, *std_dev);
             format!(
-                r#"<conditionalFormatting sqref="{range}"><cfRule type="aboveAverage" dxfId="{dxf_id}" priority="{excel_priority}" aboveAverage="0"{sif}/></conditionalFormatting>"#
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="aboveAverage" dxfId="{dxf_id}" priority="{excel_priority}" aboveAverage="0"{sif}{extra}/></conditionalFormatting>"#
             )
         }
         CfRule::Top10 {
@@ -455,13 +545,11 @@ fn build_cf_rule_xml(
             min,
             max,
             positive_color,
-            negative_color,
             is_gradient,
             show_value,
+            format,
+            ..
         } => {
-            let guid = make_guid(*databar_guid_idx);
-            *databar_guid_idx += 1;
-
             let min_cfvo = min
                 .as_ref()
                 .map(cfvo_xml)
@@ -472,15 +560,49 @@ fn build_cf_rule_xml(
                 .unwrap_or_else(|| r#"<cfvo type="max"/>"#.to_string());
             let pos_color = color_xml(positive_color);
             let show_val = if !show_value { r#" showValue="0""# } else { "" };
+            let lengths = data_bar_lengths(format);
+
+            let Some(x14) = &format.x14 else {
+                return Some(format!(
+                    r#"<conditionalFormatting sqref="{range}"><cfRule type="dataBar" priority="{excel_priority}"><dataBar{lengths}{show_val}>{min_cfvo}{max_cfvo}{pos_color}</dataBar></cfRule></conditionalFormatting>"#
+                ));
+            };
+            let guid = make_guid(*databar_guid_idx);
+            *databar_guid_idx += 1;
 
             let ext_ref = format!(
                 r#"<extLst><ext uri="{{B025F937-C7B1-47D3-B67F-A62EFF666E3E}}" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:id>{guid}</x14:id></ext></extLst>"#
             );
             let main = format!(
-                r#"<conditionalFormatting sqref="{range}"><cfRule type="dataBar" priority="{excel_priority}"><dataBar{show_val}>{min_cfvo}{max_cfvo}{pos_color}</dataBar>{ext_ref}</cfRule></conditionalFormatting>"#
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="dataBar" priority="{excel_priority}"><dataBar{lengths}{show_val}>{min_cfvo}{max_cfvo}{pos_color}</dataBar>{ext_ref}</cfRule></conditionalFormatting>"#
             );
 
-            let gradient_attr = if !is_gradient { r#" gradient="0""# } else { "" };
+            let mut attributes = format!(
+                r#" minLength="{}" maxLength="{}""#,
+                x14.min_length, x14.max_length
+            );
+            if x14.border {
+                attributes.push_str(r#" border="1""#);
+            }
+            if !is_gradient {
+                attributes.push_str(r#" gradient="0""#);
+            }
+            match x14.direction {
+                DataBarDirection::LeftToRight => attributes.push_str(r#" direction="leftToRight""#),
+                DataBarDirection::RightToLeft => attributes.push_str(r#" direction="rightToLeft""#),
+                DataBarDirection::Context => {}
+            }
+            if x14.negative_same_as_positive {
+                attributes.push_str(r#" negativeBarColorSameAsPositive="1""#);
+            }
+            if !x14.negative_border_same_as_positive {
+                attributes.push_str(r#" negativeBarBorderColorSameAsPositive="0""#);
+            }
+            match x14.axis {
+                DataBarAxis::Middle => attributes.push_str(r#" axisPosition="middle""#),
+                DataBarAxis::None => attributes.push_str(r#" axisPosition="none""#),
+                DataBarAxis::Automatic => {}
+            }
             let x14_min = min
                 .as_ref()
                 .map(cfvo_x14_xml)
@@ -489,12 +611,15 @@ fn build_cf_rule_xml(
                 .as_ref()
                 .map(cfvo_x14_xml)
                 .unwrap_or_else(|| r#"<x14:cfvo type="autoMax"/>"#.to_string());
-            let neg_color_xml = format!(
-                r#"<x14:negativeFillColor {} />"#,
-                color_to_hex(negative_color)
+            let colors = format!(
+                "{}{}{}{}",
+                x14_color_xml("borderColor", &x14.border_color),
+                x14_color_xml("negativeFillColor", &x14.negative_fill),
+                x14_color_xml("negativeBorderColor", &x14.negative_border_color),
+                x14_color_xml("axisColor", &x14.axis_color),
             );
             let x14_entry = format!(
-                r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="dataBar" id="{guid}"><x14:dataBar minLength="0" maxLength="100"{gradient_attr}>{x14_min}{x14_max}{neg_color_xml}<x14:axisColor rgb="FF000000"/></x14:dataBar></x14:cfRule><xm:sqref>{range}</xm:sqref></x14:conditionalFormatting>"#
+                r#"<x14:conditionalFormatting xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><x14:cfRule type="dataBar" id="{guid}"><x14:dataBar{attributes}>{x14_min}{x14_max}{colors}</x14:dataBar></x14:cfRule><xm:sqref>{range}</xm:sqref></x14:conditionalFormatting>"#
             );
             x14_parts.push(x14_entry);
             main
@@ -502,33 +627,70 @@ fn build_cf_rule_xml(
         CfRule::IconSet {
             thresholds,
             show_value,
+            format,
         } => {
-            let set_name = icon_set_name_from_thresholds(thresholds)?;
-            // Known named set → standard conditionalFormatting element.
-            let show_val = if !show_value { r#" showValue="0""# } else { "" };
+            let set_name = format
+                .set
+                .as_deref()
+                .or_else(|| icon_set_name_from_thresholds(thresholds))?;
+            if format.custom_icons.is_some() || EXTENDED_ICON_SETS.contains(&set_name) {
+                let guid = make_guid(*databar_guid_idx);
+                *databar_guid_idx += 1;
+                x14_parts.push(icon_set_x14_xml(
+                    range,
+                    excel_priority,
+                    set_name,
+                    format,
+                    *show_value,
+                    thresholds.iter().map(|t| (&t.cfvo, t.is_strict)).collect(),
+                    &guid,
+                ));
+                return None;
+            }
+            let attributes = icon_set_attributes(format, *show_value);
             let cfvos: String = thresholds
                 .iter()
                 .map(|t| cfvo_with_gte_xml(&t.cfvo, t.is_strict))
                 .collect();
             format!(
-                r#"<conditionalFormatting sqref="{range}"><cfRule type="iconSet" priority="{excel_priority}"><iconSet iconSet="{set_name}"{show_val}>{cfvos}</iconSet></cfRule></conditionalFormatting>"#
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="iconSet" priority="{excel_priority}"><iconSet iconSet="{set_name}"{attributes}>{cfvos}</iconSet></cfRule></conditionalFormatting>"#
             )
         }
         CfRule::IconRating {
             icon,
             thresholds,
             show_value,
+            format,
             ..
         } => {
-            let set_name = icon_rating_set_name(icon, thresholds.len())?;
-            // Known rating set → standard conditionalFormatting element.
-            let show_val = if !show_value { r#" showValue="0""# } else { "" };
+            let set_name = format
+                .set
+                .as_deref()
+                .or_else(|| icon_rating_set_name(icon, thresholds.len()))?;
+            if EXTENDED_ICON_SETS.contains(&set_name) {
+                let guid = make_guid(*databar_guid_idx);
+                *databar_guid_idx += 1;
+                x14_parts.push(icon_set_x14_xml(
+                    range,
+                    excel_priority,
+                    set_name,
+                    format,
+                    *show_value,
+                    thresholds
+                        .iter()
+                        .map(|(cfvo, strict)| (cfvo, *strict))
+                        .collect(),
+                    &guid,
+                ));
+                return None;
+            }
+            let attributes = icon_set_attributes(format, *show_value);
             let cfvos: String = thresholds
                 .iter()
                 .map(|(cfvo, is_strict)| cfvo_with_gte_xml(cfvo, *is_strict))
                 .collect();
             format!(
-                r#"<conditionalFormatting sqref="{range}"><cfRule type="iconSet" priority="{excel_priority}"><iconSet iconSet="{set_name}"{show_val}>{cfvos}</iconSet></cfRule></conditionalFormatting>"#
+                r#"<conditionalFormatting sqref="{range}"><cfRule type="iconSet" priority="{excel_priority}"><iconSet iconSet="{set_name}"{attributes}>{cfvos}</iconSet></cfRule></conditionalFormatting>"#
             )
         }
     };

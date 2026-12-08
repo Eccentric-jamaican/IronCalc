@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod attributes;
 mod average;
 mod cell_is;
 mod duplicates;
@@ -10,6 +11,7 @@ mod stop_if_true;
 mod text;
 mod time_period;
 mod top_bottom;
+mod value_kinds;
 
 use crate::{
     cf_types::{CfRule, CfRuleInput, Cfvo, ColorScaleThreshold, Icon, ValueOperator},
@@ -53,6 +55,7 @@ fn data_bar_rule() -> CfRuleInput {
         negative_color: Color::Rgb("#FF0000".to_string()),
         is_gradient: true,
         show_value: true,
+        format: Default::default(),
     }
 }
 
@@ -282,8 +285,8 @@ fn test_data_bar_applies() {
 
     let style_a1 = model.get_extended_style_for_cell(0, 1, 1).unwrap();
     let style_a5 = model.get_extended_style_for_cell(0, 5, 1).unwrap();
-    assert_eq!(style_a1.data_bar.unwrap().value, 0.0);
-    assert_eq!(style_a5.data_bar.unwrap().value, 1.0);
+    assert!((style_a1.data_bar.unwrap().value - 0.1).abs() < 1e-9);
+    assert!((style_a5.data_bar.unwrap().value - 0.9).abs() < 1e-9);
 }
 
 #[test]
@@ -953,6 +956,7 @@ fn test_icon_rating_count() {
                     (Cfvo::Percent(67.0), true),
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();

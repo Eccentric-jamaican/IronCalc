@@ -467,6 +467,7 @@ fn displace_cf_rule_formulas(
             negative_color,
             is_gradient,
             show_value,
+            format,
         } => CfRule::DataBar {
             min: min.map(|c| displace_cfvo(parser, c, context, data)),
             max: max.map(|c| displace_cfvo(parser, c, context, data)),
@@ -474,10 +475,12 @@ fn displace_cf_rule_formulas(
             negative_color,
             is_gradient,
             show_value,
+            format,
         },
         CfRule::IconSet {
             thresholds,
             show_value,
+            format,
         } => CfRule::IconSet {
             thresholds: thresholds
                 .into_iter()
@@ -487,12 +490,14 @@ fn displace_cf_rule_formulas(
                 })
                 .collect(),
             show_value,
+            format,
         },
         CfRule::IconRating {
             icon,
             color,
             thresholds,
             show_value,
+            format,
         } => CfRule::IconRating {
             icon,
             color,
@@ -501,6 +506,7 @@ fn displace_cf_rule_formulas(
                 .map(|(cfvo, strict)| (displace_cfvo(parser, cfvo, context, data), strict))
                 .collect(),
             show_value,
+            format,
         },
         // No formula fields in remaining variants
         other => other,

@@ -30,6 +30,7 @@ fn data_bar() -> CfRuleInput {
         negative_color: Color::Rgb("#FF0000".to_string()),
         is_gradient: true,
         show_value: true,
+        format: Default::default(),
     }
 }
 
@@ -409,6 +410,7 @@ fn test_icon_rating_uses_thresholds() {
                     (Cfvo::Number(60.0), true), // >= 60 → count ≥ 4
                     (Cfvo::Number(80.0), true), // >= 80 → count = 5
                 ],
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -445,6 +447,7 @@ fn test_icon_rating_count_from_cell_value() {
                     (Cfvo::Number(4.0), true),
                     (Cfvo::Number(5.0), true),
                 ],
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -486,6 +489,7 @@ fn test_icon_rating_clamps_to_max() {
                     (Cfvo::Number(5.0), true),
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -1020,6 +1024,7 @@ fn insert_row_updates_cfvo_formula_in_data_bar() {
                 negative_color: Color::Rgb("#FF0000".to_string()),
                 is_gradient: true,
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();
@@ -1105,6 +1110,7 @@ fn data_bar_alt() -> CfRuleInput {
         negative_color: Color::Rgb("#654321".to_string()),
         is_gradient: false,
         show_value: false,
+        format: Default::default(),
     }
 }
 
@@ -1220,4 +1226,163 @@ fn test_undo_redo_lower_priority() {
 
     model.redo().unwrap();
     assert_eq!(priorities(&model), vec![2, 1]);
+}
+
+fn ids(model: &crate::UserModel) -> Vec<String> {
+    model
+        .get_conditional_formatting_list(0)
+        .unwrap()
+        .into_iter()
+        .map(|view| view.id)
+        .collect()
+}
+
+fn id_at(model: &crate::UserModel, range: &str) -> String {
+    model
+        .get_conditional_formatting_list(0)
+        .unwrap()
+        .into_iter()
+        .find(|view| view.range == range)
+        .unwrap()
+        .id
+}
+
+#[test]
+fn a_rule_keeps_its_id_through_every_edit_move_undo_and_redo() {
+    let mut model = new_empty_user_model();
+    for range in ["A1:A5", "B1:B5", "C1:C5"] {
+        model
+            .add_conditional_formatting(0, range, color_scale())
+            .unwrap();
+    }
+    let (a, b, c) = (
+        id_at(&model, "A1:A5"),
+        id_at(&model, "B1:B5"),
+        id_at(&model, "C1:C5"),
+    );
+    assert!(!a.is_empty() && a != b && b != c && a != c);
+
+    let index_of = |model: &crate::UserModel, id: &str| {
+        model
+            .get_conditional_formatting_list(0)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.id == id)
+            .unwrap()
+            .index as u32
+    };
+
+    model
+        .update_conditional_formatting(0, index_of(&model, &b), "B1:B9", color_scale())
+        .unwrap();
+    assert_eq!(id_at(&model, "B1:B9"), b);
+
+    model
+        .raise_conditional_formatting_priority(0, index_of(&model, &a))
+        .unwrap();
+    assert_eq!(ids(&model).len(), 3);
+    assert_eq!(id_at(&model, "A1:A5"), a);
+
+    model
+        .delete_conditional_formatting(0, index_of(&model, &b))
+        .unwrap();
+    assert_eq!(id_at(&model, "A1:A5"), a);
+    assert_eq!(id_at(&model, "C1:C5"), c);
+    assert!(!ids(&model).contains(&b));
+
+    model.undo().unwrap();
+    assert_eq!(id_at(&model, "B1:B9"), b);
+    model.redo().unwrap();
+    assert!(!ids(&model).contains(&b));
+    model.undo().unwrap();
+    model.undo().unwrap();
+    model.undo().unwrap();
+    assert_eq!(id_at(&model, "A1:A5"), a);
+    assert_eq!(id_at(&model, "B1:B5"), b);
+    assert_eq!(id_at(&model, "C1:C5"), c);
+}
+
+#[test]
+fn rules_read_without_ids_are_named_the_same_way_every_time() {
+    let mut model = new_empty_user_model();
+    for range in ["A1:A5", "B1:B5"] {
+        model
+            .add_conditional_formatting(0, range, color_scale())
+            .unwrap();
+    }
+    let mut workbook = model.get_model().workbook.clone();
+    for rule in &mut workbook.worksheets[0].conditional_formatting {
+        rule.id = String::new();
+    }
+    let first = crate::Model::from_workbook(workbook.clone(), "en").unwrap();
+    let second = crate::Model::from_workbook(workbook, "en").unwrap();
+    let names = |model: &crate::Model| -> Vec<String> {
+        model
+            .get_conditional_formatting_list(0)
+            .unwrap()
+            .into_iter()
+            .map(|view| view.id)
+            .collect()
+    };
+    assert_eq!(names(&first), names(&second));
+    assert!(names(&first).iter().all(|id| !id.is_empty()));
+    let all = names(&first);
+    assert_ne!(all[0], all[1]);
+}
+
+#[test]
+fn an_edit_undone_through_its_diffs_after_another_rule_was_deleted_reaches_the_edited_rule() {
+    let mut model = new_empty_user_model();
+    for range in ["A1:A5", "B1:B5", "C1:C5"] {
+        model
+            .add_conditional_formatting(0, range, color_scale())
+            .unwrap();
+    }
+    model.flush_send_queue();
+    let at = |model: &crate::UserModel, range: &str| {
+        model
+            .get_conditional_formatting_list(0)
+            .unwrap()
+            .into_iter()
+            .find(|view| view.range == range)
+            .unwrap()
+            .index as u32
+    };
+    let (a, c) = (at(&model, "A1:A5"), at(&model, "C1:C5"));
+    model
+        .update_conditional_formatting(0, c, "C1:C9", color_scale())
+        .unwrap();
+    let edit = model.flush_send_queue();
+    let a_id = id_at(&model, "A1:A5");
+    model.delete_conditional_formatting(0, a).unwrap();
+    model.flush_send_queue();
+    let undo = crate::UserModel::invert_diffs(&edit).unwrap();
+    model.apply_external_diffs(&undo).unwrap();
+    let ranges: Vec<String> = model
+        .get_conditional_formatting_list(0)
+        .unwrap()
+        .into_iter()
+        .map(|view| view.range)
+        .collect();
+    assert!(ranges.contains(&"C1:C5".to_owned()), "{ranges:?}");
+    assert!(ranges.contains(&"B1:B5".to_owned()), "{ranges:?}");
+    assert_eq!(ranges.len(), 2, "{ranges:?}");
+    assert!(!ids(&model).contains(&a_id));
+}
+
+#[test]
+fn a_rule_added_under_a_given_id_keeps_it_and_a_taken_id_is_refused() {
+    let mut model = new_empty_user_model();
+    model
+        .add_conditional_formatting_named(0, "A1:A5", color_scale(), "kept".to_owned())
+        .unwrap();
+    assert_eq!(id_at(&model, "A1:A5"), "kept");
+    let taken =
+        model.add_conditional_formatting_named(0, "B1:B5", color_scale(), "kept".to_owned());
+    assert!(taken.is_err());
+    assert_eq!(ids(&model).len(), 1);
+    model.undo().unwrap();
+    assert!(ids(&model).is_empty());
+    model.redo().unwrap();
+    assert_eq!(id_at(&model, "A1:A5"), "kept");
 }

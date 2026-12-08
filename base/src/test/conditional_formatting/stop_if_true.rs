@@ -28,6 +28,7 @@ fn data_bar_rule() -> CfRuleInput {
         negative_color: Color::Rgb("#FF0000".to_string()),
         is_gradient: true,
         show_value: true,
+        format: Default::default(),
     }
 }
 

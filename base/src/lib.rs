@@ -51,6 +51,7 @@ mod actions;
 mod arithmetic;
 mod cast;
 mod conditional_formatting;
+mod conditional_probe;
 mod constants;
 mod cut_paste;
 mod evaluation;

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use super::xml::XmlNode;
 use ironcalc_base::cf_types::{
-    icon_set_icons, CfRule, Cfvo, ColorScaleThreshold, ConditionalFormatting, Icon, IconThreshold,
+    fresh_rule_id, icon_set_icons, CfRule, Cfvo, ColorScaleThreshold, ConditionalFormatting,
+    DataBarAxis, DataBarDirection, DataBarFormat, DataBarX14, Icon, IconSetFormat, IconThreshold,
     PeriodType, TextOperator, ValueOperator,
 };
 
@@ -62,6 +63,22 @@ struct DataBarExt {
     max: Option<Cfvo>,
     negative_color: Color,
     is_gradient: bool,
+    x14: DataBarX14,
+}
+
+fn parse_flag(node: &XmlNode, name: &str, default: bool) -> bool {
+    match node.attribute(name) {
+        Some("1") | Some("true") => true,
+        Some("0") | Some("false") => false,
+        _ => default,
+    }
+}
+
+fn parse_x14_color(node: &XmlNode, name: &str, theme: &Theme) -> Option<Color> {
+    node.children()
+        .find(|n| n.has_tag_name(name))
+        .and_then(|n| get_color(n, theme).ok())
+        .filter(|c| c.is_some())
 }
 
 /// Pre-parses the worksheet-level `<extLst>` for x14 extended data bar rules.
@@ -94,12 +111,49 @@ fn parse_x14_data_bars(ws: &XmlNode, theme: &Theme) -> HashMap<String, DataBarEx
                         let mut cfvo_iter = db_node.children().filter(|n| n.has_tag_name("cfvo"));
                         let min = cfvo_iter.next().map(parse_cfvo_x14).unwrap_or(None);
                         let max = cfvo_iter.next().map(parse_cfvo_x14).unwrap_or(None);
-                        let negative_color = db_node
-                            .children()
-                            .find(|n| n.has_tag_name("negativeFillColor"))
-                            .and_then(|n| get_color(n, theme).ok())
-                            .filter(|c| c.is_some())
+                        let negative_fill = parse_x14_color(db_node, "negativeFillColor", theme);
+                        let negative_color = negative_fill
+                            .clone()
                             .unwrap_or(Color::Rgb("#FF0000".to_string()));
+                        let x14 = DataBarX14 {
+                            min_length: db_node
+                                .attribute("minLength")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(0),
+                            max_length: db_node
+                                .attribute("maxLength")
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(100),
+                            border: parse_flag(db_node, "border", false),
+                            border_color: parse_x14_color(db_node, "borderColor", theme),
+                            negative_fill,
+                            negative_border_color: parse_x14_color(
+                                db_node,
+                                "negativeBorderColor",
+                                theme,
+                            ),
+                            negative_same_as_positive: parse_flag(
+                                db_node,
+                                "negativeBarColorSameAsPositive",
+                                false,
+                            ),
+                            negative_border_same_as_positive: parse_flag(
+                                db_node,
+                                "negativeBarBorderColorSameAsPositive",
+                                true,
+                            ),
+                            axis: match db_node.attribute("axisPosition") {
+                                Some("middle") => DataBarAxis::Middle,
+                                Some("none") => DataBarAxis::None,
+                                _ => DataBarAxis::Automatic,
+                            },
+                            axis_color: parse_x14_color(db_node, "axisColor", theme),
+                            direction: match db_node.attribute("direction") {
+                                Some("leftToRight") => DataBarDirection::LeftToRight,
+                                Some("rightToLeft") => DataBarDirection::RightToLeft,
+                                _ => DataBarDirection::Context,
+                            },
+                        };
                         map.insert(
                             id,
                             DataBarExt {
@@ -107,6 +161,7 @@ fn parse_x14_data_bars(ws: &XmlNode, theme: &Theme) -> HashMap<String, DataBarEx
                                 max,
                                 negative_color,
                                 is_gradient,
+                                x14,
                             },
                         );
                     }
@@ -122,6 +177,9 @@ fn parse_x14_data_bars(ws: &XmlNode, theme: &Theme) -> HashMap<String, DataBarEx
 /// Unrecognized sets (e.g. 5Signal) fall back to Circle.
 fn icon_from_excel_id(icon_set: &str, icon_id: u32) -> (Icon, Color) {
     let s = |c: &'static str| Color::Rgb(c.to_string());
+    if icon_set == "NoIcons" {
+        return (Icon::Blank, Color::None);
+    }
     // Standard sets are already in icon_set_icons, indexed from lowest to highest.
     if let Some(icons) = icon_set_icons(icon_set) {
         if let Some((icon, color)) = icons.get(icon_id as usize) {
@@ -236,6 +294,7 @@ fn parse_x14_standalone_rules(
                             range: range.clone(),
                             cf_rule,
                             priority,
+                            id: fresh_rule_id(),
                         });
                     }
                 }
@@ -253,6 +312,16 @@ fn parse_x14_icon_set_rule(rule: &XmlNode) -> Option<CfRule> {
     let icon_set_attr = is_node.attribute("iconSet").unwrap_or("3TrafficLights1");
     let is_custom = is_node.attribute("custom") == Some("1");
     let show_value = is_node.attribute("showValue") != Some("0");
+    let mut format = IconSetFormat {
+        set: Some(icon_set_attr.to_string()),
+        reverse: is_node.attribute("reverse") == Some("1"),
+        percent: match is_node.attribute("percent") {
+            Some("0") => Some(false),
+            Some("1") => Some(true),
+            _ => None,
+        },
+        custom_icons: None,
+    };
 
     // cfvo values live in <xm:f> children.
     // is_strict=true → >= (gte="1", default); is_strict=false → > (gte="0")
@@ -271,23 +340,27 @@ fn parse_x14_icon_set_rule(rule: &XmlNode) -> Option<CfRule> {
     }
 
     if is_custom {
-        // Explicit per-icon overrides via <x14:cfIcon iconSet="..." iconId="..."/>
-        let icon_list: Vec<(Icon, Color)> = is_node
+        let sources: Vec<(String, i32)> = is_node
             .children()
             .filter(|n| n.has_tag_name("cfIcon"))
             .map(|n| {
                 let set = n.attribute("iconSet").unwrap_or("3TrafficLights1");
                 let id = n
                     .attribute("iconId")
-                    .and_then(|s| s.parse::<u32>().ok())
+                    .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(0);
-                icon_from_excel_id(set, id)
+                (set.to_string(), id)
             })
             .collect();
 
-        if icon_list.is_empty() {
+        if sources.is_empty() {
             return None;
         }
+        let icon_list: Vec<(Icon, Color)> = sources
+            .iter()
+            .map(|(set, id)| icon_from_excel_id(set, u32::try_from(*id).unwrap_or(0)))
+            .collect();
+        format.custom_icons = Some(sources);
 
         let thresholds: Vec<IconThreshold> = icon_list
             .into_iter()
@@ -303,6 +376,7 @@ fn parse_x14_icon_set_rule(rule: &XmlNode) -> Option<CfRule> {
         Some(CfRule::IconSet {
             thresholds,
             show_value,
+            format,
         })
     } else if rating_count(icon_set_attr).is_some() {
         let (icon, color) = rating_icon_color(icon_set_attr);
@@ -311,6 +385,7 @@ fn parse_x14_icon_set_rule(rule: &XmlNode) -> Option<CfRule> {
             color,
             thresholds: cfvo_with_strict,
             show_value,
+            format,
         })
     } else {
         let icon_colors = icon_set_icons(icon_set_attr)?;
@@ -327,6 +402,7 @@ fn parse_x14_icon_set_rule(rule: &XmlNode) -> Option<CfRule> {
         Some(CfRule::IconSet {
             thresholds,
             show_value,
+            format,
         })
     }
 }
@@ -512,15 +588,24 @@ pub(super) fn load_conditional_formatting(
                     }
                 }
                 "aboveAverage" => {
+                    let equal_average = cf_rule.attribute("equalAverage") == Some("1");
+                    let std_dev = cf_rule
+                        .attribute("stdDev")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(0);
                     if cf_rule.attribute("aboveAverage") == Some("0") {
                         CfRule::BelowAverage {
                             dxf_id,
                             stop_if_true,
+                            equal_average,
+                            std_dev,
                         }
                     } else {
                         CfRule::AboveAverage {
                             dxf_id,
                             stop_if_true,
+                            equal_average,
+                            std_dev,
                         }
                     }
                 }
@@ -580,21 +665,25 @@ pub(super) fn load_conditional_formatting(
                         .and_then(|ex| ex.children().find(|n| n.has_tag_name("id")))
                         .and_then(|id| id.text())
                         .map(|s| s.to_string());
-                    let (min, max, negative_color, is_gradient) =
+                    let (min, max, negative_color, is_gradient, x14) =
                         match x14_id.as_deref().and_then(|id| x14_data_bars.get(id)) {
                             Some(ext) => (
                                 ext.min.clone(),
                                 ext.max.clone(),
                                 ext.negative_color.clone(),
                                 ext.is_gradient,
+                                Some(ext.x14.clone()),
                             ),
                             None => (
                                 simple_cfvos.first().cloned(),
                                 simple_cfvos.get(1).cloned(),
                                 Color::Rgb("#FF0000".to_string()),
                                 true,
+                                None,
                             ),
                         };
+                    let length =
+                        |name: &str| db.attribute(name).and_then(|s| s.parse::<u32>().ok());
                     CfRule::DataBar {
                         min,
                         max,
@@ -602,6 +691,11 @@ pub(super) fn load_conditional_formatting(
                         negative_color,
                         is_gradient,
                         show_value,
+                        format: DataBarFormat {
+                            min_length: length("minLength"),
+                            max_length: length("maxLength"),
+                            x14,
+                        },
                     }
                 }
                 "iconSet" => {
@@ -616,6 +710,16 @@ pub(super) fn load_conditional_formatting(
                     // Missing iconSet attribute defaults to 3TrafficLights1 per OOXML spec.
                     let icon_set_attr = is_node.attribute("iconSet").unwrap_or("3TrafficLights1");
                     let show_value = is_node.attribute("showValue") != Some("0");
+                    let format = IconSetFormat {
+                        set: Some(icon_set_attr.to_string()),
+                        reverse: is_node.attribute("reverse") == Some("1"),
+                        percent: match is_node.attribute("percent") {
+                            Some("0") => Some(false),
+                            Some("1") => Some(true),
+                            _ => None,
+                        },
+                        custom_icons: None,
+                    };
 
                     // Collect cfvo nodes.
                     // is_strict=true → >= (gte="1", default); is_strict=false → > (gte="0")
@@ -640,6 +744,7 @@ pub(super) fn load_conditional_formatting(
                             color,
                             thresholds,
                             show_value,
+                            format,
                         }
                     } else {
                         let icon_colors = match icon_set_icons(icon_set_attr) {
@@ -659,6 +764,7 @@ pub(super) fn load_conditional_formatting(
                         CfRule::IconSet {
                             thresholds,
                             show_value,
+                            format,
                         }
                     }
                 }
@@ -718,6 +824,7 @@ pub(super) fn load_conditional_formatting(
                 range: range.clone(),
                 cf_rule: rule,
                 priority,
+                id: fresh_rule_id(),
             });
         }
     }

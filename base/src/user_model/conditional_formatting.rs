@@ -35,9 +35,23 @@ impl<'a> UserModel<'a> {
         range: &str,
         rule: CfRuleInput,
     ) -> Result<(), String> {
-        let priority = self.model.add_conditional_formatting(sheet, range, rule)?;
+        self.add_conditional_formatting_named(sheet, range, rule, crate::cf_types::fresh_rule_id())
+    }
+
+    /// Adds a CF rule under the given id, which must not be taken by another rule
+    /// on `sheet`.
+    pub fn add_conditional_formatting_named(
+        &mut self,
+        sheet: u32,
+        range: &str,
+        rule: CfRuleInput,
+        id: String,
+    ) -> Result<(), String> {
+        let priority = self
+            .model
+            .add_conditional_formatting_named(sheet, range, rule, id)?;
         // Read back the stored entry so the Diff contains the dxf_id that was assigned.
-        let stored_rule = self
+        let (stored_rule, id) = self
             .model
             .workbook
             .worksheet(sheet)
@@ -46,17 +60,21 @@ impl<'a> UserModel<'a> {
                 ws.conditional_formatting
                     .iter()
                     .find(|cf| cf.priority == priority)
-                    .map(|cf| cf.cf_rule.clone())
+                    .map(|cf| (cf.cf_rule.clone(), cf.id.clone()))
             })
-            .unwrap_or(CfRule::DuplicateValues {
-                dxf_id: 0,
-                stop_if_true: false,
-            });
+            .unwrap_or((
+                CfRule::DuplicateValues {
+                    dxf_id: 0,
+                    stop_if_true: false,
+                },
+                String::new(),
+            ));
         self.push_diff_list(vec![Diff::AddConditionalFormatting {
             sheet,
             range: range.to_string(),
             rule: Box::new(stored_rule),
             priority,
+            id,
         }]);
         self.evaluate_if_not_paused();
         Ok(())
@@ -73,6 +91,7 @@ impl<'a> UserModel<'a> {
             old_range: old.range,
             old_rule: Box::new(old.cf_rule),
             old_priority: old.priority,
+            id: old.id,
         }]);
         self.evaluate_if_not_paused();
         Ok(())
@@ -89,6 +108,7 @@ impl<'a> UserModel<'a> {
         let old =
             self.model
                 .update_conditional_formatting(sheet, index as usize, new_range, new_rule)?;
+        let id = old.id.clone();
         // Read back the stored entry so the Diff contains the dxf_id that was assigned.
         let stored_rule = self
             .model
@@ -112,6 +132,7 @@ impl<'a> UserModel<'a> {
             old_priority: old.priority,
             new_range: new_range.to_string(),
             new_rule: Box::new(stored_rule),
+            id,
         }]);
         self.evaluate_if_not_paused();
         Ok(())
@@ -157,6 +178,14 @@ impl<'a> UserModel<'a> {
             .iter()
             .map(|cf| cf.priority)
             .collect();
+        let named: Vec<String> = self
+            .model
+            .workbook
+            .worksheet(sheet)?
+            .conditional_formatting
+            .iter()
+            .map(|cf| cf.id.clone())
+            .collect();
         if raise {
             self.model
                 .raise_conditional_formatting_priority(sheet, index as usize)?;
@@ -184,6 +213,8 @@ impl<'a> UserModel<'a> {
                 index_b: b as u32,
                 priority_a: before[a],
                 priority_b: before[b],
+                id_a: named[a].clone(),
+                id_b: named[b].clone(),
             }]);
         }
         self.evaluate_if_not_paused();

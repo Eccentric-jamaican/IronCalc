@@ -1964,6 +1964,7 @@ impl<'a> Model<'a> {
             links: HashMap::new(),
         };
 
+        model.name_unnamed_conditional_formats();
         model.parse_formulas();
         model.parse_defined_names();
         model.evaluate_conditional_formatting();

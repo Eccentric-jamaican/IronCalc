@@ -597,6 +597,7 @@ impl<'a> UserModel<'a> {
                     old_priority: old_cf.priority,
                     new_range,
                     new_rule: Box::new(new_rule),
+                    id: old_cf.id,
                 });
             }
         } else {
@@ -650,6 +651,7 @@ impl<'a> UserModel<'a> {
                 selected_column,
             );
             for (new_range, new_rule) in cf_copies {
+                let id = crate::cf_types::fresh_rule_id();
                 let priority = self
                     .model
                     .workbook
@@ -668,12 +670,14 @@ impl<'a> UserModel<'a> {
                         range: new_range.clone(),
                         cf_rule: new_rule.clone(),
                         priority,
+                        id: id.clone(),
                     });
                 diff_list.push(Diff::AddConditionalFormatting {
                     sheet,
                     range: new_range,
                     rule: Box::new(new_rule),
                     priority,
+                    id,
                 });
             }
         }

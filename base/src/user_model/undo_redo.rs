@@ -12,6 +12,14 @@ use crate::{
 use crate::user_model::common::selected_sheet_after_move;
 use crate::user_model::history::{Diff, DiffList};
 
+fn rule_position(rules: &[ConditionalFormatting], id: &str, index: u32) -> Option<usize> {
+    if id.is_empty() {
+        let at = index as usize;
+        return (at < rules.len()).then_some(at);
+    }
+    rules.iter().position(|rule| rule.id == id)
+}
+
 impl<'a> UserModel<'a> {
     pub(super) fn apply_undo_diff_list(&mut self, diff_list: &DiffList) -> Result<(), String> {
         let mut needs_evaluation = false;
@@ -581,14 +589,22 @@ impl<'a> UserModel<'a> {
                     old_range,
                     old_rule,
                     old_priority,
+                    id,
                 } => {
+                    let held = self
+                        .model
+                        .workbook
+                        .worksheet(*sheet)?
+                        .conditional_formatting
+                        .len();
                     self.model.insert_conditional_formatting_at(
                         *sheet,
-                        *index as usize,
+                        (*index as usize).min(held),
                         ConditionalFormatting {
                             range: old_range.clone(),
                             cf_rule: *old_rule.clone(),
                             priority: *old_priority,
+                            id: id.clone(),
                         },
                     )?;
                     needs_evaluation = true;
@@ -599,15 +615,16 @@ impl<'a> UserModel<'a> {
                     old_range,
                     old_rule,
                     old_priority,
+                    id,
                     ..
                 } => {
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    let i = *index as usize;
-                    if i < ws.conditional_formatting.len() {
+                    if let Some(i) = rule_position(&ws.conditional_formatting, id, *index) {
                         ws.conditional_formatting[i] = ConditionalFormatting {
                             range: old_range.clone(),
                             cf_rule: *old_rule.clone(),
                             priority: *old_priority,
+                            id: ws.conditional_formatting[i].id.clone(),
                         };
                     }
                     needs_evaluation = true;
@@ -618,14 +635,16 @@ impl<'a> UserModel<'a> {
                     index_b,
                     priority_a,
                     priority_b,
+                    id_a,
+                    id_b,
                 } => {
                     // Undo: restore each rule's original priority.
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(cf) = ws.conditional_formatting.get_mut(*index_a as usize) {
-                        cf.priority = *priority_a;
+                    if let Some(at) = rule_position(&ws.conditional_formatting, id_a, *index_a) {
+                        ws.conditional_formatting[at].priority = *priority_a;
                     }
-                    if let Some(cf) = ws.conditional_formatting.get_mut(*index_b as usize) {
-                        cf.priority = *priority_b;
+                    if let Some(at) = rule_position(&ws.conditional_formatting, id_b, *index_b) {
+                        ws.conditional_formatting[at].priority = *priority_b;
                     }
                     needs_evaluation = true;
                 }
@@ -1091,6 +1110,7 @@ impl<'a> UserModel<'a> {
                     range,
                     rule,
                     priority,
+                    id,
                 } => {
                     let len = self
                         .model
@@ -1105,13 +1125,18 @@ impl<'a> UserModel<'a> {
                             range: range.clone(),
                             cf_rule: *rule.clone(),
                             priority: *priority,
+                            id: id.clone(),
                         },
                     )?;
                     needs_evaluation = true;
                 }
-                Diff::DeleteConditionalFormatting { sheet, index, .. } => {
-                    self.model
-                        .delete_conditional_formatting(*sheet, *index as usize)?;
+                Diff::DeleteConditionalFormatting {
+                    sheet, index, id, ..
+                } => {
+                    let ws = self.model.workbook.worksheet(*sheet)?;
+                    if let Some(at) = rule_position(&ws.conditional_formatting, id, *index) {
+                        self.model.delete_conditional_formatting(*sheet, at)?;
+                    }
                     needs_evaluation = true;
                 }
                 Diff::UpdateConditionalFormatting {
@@ -1119,11 +1144,11 @@ impl<'a> UserModel<'a> {
                     index,
                     new_range,
                     new_rule,
+                    id,
                     ..
                 } => {
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    let i = *index as usize;
-                    if i < ws.conditional_formatting.len() {
+                    if let Some(i) = rule_position(&ws.conditional_formatting, id, *index) {
                         ws.conditional_formatting[i].range = new_range.clone();
                         ws.conditional_formatting[i].cf_rule = *new_rule.clone();
                     }
@@ -1135,14 +1160,16 @@ impl<'a> UserModel<'a> {
                     index_b,
                     priority_a,
                     priority_b,
+                    id_a,
+                    id_b,
                 } => {
                     // Apply/redo: swap the two priorities.
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(cf) = ws.conditional_formatting.get_mut(*index_a as usize) {
-                        cf.priority = *priority_b;
+                    if let Some(at) = rule_position(&ws.conditional_formatting, id_a, *index_a) {
+                        ws.conditional_formatting[at].priority = *priority_b;
                     }
-                    if let Some(cf) = ws.conditional_formatting.get_mut(*index_b as usize) {
-                        cf.priority = *priority_a;
+                    if let Some(at) = rule_position(&ws.conditional_formatting, id_b, *index_b) {
+                        ws.conditional_formatting[at].priority = *priority_a;
                     }
                     needs_evaluation = true;
                 }

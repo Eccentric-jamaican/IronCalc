@@ -23,6 +23,8 @@ fn above_average_rule() -> CfRuleInput {
     CfRuleInput::AboveAverage {
         format: super::red_fill(),
         stop_if_true: false,
+        equal_average: false,
+        std_dev: 0,
     }
 }
 
@@ -30,6 +32,8 @@ fn below_average_rule() -> CfRuleInput {
     CfRuleInput::BelowAverage {
         format: super::red_fill(),
         stop_if_true: false,
+        equal_average: false,
+        std_dev: 0,
     }
 }
 

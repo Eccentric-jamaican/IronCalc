@@ -29,6 +29,7 @@ fn data_bar_rule() -> CfRuleInput {
         negative_color: Color::Rgb("#FF0000".to_string()),
         is_gradient: true,
         show_value: true,
+        format: Default::default(),
     }
 }
 
@@ -55,6 +56,7 @@ fn icon_set_rule() -> CfRuleInput {
             },
         ],
         show_value: true,
+        format: Default::default(),
     }
 }
 
@@ -161,7 +163,10 @@ fn test_all_three_in_same_cell() {
         "A1 should have color-scale red fill"
     );
     let db1 = s1.data_bar.expect("A1 should have a data bar");
-    assert_eq!(db1.value, 0.0, "A1 data bar should be at 0 (min)");
+    assert!(
+        (db1.value - 0.1).abs() < 1e-9,
+        "A1 data bar should be at 10% (the shortest 2007 bar)"
+    );
     let icon1 = s1.icon.expect("A1 should have an icon");
     assert_eq!(icon1.icon, Icon::ArrowDown, "A1 should show ArrowDown");
 
@@ -187,7 +192,10 @@ fn test_all_three_in_same_cell() {
         "A5 should have color-scale green fill"
     );
     let db5 = s5.data_bar.expect("A5 should have a data bar");
-    assert_eq!(db5.value, 1.0, "A5 data bar should be at 1 (max)");
+    assert!(
+        (db5.value - 0.9).abs() < 1e-9,
+        "A5 data bar should be at 90% (the longest 2007 bar)"
+    );
     let icon5 = s5.icon.expect("A5 should have an icon");
     assert_eq!(icon5.icon, Icon::ArrowUp, "A5 should show ArrowUp");
 }
@@ -264,6 +272,7 @@ fn test_higher_priority_icon_set_wins() {
                     },
                 ],
                 show_value: true,
+                format: Default::default(),
             },
         )
         .unwrap();

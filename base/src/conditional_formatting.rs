@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 
+use crate::conditional_probe::{blank, cell_is, repeat_key, text_rule, Probe};
 use crate::expressions::utils::parse_reference_a1;
 use crate::formatter::dates::{date_to_serial_number, from_excel_date};
-use crate::number_format::parse_finite_number;
+use crate::number_format::{parse_finite_number, to_excel_precision};
 use crate::{
     calc_result::CalcResult,
     cell::CellValue,
     cf_types::{
-        CfCellResult, CfDataBar, CfIcon, CfRating, CfRule, CfRuleInput, Cfvo, ColorScaleThreshold,
-        ConditionalFormatting, ConditionalFormattingView, ExtendedStyle, Icon, IconThreshold,
-        PeriodType, TextOperator, ValueOperator,
+        fresh_rule_id, CfCellResult, CfDataBar, CfIcon, CfRating, CfRule, CfRuleInput, Cfvo,
+        ColorScaleThreshold, ConditionalFormatting, ConditionalFormattingView, DataBarAxis,
+        DataBarDirection, DataBarFormat, ExtendedStyle, Icon, IconThreshold, PeriodType,
+        TextOperator, ValueOperator,
     },
     expressions::types::{CellReferenceIndex, CellReferenceRC},
     types::{Color, Dxf},
@@ -119,16 +121,56 @@ fn parse_cf_date_bound(value: &str) -> Option<f64> {
     parse_finite_number(trimmed).map(f64::floor)
 }
 
-/// Stable string key for a CellValue, used for duplicate detection.
-fn cell_value_key(v: &crate::cell::CellValue) -> Option<String> {
-    use crate::cell::CellValue;
-    match v {
-        CellValue::Number(n) => Some(format!("{n}")),
-        CellValue::String(s) => Some(s.to_lowercase()),
-        CellValue::Boolean(b) => Some(b.to_string()),
-        CellValue::None => None,
+fn has_relative_reference(formula: &str) -> bool {
+    let upper = formula.to_uppercase();
+    if ["ROW(", "COLUMN(", "OFFSET(", "INDIRECT(", "CELL("]
+        .iter()
+        .any(|name| upper.contains(name))
+    {
+        return true;
     }
+    let mut quoted = false;
+    let mut run = String::new();
+    let mut runs = Vec::new();
+    for character in formula.chars().chain(std::iter::once(' ')) {
+        if character == '"' {
+            quoted = !quoted;
+            run.clear();
+            continue;
+        }
+        if quoted {
+            continue;
+        }
+        if character.is_ascii_alphanumeric() || character == '$' {
+            run.push(character);
+        } else if !run.is_empty() {
+            runs.push(std::mem::take(&mut run));
+        }
+    }
+    runs.iter().any(|run| {
+        let body = run.strip_prefix('$');
+        let (column_absolute, rest) = match body {
+            Some(rest) => (true, rest),
+            None => (false, run.as_str()),
+        };
+        let letters = rest.chars().take_while(char::is_ascii_alphabetic).count();
+        if !(1..=3).contains(&letters) {
+            return false;
+        }
+        let after = &rest[letters..];
+        let (row_absolute, digits) = match after.strip_prefix('$') {
+            Some(digits) => (true, digits),
+            None => (false, after),
+        };
+        !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && !(column_absolute && row_absolute)
+    })
 }
+
+/// A rule over more cells than this is checked only inside the sheet's used area, so
+/// a rule on a whole column does not make a result for each of its million cells.
+pub const MOST_CELLS_BEYOND_THE_USED_AREA: i64 = 100_000;
 
 impl<'a> Model<'a> {
     /// Evaluates all conditional formatting rules for the workbook.
@@ -146,10 +188,31 @@ impl<'a> Model<'a> {
             // Lower priority number = higher priority; process high-priority first so that
             // the first writer into cf_cache wins.
             cfs.sort_by_key(|cf| cf.priority);
+            let mut used = None;
             for cf in cfs {
-                let ranges = parse_sqref(&cf.range);
+                let mut ranges = parse_sqref(&cf.range);
                 if ranges.is_empty() {
                     continue;
+                }
+                if !matches!(cf.cf_rule, CfRule::Formula { .. }) {
+                    let area = *used.get_or_insert_with(|| {
+                        let dimension = self.workbook.worksheets[sheet_idx].dimension();
+                        (dimension.max_row, dimension.max_column)
+                    });
+                    ranges = ranges
+                        .into_iter()
+                        .filter_map(|(r1, c1, r2, c2)| {
+                            let cells = i64::from(r2 - r1 + 1) * i64::from(c2 - c1 + 1);
+                            if cells <= MOST_CELLS_BEYOND_THE_USED_AREA {
+                                return Some((r1, c1, r2, c2));
+                            }
+                            let (r2, c2) = (r2.min(area.0), c2.min(area.1));
+                            (r1 <= r2 && c1 <= c2).then_some((r1, c1, r2, c2))
+                        })
+                        .collect();
+                    if ranges.is_empty() {
+                        continue;
+                    }
                 }
                 self.apply_cf_rule(sheet_idx as u32, &cf.cf_rule, &ranges);
             }
@@ -198,14 +261,34 @@ impl<'a> Model<'a> {
             CfRule::AboveAverage {
                 dxf_id,
                 stop_if_true,
+                equal_average,
+                std_dev,
             } => {
-                self.apply_cf_average(sheet, *dxf_id, true, *stop_if_true, ranges);
+                self.apply_cf_average(
+                    sheet,
+                    *dxf_id,
+                    true,
+                    *equal_average,
+                    *std_dev,
+                    *stop_if_true,
+                    ranges,
+                );
             }
             CfRule::BelowAverage {
                 dxf_id,
                 stop_if_true,
+                equal_average,
+                std_dev,
             } => {
-                self.apply_cf_average(sheet, *dxf_id, false, *stop_if_true, ranges);
+                self.apply_cf_average(
+                    sheet,
+                    *dxf_id,
+                    false,
+                    *equal_average,
+                    *std_dev,
+                    *stop_if_true,
+                    ranges,
+                );
             }
             CfRule::Top10 {
                 rank,
@@ -238,6 +321,7 @@ impl<'a> Model<'a> {
                 negative_color,
                 is_gradient,
                 show_value,
+                format,
             } => {
                 self.apply_cf_data_bar(
                     sheet,
@@ -247,14 +331,16 @@ impl<'a> Model<'a> {
                     negative_color,
                     *is_gradient,
                     *show_value,
+                    format,
                     ranges,
                 );
             }
             CfRule::IconSet {
                 thresholds,
                 show_value,
+                format,
             } => {
-                self.apply_cf_icon_set(sheet, thresholds, *show_value, ranges);
+                self.apply_cf_icon_set(sheet, thresholds, *show_value, format.reverse, ranges);
             }
             CfRule::Text {
                 operator,
@@ -292,8 +378,17 @@ impl<'a> Model<'a> {
                 color,
                 show_value,
                 thresholds,
+                format,
             } => {
-                self.apply_cf_icon_rating(sheet, icon, color, thresholds, *show_value, ranges);
+                self.apply_cf_icon_rating(
+                    sheet,
+                    icon,
+                    color,
+                    thresholds,
+                    *show_value,
+                    format.reverse,
+                    ranges,
+                );
             }
             CfRule::Blanks {
                 dxf_id,
@@ -338,6 +433,69 @@ impl<'a> Model<'a> {
                 .entry((sheet, row, col))
                 .or_default()
                 .push(result);
+        }
+    }
+
+    fn probe(&self, sheet: u32, row: i32, col: i32) -> Probe {
+        let Ok(worksheet) = self.workbook.worksheet(sheet) else {
+            return Probe::Empty;
+        };
+        let Some(cell) = worksheet.cell(row, col) else {
+            return Probe::Empty;
+        };
+        match cell.value(&self.workbook.shared_strings, self.language) {
+            CellValue::None => Probe::Empty,
+            CellValue::Number(number) => Probe::Number(number),
+            CellValue::Boolean(value) => Probe::Logical(value),
+            CellValue::String(text) => {
+                if cell.get_type() == crate::types::CellType::ErrorValue {
+                    Probe::Error(text)
+                } else {
+                    Probe::Text(text)
+                }
+            }
+        }
+    }
+
+    fn threshold_node(
+        &mut self,
+        formula: &str,
+        sheet: u32,
+        ranges: &[(i32, i32, i32, i32)],
+    ) -> Option<(crate::expressions::parser::Node, bool)> {
+        let body = formula.trim().strip_prefix('=').unwrap_or(formula.trim());
+        if body.is_empty() {
+            return None;
+        }
+        let (anchor_row, anchor_col) = ranges
+            .iter()
+            .map(|&(r1, c1, _, _)| (r1, c1))
+            .reduce(|(r, c), (r1, c1)| (r.min(r1), c.min(c1)))?;
+        let sheet_name = self.workbook.worksheets.get(sheet as usize)?.get_name();
+        let context = CellReferenceRC {
+            sheet: sheet_name,
+            row: anchor_row,
+            column: anchor_col,
+        };
+        let node = self.parse_internal_formula(body, &context);
+        Some((node, has_relative_reference(body)))
+    }
+
+    fn threshold_value(
+        &mut self,
+        node: &crate::expressions::parser::Node,
+        at: CellReferenceIndex,
+    ) -> Probe {
+        match self.evaluate_node_in_context(node, at) {
+            CalcResult::Number(number) => Probe::Number(number),
+            CalcResult::String(text) => Probe::Text(text),
+            CalcResult::Boolean(value) => Probe::Logical(value),
+            CalcResult::EmptyCell | CalcResult::EmptyArg => Probe::Empty,
+            CalcResult::Range { left, right } if left == right => {
+                self.probe(left.sheet, left.row, left.column)
+            }
+            CalcResult::Error { message, .. } => Probe::Error(message),
+            _ => Probe::Error(String::new()),
         }
     }
 
@@ -441,6 +599,7 @@ impl<'a> Model<'a> {
         negative_color: &Color,
         is_gradient: bool,
         show_value: bool,
+        format: &DataBarFormat,
         ranges: &[(i32, i32, i32, i32)],
     ) {
         let values = self.collect_numeric_values(sheet, ranges);
@@ -459,25 +618,106 @@ impl<'a> Model<'a> {
         if span.abs() < f64::EPSILON {
             return;
         }
-        let axis_position = (-min_val / span).clamp(0.0, 1.0);
+        let x14 = format.x14.as_ref();
+        let (shortest, longest) = match x14 {
+            Some(x14) => (f64::from(x14.min_length), f64::from(x14.max_length)),
+            None => (
+                f64::from(format.min_length.unwrap_or(10)),
+                f64::from(format.max_length.unwrap_or(90)),
+            ),
+        };
+        let lengthened =
+            |share: f64| (shortest + (longest - shortest) * share.clamp(0.0, 1.0)) / 100.0;
+        let axis = x14.map_or(DataBarAxis::Automatic, |x14| x14.axis.clone());
+        let axis_position = match (x14, &axis) {
+            (None, _) | (_, DataBarAxis::None) => 0.0,
+            (_, DataBarAxis::Middle) => 0.5,
+            (_, DataBarAxis::Automatic) => (-min_val / span).clamp(0.0, 1.0),
+        };
+        let negative = match x14 {
+            Some(x14) if x14.negative_same_as_positive => positive_color.clone(),
+            _ => negative_color.clone(),
+        };
+        let border_color = x14.filter(|x14| x14.border).map(|x14| {
+            x14.border_color
+                .clone()
+                .unwrap_or_else(|| positive_color.clone())
+        });
+        let negative_border_color = x14.filter(|x14| x14.border).map(|x14| {
+            if x14.negative_border_same_as_positive {
+                border_color
+                    .clone()
+                    .unwrap_or_else(|| positive_color.clone())
+            } else {
+                x14.negative_border_color
+                    .clone()
+                    .unwrap_or_else(|| negative.clone())
+            }
+        });
+        let axis_color = x14.and_then(|x14| x14.axis_color.clone());
+        let direction = x14.map_or(DataBarDirection::Context, |x14| x14.direction.clone());
+        let absolute_most = min_val.abs().max(max_val.abs());
 
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
-                        let proportion = ((v - min_val) / span).clamp(0.0, 1.0);
+                        let unscaled = ((v - min_val) / span).clamp(0.0, 1.0);
+                        let at = match (x14, &axis) {
+                            (None, _) => lengthened(unscaled),
+                            (_, DataBarAxis::None) => lengthened(if absolute_most > 0.0 {
+                                v.abs() / absolute_most
+                            } else {
+                                0.0
+                            }),
+                            (_, DataBarAxis::Middle) => {
+                                if v >= 0.0 {
+                                    0.5 + 0.5
+                                        * lengthened(if max_val > 0.0 { v / max_val } else { 0.0 })
+                                } else {
+                                    0.5 - 0.5
+                                        * lengthened(if min_val < 0.0 { v / min_val } else { 0.0 })
+                                }
+                            }
+                            (_, DataBarAxis::Automatic) => {
+                                if unscaled >= axis_position {
+                                    let room = 1.0 - axis_position;
+                                    let share = if room > 0.0 {
+                                        (unscaled - axis_position) / room
+                                    } else {
+                                        0.0
+                                    };
+                                    axis_position + room * lengthened(share)
+                                } else {
+                                    let room = axis_position;
+                                    let share = if room > 0.0 {
+                                        (axis_position - unscaled) / room
+                                    } else {
+                                        0.0
+                                    };
+                                    axis_position - room * lengthened(share)
+                                }
+                            }
+                        };
                         self.update_cf_cache(
                             sheet,
                             row,
                             col,
                             CfCellResult::DataBar {
                                 positive_color: positive_color.clone(),
-                                negative_color: negative_color.clone(),
+                                negative_color: negative.clone(),
                                 is_gradient,
-                                value: proportion,
+                                value: at,
                                 axis_position,
                                 show_value,
+                                negative: x14.is_some() && v < 0.0,
+                                x14: x14.is_some(),
+                                border_color: border_color.clone(),
+                                negative_border_color: negative_border_color.clone(),
+                                axis_color: axis_color.clone(),
+                                axis: axis.clone(),
+                                direction: direction.clone(),
                             },
                             false,
                         );
@@ -492,6 +732,7 @@ impl<'a> Model<'a> {
         sheet: u32,
         thresholds: &[IconThreshold],
         show_value: bool,
+        reverse: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
         if thresholds.is_empty() {
@@ -510,6 +751,7 @@ impl<'a> Model<'a> {
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
                         let idx = (compute_icon_index(v, &stops) as usize).min(n - 1);
+                        let idx = if reverse { n - 1 - idx } else { idx };
                         self.update_cf_cache(
                             sheet,
                             row,
@@ -527,6 +769,7 @@ impl<'a> Model<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_cf_icon_rating(
         &mut self,
         sheet: u32,
@@ -534,19 +777,15 @@ impl<'a> Model<'a> {
         color: &Color,
         thresholds: &[(Cfvo, bool)],
         show_value: bool,
+        reverse: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
         if thresholds.is_empty() {
             return;
         }
-        // Thresholds are stored lowest-value-first. count = how many thresholds the
-        // cell value exceeds; count ∈ [0, max] where max = thresholds.len().
-        // is_strict=true → threshold applies when v >= value (gte).
-        // is_strict=false → threshold applies when v > value (gt).
         let max = thresholds.len() as u32;
 
         let values = self.collect_numeric_values(sheet, ranges);
-        // Pre-resolve all Cfvo entries before iterating cells.
         let resolved: Vec<(f64, bool)> = thresholds
             .iter()
             .map(|(cfvo, is_strict)| (self.resolve_cfvo(cfvo, &values, sheet), *is_strict))
@@ -568,13 +807,19 @@ impl<'a> Model<'a> {
                                 count += 1;
                             }
                         }
+                        let count = count.min(max);
+                        let count = if reverse && count > 0 {
+                            max + 1 - count
+                        } else {
+                            count
+                        };
                         self.update_cf_cache(
                             sheet,
                             row,
                             col,
                             CfCellResult::Rating {
                                 icon: icon.clone(),
-                                count: count.min(max),
+                                count,
                                 max,
                                 color: color.clone(),
                                 show_value,
@@ -598,53 +843,52 @@ impl<'a> Model<'a> {
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
-        let threshold = match self.evaluate_formula(formula, sheet) {
-            Some(v) => v,
-            None => return,
+        let Some(first) = self.threshold_node(formula, sheet, ranges) else {
+            return;
         };
-        let threshold2 = formula2.and_then(|f| self.evaluate_formula(f, sheet));
-
+        let second = formula2.and_then(|formula| self.threshold_node(formula, sheet, ranges));
+        let per_cell = first.1 || second.as_ref().is_some_and(|node| node.1);
+        let (mut first_bound, mut second_bound) = (None, None);
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
-                    {
-                        let matches = match operator {
-                            ValueOperator::Equal => (v - threshold).abs() < f64::EPSILON,
-                            ValueOperator::GreaterThan => v > threshold,
-                            ValueOperator::GreaterThanOrEqual => v >= threshold,
-                            ValueOperator::LessThan => v < threshold,
-                            ValueOperator::LessThanOrEqual => v <= threshold,
-                            ValueOperator::NotEqual => (v - threshold).abs() >= f64::EPSILON,
-                            ValueOperator::Between => {
-                                let t2 = threshold2.unwrap_or(threshold);
-                                v >= threshold.min(t2) && v <= threshold.max(t2)
-                            }
-                            ValueOperator::NotBetween => {
-                                let t2 = threshold2.unwrap_or(threshold);
-                                v < threshold.min(t2) || v > threshold.max(t2)
-                            }
+                    if per_cell || first_bound.is_none() {
+                        let at = CellReferenceIndex {
+                            sheet,
+                            row,
+                            column: col,
                         };
-                        if matches {
-                            self.update_cf_cache(
-                                sheet,
-                                row,
-                                col,
-                                CfCellResult::Dxf(dxf_id),
-                                stop_if_true,
-                            );
-                        }
+                        first_bound = Some(self.threshold_value(&first.0, at));
+                        second_bound = second
+                            .as_ref()
+                            .map(|node| self.threshold_value(&node.0, at));
+                    }
+                    let Some(bound) = &first_bound else {
+                        continue;
+                    };
+                    let cell = self.probe(sheet, row, col);
+                    if cell_is(operator, &cell, bound, second_bound.as_ref()) {
+                        self.update_cf_cache(
+                            sheet,
+                            row,
+                            col,
+                            CfCellResult::Dxf(dxf_id),
+                            stop_if_true,
+                        );
                     }
                 }
             }
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_cf_average(
         &mut self,
         sheet: u32,
         dxf_id: u32,
         above: bool,
+        equal_average: bool,
+        std_dev: u32,
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
@@ -652,14 +896,29 @@ impl<'a> Model<'a> {
         if values.is_empty() {
             return;
         }
-        let avg = values.iter().sum::<f64>() / values.len() as f64;
+        let count = values.len() as f64;
+        let average = values.iter().sum::<f64>() / count;
+        let deviation = (values.iter().map(|v| (v - average).powi(2)).sum::<f64>() / count).sqrt();
+        let bound = if above {
+            average + f64::from(std_dev) * deviation
+        } else {
+            average - f64::from(std_dev) * deviation
+        };
+        let bound = to_excel_precision(bound, 15);
 
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
                     if let Ok(CellValue::Number(v)) = self.get_cell_value_by_index(sheet, row, col)
                     {
-                        if (above && v > avg) || (!above && v < avg) {
+                        let v = to_excel_precision(v, 15);
+                        let hit = match (above, equal_average) {
+                            (true, false) => v > bound,
+                            (true, true) => v >= bound,
+                            (false, false) => v < bound,
+                            (false, true) => v <= bound,
+                        };
+                        if hit && self.probe(sheet, row, col) != Probe::Empty {
                             self.update_cf_cache(
                                 sheet,
                                 row,
@@ -690,7 +949,7 @@ impl<'a> Model<'a> {
             return;
         }
         let n = if percent {
-            ((rank as f64 / 100.0) * values.len() as f64).ceil() as usize
+            ((rank as f64 / 100.0) * values.len() as f64).floor() as usize
         } else {
             rank as usize
         }
@@ -738,29 +997,18 @@ impl<'a> Model<'a> {
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
-        let search = value.to_lowercase();
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(CellValue::String(s)) = self.get_cell_value_by_index(sheet, row, col)
-                    {
-                        let cell_lower = s.to_lowercase();
-                        let matches = match operator {
-                            TextOperator::Contains => cell_lower.contains(search.as_str()),
-                            TextOperator::DoesNotContain => !cell_lower.contains(search.as_str()),
-                            TextOperator::BeginsWith => cell_lower.starts_with(search.as_str()),
-                            TextOperator::EndsWith => cell_lower.ends_with(search.as_str()),
-                            TextOperator::Equals => cell_lower == search.as_str(),
-                        };
-                        if matches {
-                            self.update_cf_cache(
-                                sheet,
-                                row,
-                                col,
-                                CfCellResult::Dxf(dxf_id),
-                                stop_if_true,
-                            );
-                        }
+                    let cell = self.probe(sheet, row, col);
+                    if text_rule(operator, &cell, value) {
+                        self.update_cf_cache(
+                            sheet,
+                            row,
+                            col,
+                            CfCellResult::Dxf(dxf_id),
+                            stop_if_true,
+                        );
                     }
                 }
             }
@@ -841,10 +1089,8 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
+                    if let Some(key) = repeat_key(&self.probe(sheet, row, col)) {
+                        *counts.entry(key).or_insert(0) += 1;
                     }
                 }
             }
@@ -852,18 +1098,18 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) == 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
+                    let Some(key) = repeat_key(&self.probe(sheet, row, col)) else {
+                        continue;
+                    };
+                    let count = counts.get(&key).copied().unwrap_or(0);
+                    if count == 1 {
+                        self.update_cf_cache(
+                            sheet,
+                            row,
+                            col,
+                            CfCellResult::Dxf(dxf_id),
+                            stop_if_true,
+                        );
                     }
                 }
             }
@@ -1031,11 +1277,8 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        let key = cell_value_key(&v);
-                        if let Some(k) = key {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
+                    if let Some(key) = repeat_key(&self.probe(sheet, row, col)) {
+                        *counts.entry(key).or_insert(0) += 1;
                     }
                 }
             }
@@ -1043,18 +1286,18 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) > 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
+                    let Some(key) = repeat_key(&self.probe(sheet, row, col)) else {
+                        continue;
+                    };
+                    let count = counts.get(&key).copied().unwrap_or(0);
+                    if count > 1 {
+                        self.update_cf_cache(
+                            sheet,
+                            row,
+                            col,
+                            CfCellResult::Dxf(dxf_id),
+                            stop_if_true,
+                        );
                     }
                 }
             }
@@ -1072,10 +1315,9 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    let is_blank = matches!(
-                        self.get_cell_value_by_index(sheet, row, col),
-                        Ok(CellValue::None)
-                    );
+                    let Some(is_blank) = blank(&self.probe(sheet, row, col)) else {
+                        continue;
+                    };
                     if is_blank != invert {
                         self.update_cf_cache(
                             sheet,
@@ -1098,16 +1340,10 @@ impl<'a> Model<'a> {
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
     ) {
-        use crate::types::CellType;
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    let is_error = self
-                        .workbook
-                        .worksheet(sheet)
-                        .ok()
-                        .and_then(|ws| ws.cell(row, col))
-                        .is_some_and(|c| c.get_type() == CellType::ErrorValue);
+                    let is_error = matches!(self.probe(sheet, row, col), Probe::Error(_));
                     if is_error != invert {
                         self.update_cf_cache(
                             sheet,
@@ -1135,6 +1371,18 @@ impl<'a> Model<'a> {
             .collect();
         cells.sort_unstable();
         cells
+    }
+
+    /// Gives each rule that has no id one, in priority order, so a sheet read from
+    /// bytes written before ids existed names its rules the same way every time.
+    pub fn name_unnamed_conditional_formats(&mut self) {
+        for worksheet in &mut self.workbook.worksheets {
+            for (index, rule) in worksheet.conditional_formatting.iter_mut().enumerate() {
+                if rule.id.is_empty() {
+                    rule.id = format!("r{}-{index}", rule.priority);
+                }
+            }
+        }
     }
 
     /// Returns the extended cell style for (`sheet`, `row`, `column`), including
@@ -1182,6 +1430,13 @@ impl<'a> Model<'a> {
                     value,
                     axis_position,
                     show_value,
+                    negative,
+                    x14,
+                    border_color,
+                    negative_border_color,
+                    axis_color,
+                    axis,
+                    direction,
                 } => {
                     data_bar = Some(CfDataBar {
                         positive_color: positive_color.clone(),
@@ -1190,6 +1445,13 @@ impl<'a> Model<'a> {
                         value: *value,
                         axis_position: *axis_position,
                         show_value: *show_value,
+                        negative: *negative,
+                        x14: *x14,
+                        border_color: border_color.clone(),
+                        negative_border_color: negative_border_color.clone(),
+                        axis_color: axis_color.clone(),
+                        axis: axis.clone(),
+                        direction: direction.clone(),
                     });
                 }
                 CfCellResult::Icon {
@@ -1334,16 +1596,24 @@ impl<'a> Model<'a> {
             CfRuleInput::AboveAverage {
                 format,
                 stop_if_true,
+                equal_average,
+                std_dev,
             } => CfRule::AboveAverage {
                 dxf_id: self.create_dxf(format),
                 stop_if_true,
+                equal_average,
+                std_dev,
             },
             CfRuleInput::BelowAverage {
                 format,
                 stop_if_true,
+                equal_average,
+                std_dev,
             } => CfRule::BelowAverage {
                 dxf_id: self.create_dxf(format),
                 stop_if_true,
+                equal_average,
+                std_dev,
             },
             CfRuleInput::Top10 {
                 rank,
@@ -1374,6 +1644,7 @@ impl<'a> Model<'a> {
                 negative_color,
                 is_gradient,
                 show_value,
+                format,
             } => CfRule::DataBar {
                 min,
                 max,
@@ -1381,24 +1652,29 @@ impl<'a> Model<'a> {
                 negative_color,
                 is_gradient,
                 show_value,
+                format,
             },
             CfRuleInput::IconSet {
                 thresholds,
                 show_value,
+                format,
             } => CfRule::IconSet {
                 thresholds,
                 show_value,
+                format,
             },
             CfRuleInput::IconRating {
                 icon,
                 color,
                 thresholds,
                 show_value,
+                format,
             } => CfRule::IconRating {
                 icon,
                 color,
                 thresholds,
                 show_value,
+                format,
             },
         }
     }
@@ -1562,6 +1838,7 @@ impl<'a> Model<'a> {
             self.cf_rule_to_display(&mut cf.cf_rule, sheet);
             result.push(ConditionalFormattingView {
                 index,
+                id: cf.id,
                 range: cf.range,
                 cf_rule: cf.cf_rule,
                 priority: cf.priority,
@@ -1610,6 +1887,29 @@ impl<'a> Model<'a> {
         range: &str,
         rule: CfRuleInput,
     ) -> Result<u32, String> {
+        self.add_conditional_formatting_named(sheet, range, rule, fresh_rule_id())
+    }
+
+    /// Adds a new CF rule under the given id, which must not be taken by another
+    /// rule on `sheet`. Returns the assigned priority.
+    pub fn add_conditional_formatting_named(
+        &mut self,
+        sheet: u32,
+        range: &str,
+        rule: CfRuleInput,
+        id: String,
+    ) -> Result<u32, String> {
+        if self
+            .workbook
+            .worksheet(sheet)?
+            .conditional_formatting
+            .iter()
+            .any(|existing| existing.id == id)
+        {
+            return Err(format!(
+                "A conditional format with id '{id}' already exists"
+            ));
+        }
         if parse_sqref(range).is_empty() {
             return Err(format!("Invalid conditional formatting range: '{range}'"));
         }
@@ -1631,6 +1931,7 @@ impl<'a> Model<'a> {
             range: range.to_string(),
             cf_rule: final_rule,
             priority,
+            id,
         });
         Ok(priority)
     }

@@ -68,6 +68,7 @@ pub enum Icon {
     TriangleUpFilled,
     TriangleDownFilled,
     FlatRectangle,
+    Blank,
     Rhombus,
     Flag,
     Check,
@@ -77,6 +78,79 @@ pub enum Icon {
     Heart,
     ThumbsUp,
     ThumbsDown,
+}
+
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub enum DataBarAxis {
+    #[default]
+    Automatic,
+    Middle,
+    None,
+}
+
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub enum DataBarDirection {
+    #[default]
+    Context,
+    LeftToRight,
+    RightToLeft,
+}
+
+/// The attributes of an Excel 2010 data bar (`x14:dataBar`) beyond the 2007 ones.
+/// Absent colours are `None` so that a file is written back as it was read.
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
+pub struct DataBarX14 {
+    pub min_length: u32,
+    pub max_length: u32,
+    pub border: bool,
+    pub border_color: Option<Color>,
+    pub negative_fill: Option<Color>,
+    pub negative_border_color: Option<Color>,
+    pub negative_same_as_positive: bool,
+    pub negative_border_same_as_positive: bool,
+    pub axis: DataBarAxis,
+    pub axis_color: Option<Color>,
+    pub direction: DataBarDirection,
+}
+
+impl Default for DataBarX14 {
+    fn default() -> Self {
+        DataBarX14 {
+            min_length: 0,
+            max_length: 100,
+            border: false,
+            border_color: None,
+            negative_fill: None,
+            negative_border_color: None,
+            negative_same_as_positive: false,
+            negative_border_same_as_positive: true,
+            axis: DataBarAxis::Automatic,
+            axis_color: None,
+            direction: DataBarDirection::Context,
+        }
+    }
+}
+
+/// What a data bar carries beyond its colours and thresholds. `x14` is `None` for a
+/// bar from Excel 2007, which Excel draws between `min_length` and `max_length`
+/// percent of the cell (10 and 90 when the attributes are absent).
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub struct DataBarFormat {
+    pub min_length: Option<u32>,
+    pub max_length: Option<u32>,
+    pub x14: Option<DataBarX14>,
+}
+
+/// What an icon set carries beyond its thresholds: its Excel name, whether it is
+/// reversed, the `percent` attribute, and for a custom set (`x14:cfIcon`) the
+/// Excel set and icon number chosen for each point. `custom_icons` pairs are
+/// `("NoIcons", -1)` for a point with no icon.
+#[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone, Default)]
+pub struct IconSetFormat {
+    pub set: Option<String>,
+    pub reverse: bool,
+    pub percent: Option<bool>,
+    pub custom_icons: Option<Vec<(String, i32)>>,
 }
 
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
@@ -154,10 +228,22 @@ pub enum CfRule {
     AboveAverage {
         dxf_id: u32,
         stop_if_true: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[bitcode(skip)]
+        equal_average: bool,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        #[bitcode(skip)]
+        std_dev: u32,
     },
     BelowAverage {
         dxf_id: u32,
         stop_if_true: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[bitcode(skip)]
+        equal_average: bool,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        #[bitcode(skip)]
+        std_dev: u32,
     },
     Top10 {
         rank: u32,
@@ -183,9 +269,10 @@ pub enum CfRule {
         // has_border: bool,
         // border_color_positive: Color,
         // border_color_negative: Color,
-        // axis_position: DataBarAxisPosition, (automatic, none, cell_midpoint)
-        // axis_color: Color,
         show_value: bool,
+        #[serde(default, skip_serializing_if = "DataBarFormat::is_default")]
+        #[bitcode(skip)]
+        format: DataBarFormat,
     },
     IconSet {
         // The icon thresholds from highest to lowest value.
@@ -197,6 +284,9 @@ pub enum CfRule {
         //  * the fifth applies to values < threshold4.
         thresholds: Vec<IconThreshold>,
         show_value: bool,
+        #[serde(default, skip_serializing_if = "IconSetFormat::is_default")]
+        #[bitcode(skip)]
+        format: IconSetFormat,
     },
     IconRating {
         // In a rating an icon is repeated `max` times, with `count` of them filled in.
@@ -206,6 +296,9 @@ pub enum CfRule {
         // (threshold, is_strict)
         thresholds: Vec<(Cfvo, bool)>,
         show_value: bool,
+        #[serde(default, skip_serializing_if = "IconSetFormat::is_default")]
+        #[bitcode(skip)]
+        format: IconSetFormat,
     },
 }
 
@@ -271,10 +364,18 @@ pub enum CfRuleInput {
     AboveAverage {
         format: Dxf,
         stop_if_true: bool,
+        #[serde(default)]
+        equal_average: bool,
+        #[serde(default)]
+        std_dev: u32,
     },
     BelowAverage {
         format: Dxf,
         stop_if_true: bool,
+        #[serde(default)]
+        equal_average: bool,
+        #[serde(default)]
+        std_dev: u32,
     },
     Top10 {
         rank: u32,
@@ -295,16 +396,22 @@ pub enum CfRuleInput {
         negative_color: Color,
         is_gradient: bool,
         show_value: bool,
+        #[serde(default)]
+        format: DataBarFormat,
     },
     IconSet {
         thresholds: Vec<IconThreshold>,
         show_value: bool,
+        #[serde(default)]
+        format: IconSetFormat,
     },
     IconRating {
         icon: Icon,
         color: Color,
         thresholds: Vec<(Cfvo, bool)>,
         show_value: bool,
+        #[serde(default)]
+        format: IconSetFormat,
     },
 }
 
@@ -313,6 +420,39 @@ pub struct ConditionalFormatting {
     pub range: String,
     pub cf_rule: CfRule,
     pub priority: u32,
+    /// Names the rule for as long as it lives in the sheet, whatever its position or
+    /// priority. Empty for a rule read before ids existed; `Model` gives those one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[bitcode(skip)]
+    pub id: String,
+}
+
+static NEXT_RULE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A name no other rule has had in this process or, because it starts from the
+/// clock, in an earlier one.
+pub fn fresh_rule_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let count = NEXT_RULE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:x}{:03x}", nanos / 1000, count & 0xfff)
+}
+
+impl DataBarFormat {
+    pub fn is_default(&self) -> bool {
+        *self == DataBarFormat::default()
+    }
+}
+
+impl IconSetFormat {
+    pub fn is_default(&self) -> bool {
+        *self == IconSetFormat::default()
+    }
+}
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A conditional formatting rule together with its storage `index` in the
@@ -327,6 +467,7 @@ pub struct ConditionalFormatting {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct ConditionalFormattingView {
     pub index: usize,
+    pub id: String,
     pub range: String,
     pub cf_rule: CfRule,
     pub priority: u32,
@@ -352,6 +493,13 @@ pub(crate) enum CfCellResult {
         /// Proportion \[0,1\] at which the zero axis falls within the cell width.
         axis_position: f64,
         show_value: bool,
+        negative: bool,
+        x14: bool,
+        border_color: Option<Color>,
+        negative_border_color: Option<Color>,
+        axis_color: Option<Color>,
+        axis: DataBarAxis,
+        direction: DataBarDirection,
     },
     /// Custom icon: icon name (Icon enum variant) and color.
     Icon {
@@ -392,6 +540,21 @@ pub struct CfDataBar {
     /// Proportion \[0,1\] at which the zero axis falls within the cell width.
     pub axis_position: f64,
     pub show_value: bool,
+    /// Excel 2010 bars carry a border, an axis line and a direction; a 2007 bar does not.
+    #[serde(default)]
+    pub negative: bool,
+    #[serde(default)]
+    pub x14: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub border_color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative_border_color: Option<Color>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_color: Option<Color>,
+    #[serde(default)]
+    pub axis: DataBarAxis,
+    #[serde(default)]
+    pub direction: DataBarDirection,
 }
 
 /// Rating decoration for a cell: show `count` copies of `icon` out of `max` possible.
