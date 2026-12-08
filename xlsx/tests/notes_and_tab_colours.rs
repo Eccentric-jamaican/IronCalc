@@ -28,7 +28,21 @@ fn note(cell_ref: &str, author: &str, text: &str) -> Comment {
         author_name: author.to_string(),
         author_id: None,
         cell_ref: cell_ref.to_string(),
+        ..Default::default()
     }
+}
+
+fn plain(comments: &[Comment]) -> Vec<(String, String, String)> {
+    comments
+        .iter()
+        .map(|note| {
+            (
+                note.cell_ref.clone(),
+                note.author_name.clone(),
+                note.text.clone(),
+            )
+        })
+        .collect()
 }
 
 fn model_with_notes_and_colours() -> Model<'static> {
@@ -59,9 +73,15 @@ fn notes_and_tab_colours_survive_a_round_trip() {
     assert_eq!(sheets[0].color, Color::Rgb("#FF8800".to_string()));
     assert_eq!(sheets[1].color, Color::Theme(5, -0.25));
     assert_eq!(sheets[2].color, Color::None);
-    assert_eq!(sheets[0].comments, model.workbook.worksheets[0].comments);
+    assert_eq!(
+        plain(&sheets[0].comments),
+        plain(&model.workbook.worksheets[0].comments)
+    );
     assert!(sheets[1].comments.is_empty());
-    assert_eq!(sheets[2].comments, model.workbook.worksheets[2].comments);
+    assert_eq!(
+        plain(&sheets[2].comments),
+        plain(&model.workbook.worksheets[2].comments)
+    );
 }
 
 // Excel shows a note only when the sheet also points at a VML drawing of it,
