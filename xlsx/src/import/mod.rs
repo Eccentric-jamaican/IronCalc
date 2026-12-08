@@ -24,6 +24,7 @@ use ironcalc_base::{
     expressions::{
         parser::{new_parser_english, stringify::to_english_string},
         types::CellReferenceRC,
+        utils::parse_reference_a1,
     },
     types::{Metadata, Workbook, WorkbookSettings},
     Model,
@@ -143,7 +144,7 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
             })
         })
         .collect();
-    let mut carried = carry::load_carried(
+    let (mut carried, note_shapes) = carry::load_carried(
         &mut archive,
         carry::CarryInput {
             listed: &listed,
@@ -152,6 +153,20 @@ fn load_xlsx_from_reader<R: Read + std::io::Seek>(
         },
     )?;
     let mut worksheets = worksheets;
+    for worksheet in &mut worksheets {
+        let Some(shapes) = note_shapes.get(&worksheet.sheet_id) else {
+            continue;
+        };
+        for comment in &mut worksheet.comments {
+            let Some(at) = parse_reference_a1(&comment.cell_ref.to_uppercase()) else {
+                continue;
+            };
+            comment.shape = shapes
+                .iter()
+                .find(|(row, column, _)| *row == at.row - 1 && *column == at.column - 1)
+                .map(|(_, _, shape)| shape.clone());
+        }
+    }
     if carried.text.has_left_out_property() {
         for worksheet in &mut worksheets {
             worksheet

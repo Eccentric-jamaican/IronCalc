@@ -272,6 +272,81 @@ pub struct CarriedSheet {
     pub vml_rels: Vec<Rel>,
 }
 
+/// One sheet's carried record and the text parts named in `parts`, each
+/// given with what it holds or `None` when there is no such part. Setting
+/// these replaces the record and each named part, and removes the parts given
+/// as `None`.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
+pub struct SheetPieces {
+    #[serde(default)]
+    pub sheet: Option<CarriedSheet>,
+    #[serde(default)]
+    pub parts: Vec<(String, Option<TextPart>)>,
+}
+
+impl SheetPieces {
+    pub(crate) fn to_diff_text(&self) -> Result<String, String> {
+        serde_json::to_string(self).map_err(|error| format!("sheet pieces as JSON: {error}"))
+    }
+
+    pub(crate) fn from_diff_text(text: &str) -> Result<SheetPieces, String> {
+        serde_json::from_str(text).map_err(|error| format!("sheet pieces from JSON: {error}"))
+    }
+}
+
+impl CarriedText {
+    /// The sheet's record and the parts at `paths`, as they are now.
+    pub fn sheet_pieces<'p>(
+        &self,
+        sheet_id: u32,
+        paths: impl IntoIterator<Item = &'p str>,
+    ) -> SheetPieces {
+        SheetPieces {
+            sheet: self
+                .sheets
+                .iter()
+                .find(|sheet| sheet.sheet_id == sheet_id)
+                .cloned(),
+            parts: paths
+                .into_iter()
+                .map(|path| {
+                    (
+                        path.to_string(),
+                        self.parts.iter().find(|part| part.path == path).cloned(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Installs `pieces` for the sheet `sheet_id`.
+    pub fn put_sheet_pieces(&mut self, sheet_id: u32, pieces: &SheetPieces) {
+        let at = self
+            .sheets
+            .iter()
+            .position(|sheet| sheet.sheet_id == sheet_id);
+        match (at, &pieces.sheet) {
+            (Some(at), Some(record)) => self.sheets[at] = record.clone(),
+            (Some(at), None) => {
+                self.sheets.remove(at);
+            }
+            (None, Some(record)) => self.sheets.push(record.clone()),
+            (None, None) => {}
+        }
+        for (path, part) in &pieces.parts {
+            let at = self.parts.iter().position(|kept| kept.path == *path);
+            match (at, part) {
+                (Some(at), Some(part)) => self.parts[at] = part.clone(),
+                (Some(at), None) => {
+                    self.parts.remove(at);
+                }
+                (None, Some(part)) => self.parts.push(part.clone()),
+                (None, None) => {}
+            }
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Encode, Decode, Debug, PartialEq, Clone)]
 pub struct OtherSheet {
     pub name: String,

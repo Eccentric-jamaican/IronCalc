@@ -1,7 +1,7 @@
 #![deny(missing_docs)]
 
 use crate::{
-    carried::CarriedText,
+    carried::{CarriedText, SheetPieces},
     cf_types::ConditionalFormatting,
     constants::COLUMN_WIDTH_FACTOR,
     expressions::types::Area,
@@ -715,6 +715,19 @@ impl<'a> UserModel<'a> {
                 } => {
                     self.model.workbook.carried.text = CarriedText::from_diff_text(old_value)?;
                 }
+                Diff::SetSheetCarried {
+                    sheet,
+                    old_value,
+                    new_value: _,
+                } => {
+                    let sheet_id = self.model.workbook.worksheet(*sheet)?.sheet_id;
+                    let pieces = SheetPieces::from_diff_text(old_value)?;
+                    self.model
+                        .workbook
+                        .carried
+                        .text
+                        .put_sheet_pieces(sheet_id, &pieces);
+                }
             }
             match diff {
                 Diff::DeleteRows {
@@ -1232,6 +1245,19 @@ impl<'a> UserModel<'a> {
                     new_value,
                 } => {
                     self.model.workbook.carried.text = CarriedText::from_diff_text(new_value)?;
+                }
+                Diff::SetSheetCarried {
+                    sheet,
+                    old_value: _,
+                    new_value,
+                } => {
+                    let sheet_id = self.model.workbook.worksheet(*sheet)?.sheet_id;
+                    let pieces = SheetPieces::from_diff_text(new_value)?;
+                    self.model
+                        .workbook
+                        .carried
+                        .text
+                        .put_sheet_pieces(sheet_id, &pieces);
                 }
             }
             self.journal_written(diff);

@@ -15,7 +15,7 @@ use super::util::resolve_target;
 
 pub(crate) const RELATIONSHIPS: &str =
     "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+pub(crate) const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const VML: &str = "urn:schemas-microsoft-com:vml";
 const OFFICE: &str = "urn:schemas-microsoft-com:office:office";
 const EXCEL: &str = "urn:schemas-microsoft-com:office:excel";
@@ -27,7 +27,10 @@ const DUBLIN_CORE_TERMS: &str = "http://purl.org/dc/terms/";
 const DUBLIN_CORE_TYPES: &str = "http://purl.org/dc/dcmitype/";
 const SCHEMA_INSTANCE: &str = "http://www.w3.org/2001/XMLSchema-instance";
 
-fn written_scope(fixed: &[(&str, &str)], carried: &[(String, String)]) -> Vec<xml::Binding> {
+pub(crate) fn written_scope(
+    fixed: &[(&str, &str)],
+    carried: &[(String, String)],
+) -> Vec<xml::Binding> {
     let mut scope: Vec<xml::Binding> = fixed
         .iter()
         .map(|(prefix, namespace)| (prefix.to_string(), namespace.to_string()))
@@ -466,6 +469,63 @@ fn other_vml_shapes(text: &str) -> (Vec<String>, Vec<(String, String)>) {
     (types, attributes)
 }
 
+/// The note shapes of a sheet's VML drawing, by the row and column of the
+/// cell each one belongs to, both counted from 0 as VML counts them.
+pub(crate) type NoteShapes = HashMap<u32, Vec<(i32, i32, String)>>;
+
+fn note_shapes(text: &str) -> Vec<(i32, i32, String)> {
+    let Ok(document) = xml::parse_document(text) else {
+        return Vec::new();
+    };
+    let outer = xml::declarations(&document.root.attributes);
+    let destination = written_scope(&[("v", VML), ("o", OFFICE), ("x", EXCEL)], &[]);
+    let mut found = Vec::new();
+    for element in document.root.elements() {
+        if element.local() != "shape" {
+            continue;
+        }
+        let mut at = None;
+        element.walk(&mut |node| {
+            if node.local() == "ClientData" && node.get("ObjectType") == Some("Note") {
+                let number = |name: &str| {
+                    node.child(name)
+                        .and_then(|child| child.text().trim().parse::<i32>().ok())
+                };
+                if let (Some(row), Some(column)) = (number("Row"), number("Column")) {
+                    at = Some((row, column));
+                }
+            }
+        });
+        if let Some((row, column)) = at {
+            found.push((
+                row,
+                column,
+                element.in_context(&outer, &destination).to_xml(),
+            ));
+        }
+    }
+    found
+}
+
+/// Each `<comment>` element of a notes part, in order, written so that it
+/// reads the same inside a `<comments>` root that declares only the main
+/// namespace.
+pub(crate) fn comment_elements(text: &str) -> Vec<String> {
+    let Ok(document) = xml::parse_document(text) else {
+        return Vec::new();
+    };
+    let outer = xml::declarations(&document.root.attributes);
+    let destination = written_scope(&[("", MAIN)], &[]);
+    let Some(list) = document.root.child("commentList") else {
+        return Vec::new();
+    };
+    let inside = xml::within(&outer, &list.attributes);
+    list.elements()
+        .filter(|element| element.local() == "comment")
+        .map(|element| element.in_context(&inside, &destination).to_xml())
+        .collect()
+}
+
 pub(crate) struct CarryInput<'a> {
     pub(crate) listed: &'a [ListedSheet],
     pub(crate) read: &'a [ReadSheet],
@@ -475,7 +535,8 @@ pub(crate) struct CarryInput<'a> {
 pub(crate) fn load_carried<R: Read + std::io::Seek>(
     archive: &mut zip::ZipArchive<R>,
     input: CarryInput,
-) -> Result<Carried, XlsxError> {
+) -> Result<(Carried, NoteShapes), XlsxError> {
+    let mut notes = NoteShapes::new();
     let types = read_content_types(archive);
     let mut consumed: BTreeSet<String> = BTreeSet::new();
     for path in [
@@ -630,6 +691,7 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
                 "vmlDrawing" if notes_drawing.as_deref() == Some(rel.id.as_str()) => {
                     consumed.insert(rel.target.clone());
                     if let Some(vml) = read_text(archive, &rel.target) {
+                        notes.insert(read.sheet_id, note_shapes(&vml));
                         let (shapes, attributes) = other_vml_shapes(&vml);
                         sheet.vml_shapes = shapes;
                         sheet.vml_attributes = attributes;
@@ -860,8 +922,11 @@ pub(crate) fn load_carried<R: Read + std::io::Seek>(
             fix(&mut part.rels);
         }
     }
-    Ok(Carried {
-        text: Box::new(text),
-        binaries,
-    })
+    Ok((
+        Carried {
+            text: Box::new(text),
+            binaries,
+        },
+        notes,
+    ))
 }

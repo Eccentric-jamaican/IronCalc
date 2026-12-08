@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    carried::CarriedText,
+    carried::{BinaryPart, CarriedSheet, CarriedText, SheetPieces, TextPart},
     expressions::types::CellReferenceIndex,
     expressions::utils::{number_to_column, parse_reference_a1},
     structural::Rewritten,
-    types::{ArrayKind, Cell, FormulaValue, MergedCell},
+    types::{ArrayKind, Cell, Comment, FormulaValue, MergedCell},
     user_model::history::{Diff, SavedFormula, SavedText, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
 };
@@ -362,6 +362,85 @@ impl UserModel<'_> {
         worksheet.frozen_rows = anchors.frozen_rows;
         worksheet.frozen_columns = anchors.frozen_columns;
         Ok(())
+    }
+
+    /// Sets the notes of the sheet at index `sheet` to `comments`, as one
+    /// change in the undo history.
+    pub fn set_comments(&mut self, sheet: u32, comments: Vec<Comment>) -> Result<(), String> {
+        let old = sheet_anchors(&self.model, sheet)?;
+        let new = SheetAnchors {
+            comments,
+            ..old.clone()
+        };
+        if new == old {
+            return Ok(());
+        }
+        self.set_sheet_anchors(sheet, &new)?;
+        self.push_diff_list(vec![Diff::SetSheetAnchors {
+            sheet,
+            old_value: Box::new(old),
+            new_value: Box::new(new),
+        }]);
+        Ok(())
+    }
+
+    /// Sets what is carried for the sheet at index `sheet`: its record of the
+    /// worksheet pieces IronCalc does not model, and each text part in
+    /// `parts`, replaced by what it is given or removed when given `None`.
+    /// It is one change in the undo history.
+    pub fn set_sheet_carried(
+        &mut self,
+        sheet: u32,
+        record: Option<CarriedSheet>,
+        parts: Vec<(String, Option<TextPart>)>,
+    ) -> Result<(), String> {
+        let sheet_id = self.model.workbook.worksheet(sheet)?.sheet_id;
+        if record
+            .as_ref()
+            .is_some_and(|record| record.sheet_id != sheet_id)
+        {
+            return Err(format!("the record is not for sheet {sheet_id}"));
+        }
+        if let Some((path, _)) = parts
+            .iter()
+            .find(|(path, part)| part.as_ref().is_some_and(|part| part.path != *path))
+        {
+            return Err(format!("the part given for {path} has another path"));
+        }
+        let text = &mut self.model.workbook.carried.text;
+        let old = text.sheet_pieces(sheet_id, parts.iter().map(|(path, _)| path.as_str()));
+        let new = SheetPieces {
+            sheet: record,
+            parts,
+        };
+        if new == old {
+            return Ok(());
+        }
+        let (old_value, new_value) = (old.to_diff_text()?, new.to_diff_text()?);
+        text.put_sheet_pieces(sheet_id, &new);
+        self.push_diff_list(vec![Diff::SetSheetCarried {
+            sheet,
+            old_value,
+            new_value,
+        }]);
+        Ok(())
+    }
+
+    /// Adds a binary part, such as the bytes of a picture, to what is
+    /// carried. It is not part of the undo history: the parts that point at
+    /// it are, and a download writes only the parts something points at.
+    pub fn add_carried_binary(&mut self, part: BinaryPart) -> Result<(), String> {
+        let binaries = &mut self.model.workbook.carried.binaries;
+        match binaries.iter().find(|kept| kept.path == part.path) {
+            Some(kept) if kept.bytes == part.bytes && kept.content_type == part.content_type => {
+                Ok(())
+            }
+            Some(_) => Err(format!("{} already holds other bytes", part.path)),
+            None => {
+                binaries.push(part);
+                Ok(())
+            }
+        }
     }
 
     /// Moves the notes and links of the cells in columns
