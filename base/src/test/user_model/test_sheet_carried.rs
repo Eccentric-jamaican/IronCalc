@@ -2,7 +2,7 @@
 
 use crate::carried::{BinaryPart, CarriedSheet, Fragment, TextPart};
 use crate::test::util::new_empty_model;
-use crate::types::Comment;
+use crate::types::{Color, Comment, Dxf, Fill};
 use crate::UserModel;
 
 fn validation(sqref: &str) -> Fragment {
@@ -166,4 +166,29 @@ fn set_comments_is_one_step_that_undo_takes_back() {
     assert!(writes.anchors.contains(&0));
     model.undo().unwrap();
     assert!(model.get_model().workbook.worksheets[0].comments.is_empty());
+}
+
+#[test]
+fn a_differential_format_is_found_when_it_is_already_there_and_added_once_when_not() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let before = model.get_model().workbook.styles.dxfs.len();
+    let red = Dxf {
+        fill: Some(Fill {
+            color: Color::Rgb("#FF0000".to_string()),
+            ..Fill::default()
+        }),
+        ..Dxf::default()
+    };
+    let first = model.differential_format(red.clone());
+    assert_eq!(first as usize, before);
+    assert_eq!(model.differential_format(red.clone()), first);
+    let blue = Dxf {
+        fill: Some(Fill {
+            color: Color::Rgb("#0000FF".to_string()),
+            ..Fill::default()
+        }),
+        ..Dxf::default()
+    };
+    assert_eq!(model.differential_format(blue) as usize, before + 1);
+    assert_eq!(model.get_model().workbook.styles.dxfs[first as usize], red);
 }
