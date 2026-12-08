@@ -678,21 +678,45 @@ fn undoing_a_style_by_its_diffs_keeps_a_link_added_after_it_on_an_empty_cell() {
 
 #[test]
 fn undoing_a_style_by_its_diffs_clears_a_cell_with_no_link_and_no_content() {
-    let mut model = UserModel::from_model(new_empty_model());
-    let area = Area {
-        sheet: 0,
-        row: 1,
-        column: 1,
-        width: 1,
-        height: 1,
-    };
-    model.update_range_style(&area, "font.b", "true").unwrap();
-    let style_change = model.flush_send_queue();
+    for linked in [None, Some((1, 2)), Some((2, 1))] {
+        let mut model = UserModel::from_model(new_empty_model());
+        if let Some((row, column)) = linked {
+            model
+                .set_cell_link(0, row, column, example_link(), None)
+                .unwrap();
+            model.flush_send_queue();
+        }
+        let area = Area {
+            sheet: 0,
+            row: 1,
+            column: 1,
+            width: 1,
+            height: 1,
+        };
+        model.update_range_style(&area, "font.b", "true").unwrap();
+        let style_change = model.flush_send_queue();
 
-    model
-        .apply_external_diffs(&UserModel::invert_diffs(&style_change).unwrap())
-        .unwrap();
+        model
+            .apply_external_diffs(&UserModel::invert_diffs(&style_change).unwrap())
+            .unwrap();
 
-    assert!(!model.get_cell_style(0, 1, 1).unwrap().font.b);
-    assert_eq!(model.get_cell_link(0, 1, 1), Ok(None));
+        assert!(!model.get_cell_style(0, 1, 1).unwrap().font.b);
+        assert_eq!(model.get_cell_link(0, 1, 1), Ok(None));
+        assert!(
+            model
+                .get_model()
+                .workbook
+                .worksheet(0)
+                .unwrap()
+                .cell(1, 1)
+                .is_none(),
+            "a link at {linked:?} keeps the cleared cell"
+        );
+        if let Some((row, column)) = linked {
+            assert_eq!(
+                model.get_cell_link(0, row, column),
+                Ok(Some(example_link()))
+            );
+        }
+    }
 }
