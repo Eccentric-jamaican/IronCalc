@@ -169,8 +169,11 @@ impl Writes {
             | Diff::SetSheetCarried { sheet, .. } => {
                 self.anchors.insert(*sheet);
             }
+            Diff::SetReservedName { sheet, .. } => {
+                self.anchors.insert(*sheet);
+                self.names = true;
+            }
             Diff::CreateDefinedName { .. }
-            | Diff::SetReservedName { .. }
             | Diff::DeleteDefinedName { .. }
             | Diff::UpdateDefinedName { .. }
             | Diff::SetWorkbookAnchors { .. } => self.names = true,
