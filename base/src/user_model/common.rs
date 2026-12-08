@@ -398,6 +398,13 @@ impl<'a> UserModel<'a> {
         self.model.evaluate()
     }
 
+    /// Rebuilds the conditional formatting results from the values the cells
+    /// hold now, running no formula. Use it after changing rules while
+    /// evaluation is paused.
+    pub fn refresh_conditional_formatting(&mut self) {
+        self.model.refresh_conditional_formatting();
+    }
+
     /// Returns the list of pending diffs and removes them from the queue
     ///
     /// This is used together with [apply_external_diffs](UserModel::apply_external_diffs) to keep two remote models

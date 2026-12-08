@@ -1826,6 +1826,12 @@ impl<'a> Model<'a> {
         self.evaluate_conditional_formatting();
     }
 
+    pub fn refresh_conditional_formatting(&mut self) {
+        self.evaluation.only = Some(HashSet::default());
+        self.evaluate_conditional_formatting();
+        self.evaluation.only = None;
+    }
+
     /// Evaluates the formulas that depend on `changed`, cells whose content
     /// was set or cleared since the last evaluation, and leaves every other
     /// formula as it is. The result is the one `evaluate` gives.
