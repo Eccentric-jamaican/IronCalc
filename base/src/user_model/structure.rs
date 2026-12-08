@@ -7,7 +7,7 @@ use crate::{
     expressions::types::CellReferenceIndex,
     expressions::utils::{number_to_column, parse_reference_a1},
     structural::Rewritten,
-    types::{ArrayKind, Cell, Comment, FormulaValue, MergedCell},
+    types::{ArrayKind, Cell, Comment, Dxf, FormulaValue, MergedCell},
     user_model::history::{Diff, SavedFormula, SavedText, SheetAnchors, WorkbookAnchors},
     Model, UserModel,
 };
@@ -424,6 +424,21 @@ impl UserModel<'_> {
             new_value,
         }]);
         Ok(())
+    }
+
+    /// The index of `dxf` in the workbook's differential formats, adding it
+    /// when no equal one is there yet. Like the formats conditional formats
+    /// add, it is not part of the undo history: a format nothing points at
+    /// changes nothing.
+    pub fn differential_format(&mut self, dxf: Dxf) -> u32 {
+        let dxfs = &mut self.model.workbook.styles.dxfs;
+        match dxfs.iter().position(|kept| *kept == dxf) {
+            Some(index) => index as u32,
+            None => {
+                dxfs.push(dxf);
+                (dxfs.len() - 1) as u32
+            }
+        }
     }
 
     /// Adds a binary part, such as the bytes of a picture, to what is
