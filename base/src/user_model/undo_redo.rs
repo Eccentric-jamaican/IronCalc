@@ -225,13 +225,19 @@ impl<'a> UserModel<'a> {
                         // (which would expand across a dynamic spill range).
                         // If it is truly empty, remove it from sheet_data so that
                         // row/column styles are inherited again.
+                        // A link is part of the cell too: it was not in this diff, so
+                        // undoing the style must not clear it.
                         let has_content = self
                             .model
                             .workbook
                             .worksheet(*sheet)
                             .ok()
-                            .and_then(|ws| ws.cell(*row, *column))
-                            .map(|c| !matches!(*c, Cell::EmptyCell { .. }))
+                            .map(|ws| {
+                                ws.links.contains_key(&(*row, *column))
+                                    || ws
+                                        .cell(*row, *column)
+                                        .is_some_and(|c| !matches!(*c, Cell::EmptyCell { .. }))
+                            })
                             .unwrap_or(false);
                         if has_content {
                             // Give the cell the style it inherits from its row or column,

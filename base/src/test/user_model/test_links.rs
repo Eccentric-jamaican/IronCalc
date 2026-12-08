@@ -652,3 +652,47 @@ fn cross_sheet_cut_paste_moves_the_link() {
     assert_eq!(model.get_cell_link(0, 1, 1), Ok(Some(example_link())));
     assert_eq!(model.get_cell_link(1, 3, 3), Ok(None));
 }
+
+#[test]
+fn undoing_a_style_by_its_diffs_keeps_a_link_added_after_it_on_an_empty_cell() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let area = Area {
+        sheet: 0,
+        row: 1,
+        column: 1,
+        width: 1,
+        height: 1,
+    };
+    model.update_range_style(&area, "font.b", "true").unwrap();
+    let style_change = model.flush_send_queue();
+    model.set_cell_link(0, 1, 1, example_link(), None).unwrap();
+    model.flush_send_queue();
+
+    model
+        .apply_external_diffs(&UserModel::invert_diffs(&style_change).unwrap())
+        .unwrap();
+
+    assert_eq!(model.get_cell_link(0, 1, 1), Ok(Some(example_link())));
+    assert_eq!(model.get_links(0).unwrap().len(), 1);
+}
+
+#[test]
+fn undoing_a_style_by_its_diffs_clears_a_cell_with_no_link_and_no_content() {
+    let mut model = UserModel::from_model(new_empty_model());
+    let area = Area {
+        sheet: 0,
+        row: 1,
+        column: 1,
+        width: 1,
+        height: 1,
+    };
+    model.update_range_style(&area, "font.b", "true").unwrap();
+    let style_change = model.flush_send_queue();
+
+    model
+        .apply_external_diffs(&UserModel::invert_diffs(&style_change).unwrap())
+        .unwrap();
+
+    assert!(!model.get_cell_style(0, 1, 1).unwrap().font.b);
+    assert_eq!(model.get_cell_link(0, 1, 1), Ok(None));
+}
