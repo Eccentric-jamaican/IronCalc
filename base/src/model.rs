@@ -4374,6 +4374,14 @@ impl<'a> Model<'a> {
     }
 }
 
+/// Whether `name` is one Excel reserves for a sheet's print and filter
+/// settings, which start with `_xlnm.`.
+pub fn is_reserved_name(name: &str) -> bool {
+    name.get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_xlnm."))
+        && name.len() > 6
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
@@ -4474,12 +4482,4 @@ mod tests {
         assert_eq!(update_result, Ok(()));
         assert_eq!(model._get_formula("A1"), *"=-A2*2");
     }
-}
-
-/// Whether `name` is one Excel reserves for a sheet's print and filter
-/// settings, which start with `_xlnm.`.
-pub fn is_reserved_name(name: &str) -> bool {
-    name.get(..6)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_xlnm."))
-        && name.len() > 6
 }
