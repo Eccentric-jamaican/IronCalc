@@ -1386,3 +1386,35 @@ fn a_rule_added_under_a_given_id_keeps_it_and_a_taken_id_is_refused() {
     model.redo().unwrap();
     assert_eq!(id_at(&model, "A1:A5"), "kept");
 }
+
+#[test]
+fn undoing_a_priority_swap_after_later_moves_leaves_every_rule_a_priority_of_its_own() {
+    let mut model = new_empty_user_model();
+    model
+        .add_conditional_formatting(0, "A1:A5", color_scale())
+        .unwrap();
+    model
+        .add_conditional_formatting(0, "B1:B5", color_scale())
+        .unwrap();
+    model.flush_send_queue();
+    model.raise_conditional_formatting_priority(0, 0).unwrap();
+    let raised = model.flush_send_queue();
+    model
+        .add_conditional_formatting(0, "C1:C5", color_scale())
+        .unwrap();
+    model.raise_conditional_formatting_priority(0, 0).unwrap();
+    model.flush_send_queue();
+    model
+        .apply_external_diffs(&crate::UserModel::invert_diffs(&raised).unwrap())
+        .unwrap();
+    let listed = |model: &crate::UserModel| {
+        let list = model.get_conditional_formatting_list(0).unwrap();
+        let priorities: std::collections::BTreeSet<u32> =
+            list.iter().map(|view| view.priority).collect();
+        assert_eq!(priorities.len(), list.len(), "two rules share a priority");
+        list.into_iter().map(|view| view.range).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&model), ["B1:B5", "C1:C5", "A1:A5"]);
+    model.apply_external_diffs(&raised).unwrap();
+    assert_eq!(listed(&model), ["A1:A5", "C1:C5", "B1:B5"]);
+}
