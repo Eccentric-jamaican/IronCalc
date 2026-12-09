@@ -25,6 +25,7 @@ fn swap_rule_priorities(rules: &mut [ConditionalFormatting], a: (&str, u32), b: 
         rule_position(rules, a.0, a.1),
         rule_position(rules, b.0, b.1),
     ) {
+        crate::conditional_formatting::renumber_rules(rules);
         let held = rules[at_a].priority;
         rules[at_a].priority = rules[at_b].priority;
         rules[at_b].priority = held;
@@ -588,15 +589,23 @@ impl<'a> UserModel<'a> {
                         .update_named_style(new_name, name, old_style, *old_includes)?;
                 }
                 Diff::AddConditionalFormatting {
-                    sheet, priority, ..
+                    sheet,
+                    priority,
+                    id,
+                    ..
                 } => {
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(pos) = ws
-                        .conditional_formatting
-                        .iter()
-                        .position(|cf| cf.priority == *priority)
-                    {
+                    if let Some(pos) = ws.conditional_formatting.iter().position(|cf| {
+                        if id.is_empty() {
+                            cf.priority == *priority
+                        } else {
+                            cf.id == *id
+                        }
+                    }) {
                         ws.conditional_formatting.remove(pos);
+                        crate::conditional_formatting::renumber_rules(
+                            &mut ws.conditional_formatting,
+                        );
                     }
                     needs_evaluation = true;
                 }
@@ -631,18 +640,13 @@ impl<'a> UserModel<'a> {
                     index,
                     old_range,
                     old_rule,
-                    old_priority,
                     id,
                     ..
                 } => {
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
                     if let Some(i) = rule_position(&ws.conditional_formatting, id, *index) {
-                        ws.conditional_formatting[i] = ConditionalFormatting {
-                            range: old_range.clone(),
-                            cf_rule: *old_rule.clone(),
-                            priority: *old_priority,
-                            id: ws.conditional_formatting[i].id.clone(),
-                        };
+                        ws.conditional_formatting[i].range = old_range.clone();
+                        ws.conditional_formatting[i].cf_rule = *old_rule.clone();
                     }
                     needs_evaluation = true;
                 }

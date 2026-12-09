@@ -1920,13 +1920,8 @@ impl<'a> Model<'a> {
         self.cf_rule_input_to_internal(&mut rule, sheet)?;
         let final_rule = self.cf_rule_from_input(rule);
         let ws = self.workbook.worksheet_mut(sheet)?;
-        let priority = ws
-            .conditional_formatting
-            .iter()
-            .map(|cf| cf.priority)
-            .max()
-            .map(|m| m + 1)
-            .unwrap_or(1);
+        renumber_rules(&mut ws.conditional_formatting);
+        let priority = ws.conditional_formatting.len() as u32 + 1;
         ws.conditional_formatting.push(ConditionalFormatting {
             range: range.to_string(),
             cf_rule: final_rule,
@@ -1948,7 +1943,9 @@ impl<'a> Model<'a> {
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        Ok(ws.conditional_formatting.remove(index))
+        let removed = ws.conditional_formatting.remove(index);
+        renumber_rules(&mut ws.conditional_formatting);
+        Ok(removed)
     }
 
     /// Replaces the range and rule of the CF entry at `index` on `sheet`.
@@ -2000,6 +1997,7 @@ impl<'a> Model<'a> {
                 "Conditional formatting index {index} out of bounds"
             ));
         }
+        renumber_rules(&mut ws.conditional_formatting);
         let current = ws.conditional_formatting[index].priority;
         // The neighbour is the rule with the smallest priority strictly greater
         // than `current`.
@@ -2035,6 +2033,7 @@ impl<'a> Model<'a> {
                 "Conditional formatting index {index} out of bounds"
             ));
         }
+        renumber_rules(&mut ws.conditional_formatting);
         let current = ws.conditional_formatting[index].priority;
         // The neighbour is the rule with the largest priority strictly less than
         // `current`.
@@ -2066,7 +2065,22 @@ impl<'a> Model<'a> {
                 "Conditional formatting index {index} out of bounds"
             ));
         }
+        for rule in ws.conditional_formatting.iter_mut() {
+            if rule.priority >= cf.priority {
+                rule.priority += 1;
+            }
+        }
         ws.conditional_formatting.insert(index, cf);
+        renumber_rules(&mut ws.conditional_formatting);
         Ok(())
+    }
+}
+
+pub(crate) fn renumber_rules(rules: &mut [ConditionalFormatting]) {
+    let mut listed: Vec<usize> = (0..rules.len()).collect();
+    listed.sort_by_key(|&at| std::cmp::Reverse(rules[at].priority));
+    let count = rules.len() as u32;
+    for (place, at) in listed.into_iter().enumerate() {
+        rules[at].priority = count - place as u32;
     }
 }

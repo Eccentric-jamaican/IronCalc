@@ -170,6 +170,13 @@ impl<'a> UserModel<'a> {
         index: u32,
         raise: bool,
     ) -> Result<(), String> {
+        crate::conditional_formatting::renumber_rules(
+            &mut self
+                .model
+                .workbook
+                .worksheet_mut(sheet)?
+                .conditional_formatting,
+        );
         let before: Vec<u32> = self
             .model
             .workbook

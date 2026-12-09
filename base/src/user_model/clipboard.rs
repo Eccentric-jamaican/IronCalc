@@ -652,16 +652,13 @@ impl<'a> UserModel<'a> {
             );
             for (new_range, new_rule) in cf_copies {
                 let id = crate::cf_types::fresh_rule_id();
-                let priority = self
+                let rules = &mut self
                     .model
                     .workbook
-                    .worksheet(sheet)?
-                    .conditional_formatting
-                    .iter()
-                    .map(|cf| cf.priority)
-                    .max()
-                    .map(|m| m + 1)
-                    .unwrap_or(1);
+                    .worksheet_mut(sheet)?
+                    .conditional_formatting;
+                crate::conditional_formatting::renumber_rules(rules);
+                let priority = rules.len() as u32 + 1;
                 self.model
                     .workbook
                     .worksheet_mut(sheet)?
