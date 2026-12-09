@@ -576,19 +576,13 @@ impl<'a> UserModel<'a> {
                 selected_column,
             )?;
             for (cf_sheet, cf_idx, new_range, new_rule) in cf_updates {
-                let old_cf = self
-                    .model
-                    .workbook
-                    .worksheet(cf_sheet)?
-                    .conditional_formatting
+                let rules = self.model.ranked_rules(cf_sheet)?;
+                let old_cf = rules
                     .get(cf_idx)
                     .ok_or_else(|| format!("CF index {cf_idx} not found"))?
                     .clone();
-                {
-                    let ws = self.model.workbook.worksheet_mut(cf_sheet)?;
-                    ws.conditional_formatting[cf_idx].range = new_range.clone();
-                    ws.conditional_formatting[cf_idx].cf_rule = new_rule.clone();
-                }
+                rules[cf_idx].range = new_range.clone();
+                rules[cf_idx].cf_rule = new_rule.clone();
                 diff_list.push(Diff::UpdateConditionalFormatting {
                     sheet: cf_sheet,
                     index: cf_idx as u32,
@@ -652,23 +646,14 @@ impl<'a> UserModel<'a> {
             );
             for (new_range, new_rule) in cf_copies {
                 let id = crate::cf_types::fresh_rule_id();
-                let rules = &mut self
-                    .model
-                    .workbook
-                    .worksheet_mut(sheet)?
-                    .conditional_formatting;
-                crate::conditional_formatting::renumber_rules(rules);
+                let rules = self.model.ranked_rules(sheet)?;
                 let priority = rules.len() as u32 + 1;
-                self.model
-                    .workbook
-                    .worksheet_mut(sheet)?
-                    .conditional_formatting
-                    .push(ConditionalFormatting {
-                        range: new_range.clone(),
-                        cf_rule: new_rule.clone(),
-                        priority,
-                        id: id.clone(),
-                    });
+                rules.push(ConditionalFormatting {
+                    range: new_range.clone(),
+                    cf_rule: new_rule.clone(),
+                    priority,
+                    id: id.clone(),
+                });
                 diff_list.push(Diff::AddConditionalFormatting {
                     sheet,
                     range: new_range,

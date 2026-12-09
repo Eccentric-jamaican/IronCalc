@@ -25,7 +25,6 @@ fn swap_rule_priorities(rules: &mut [ConditionalFormatting], a: (&str, u32), b: 
         rule_position(rules, a.0, a.1),
         rule_position(rules, b.0, b.1),
     ) {
-        crate::conditional_formatting::renumber_rules(rules);
         let held = rules[at_a].priority;
         rules[at_a].priority = rules[at_b].priority;
         rules[at_b].priority = held;
@@ -594,18 +593,16 @@ impl<'a> UserModel<'a> {
                     id,
                     ..
                 } => {
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(pos) = ws.conditional_formatting.iter().position(|cf| {
+                    let rules = self.model.ranked_rules(*sheet)?;
+                    if let Some(pos) = rules.iter().position(|cf| {
                         if id.is_empty() {
                             cf.priority == *priority
                         } else {
                             cf.id == *id
                         }
                     }) {
-                        ws.conditional_formatting.remove(pos);
-                        crate::conditional_formatting::renumber_rules(
-                            &mut ws.conditional_formatting,
-                        );
+                        rules.remove(pos);
+                        crate::conditional_formatting::renumber_rules(rules);
                     }
                     needs_evaluation = true;
                 }
@@ -643,10 +640,10 @@ impl<'a> UserModel<'a> {
                     id,
                     ..
                 } => {
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(i) = rule_position(&ws.conditional_formatting, id, *index) {
-                        ws.conditional_formatting[i].range = old_range.clone();
-                        ws.conditional_formatting[i].cf_rule = *old_rule.clone();
+                    let rules = self.model.ranked_rules(*sheet)?;
+                    if let Some(i) = rule_position(rules, id, *index) {
+                        rules[i].range = old_range.clone();
+                        rules[i].cf_rule = *old_rule.clone();
                     }
                     needs_evaluation = true;
                 }
@@ -658,9 +655,8 @@ impl<'a> UserModel<'a> {
                     id_b,
                     ..
                 } => {
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
                     swap_rule_priorities(
-                        &mut ws.conditional_formatting,
+                        self.model.ranked_rules(*sheet)?,
                         (id_a, *index_a),
                         (id_b, *index_b),
                     );
@@ -1192,10 +1188,10 @@ impl<'a> UserModel<'a> {
                     id,
                     ..
                 } => {
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(i) = rule_position(&ws.conditional_formatting, id, *index) {
-                        ws.conditional_formatting[i].range = new_range.clone();
-                        ws.conditional_formatting[i].cf_rule = *new_rule.clone();
+                    let rules = self.model.ranked_rules(*sheet)?;
+                    if let Some(i) = rule_position(rules, id, *index) {
+                        rules[i].range = new_range.clone();
+                        rules[i].cf_rule = *new_rule.clone();
                     }
                     needs_evaluation = true;
                 }
@@ -1207,9 +1203,8 @@ impl<'a> UserModel<'a> {
                     id_b,
                     ..
                 } => {
-                    let ws = self.model.workbook.worksheet_mut(*sheet)?;
                     swap_rule_priorities(
-                        &mut ws.conditional_formatting,
+                        self.model.ranked_rules(*sheet)?,
                         (id_a, *index_a),
                         (id_b, *index_b),
                     );

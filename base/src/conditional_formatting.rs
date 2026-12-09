@@ -1919,10 +1919,9 @@ impl<'a> Model<'a> {
         let mut rule = rule;
         self.cf_rule_input_to_internal(&mut rule, sheet)?;
         let final_rule = self.cf_rule_from_input(rule);
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        renumber_rules(&mut ws.conditional_formatting);
-        let priority = ws.conditional_formatting.len() as u32 + 1;
-        ws.conditional_formatting.push(ConditionalFormatting {
+        let rules = self.ranked_rules(sheet)?;
+        let priority = rules.len() as u32 + 1;
+        rules.push(ConditionalFormatting {
             range: range.to_string(),
             cf_rule: final_rule,
             priority,
@@ -1937,14 +1936,14 @@ impl<'a> Model<'a> {
         sheet: u32,
         index: usize,
     ) -> Result<crate::cf_types::ConditionalFormatting, String> {
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        if index >= ws.conditional_formatting.len() {
+        let rules = self.ranked_rules(sheet)?;
+        if index >= rules.len() {
             return Err(format!(
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        let removed = ws.conditional_formatting.remove(index);
-        renumber_rules(&mut ws.conditional_formatting);
+        let removed = rules.remove(index);
+        renumber_rules(rules);
         Ok(removed)
     }
 
@@ -1968,15 +1967,15 @@ impl<'a> Model<'a> {
         let mut new_rule = new_rule;
         self.cf_rule_input_to_internal(&mut new_rule, sheet)?;
         let final_rule = self.cf_rule_from_input(new_rule);
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        if index >= ws.conditional_formatting.len() {
+        let rules = self.ranked_rules(sheet)?;
+        if index >= rules.len() {
             return Err(format!(
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        let old = ws.conditional_formatting[index].clone();
-        ws.conditional_formatting[index].range = new_range.to_string();
-        ws.conditional_formatting[index].cf_rule = final_rule;
+        let old = rules[index].clone();
+        rules[index].range = new_range.to_string();
+        rules[index].cf_rule = final_rule;
         Ok(old)
     }
 
@@ -1991,27 +1990,25 @@ impl<'a> Model<'a> {
         sheet: u32,
         index: usize,
     ) -> Result<(), String> {
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        if index >= ws.conditional_formatting.len() {
+        let rules = self.ranked_rules(sheet)?;
+        if index >= rules.len() {
             return Err(format!(
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        renumber_rules(&mut ws.conditional_formatting);
-        let current = ws.conditional_formatting[index].priority;
+        let current = rules[index].priority;
         // The neighbour is the rule with the smallest priority strictly greater
         // than `current`.
-        let neighbour = ws
-            .conditional_formatting
+        let neighbour = rules
             .iter()
             .enumerate()
             .filter(|(_, cf)| cf.priority > current)
             .min_by_key(|(_, cf)| cf.priority)
             .map(|(i, _)| i);
         if let Some(j) = neighbour {
-            let other = ws.conditional_formatting[j].priority;
-            ws.conditional_formatting[j].priority = current;
-            ws.conditional_formatting[index].priority = other;
+            let other = rules[j].priority;
+            rules[j].priority = current;
+            rules[index].priority = other;
         }
         Ok(())
     }
@@ -2027,27 +2024,25 @@ impl<'a> Model<'a> {
         sheet: u32,
         index: usize,
     ) -> Result<(), String> {
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        if index >= ws.conditional_formatting.len() {
+        let rules = self.ranked_rules(sheet)?;
+        if index >= rules.len() {
             return Err(format!(
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        renumber_rules(&mut ws.conditional_formatting);
-        let current = ws.conditional_formatting[index].priority;
+        let current = rules[index].priority;
         // The neighbour is the rule with the largest priority strictly less than
         // `current`.
-        let neighbour = ws
-            .conditional_formatting
+        let neighbour = rules
             .iter()
             .enumerate()
             .filter(|(_, cf)| cf.priority < current)
             .max_by_key(|(_, cf)| cf.priority)
             .map(|(i, _)| i);
         if let Some(j) = neighbour {
-            let other = ws.conditional_formatting[j].priority;
-            ws.conditional_formatting[j].priority = current;
-            ws.conditional_formatting[index].priority = other;
+            let other = rules[j].priority;
+            rules[j].priority = current;
+            rules[index].priority = other;
         }
         Ok(())
     }
@@ -2059,20 +2054,29 @@ impl<'a> Model<'a> {
         index: usize,
         cf: crate::cf_types::ConditionalFormatting,
     ) -> Result<(), String> {
-        let ws = self.workbook.worksheet_mut(sheet)?;
-        if index > ws.conditional_formatting.len() {
+        let rules = self.ranked_rules(sheet)?;
+        if index > rules.len() {
             return Err(format!(
                 "Conditional formatting index {index} out of bounds"
             ));
         }
-        for rule in ws.conditional_formatting.iter_mut() {
+        for rule in rules.iter_mut() {
             if rule.priority >= cf.priority {
                 rule.priority += 1;
             }
         }
-        ws.conditional_formatting.insert(index, cf);
-        renumber_rules(&mut ws.conditional_formatting);
+        rules.insert(index, cf);
+        renumber_rules(rules);
         Ok(())
+    }
+
+    pub(crate) fn ranked_rules(
+        &mut self,
+        sheet: u32,
+    ) -> Result<&mut Vec<ConditionalFormatting>, String> {
+        let rules = &mut self.workbook.worksheet_mut(sheet)?.conditional_formatting;
+        renumber_rules(rules);
+        Ok(rules)
     }
 }
 
