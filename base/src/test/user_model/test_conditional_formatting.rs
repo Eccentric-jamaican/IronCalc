@@ -1418,3 +1418,176 @@ fn undoing_a_priority_swap_after_later_moves_leaves_every_rule_a_priority_of_its
     model.apply_external_diffs(&raised).unwrap();
     assert_eq!(listed(&model), ["A1:A5", "C1:C5", "B1:B5"]);
 }
+
+#[derive(Clone, Copy, Debug)]
+enum RuleChange {
+    Raise(usize),
+    Lower(usize),
+    Delete(usize),
+    Edit(usize),
+    Add,
+}
+
+fn rule_changes_for(count: usize) -> Vec<RuleChange> {
+    let mut changes = vec![RuleChange::Add];
+    for at in 0..count {
+        changes.extend([
+            RuleChange::Raise(at),
+            RuleChange::Lower(at),
+            RuleChange::Delete(at),
+            RuleChange::Edit(at),
+        ]);
+    }
+    changes
+}
+
+fn rule_sequences(count: usize, longest: usize) -> Vec<Vec<RuleChange>> {
+    let mut found = Vec::new();
+    let mut open = vec![(Vec::new(), count)];
+    while let Some((sequence, held)) = open.pop() {
+        if !sequence.is_empty() {
+            found.push(sequence.clone());
+        }
+        if sequence.len() == longest {
+            continue;
+        }
+        for change in rule_changes_for(held) {
+            let next = match change {
+                RuleChange::Add => held + 1,
+                RuleChange::Delete(_) => held - 1,
+                _ => held,
+            };
+            let mut longer = sequence.clone();
+            longer.push(change);
+            open.push((longer, next));
+        }
+    }
+    found
+}
+
+fn listed_ids(model: &crate::UserModel) -> Vec<String> {
+    model
+        .get_conditional_formatting_list(0)
+        .unwrap()
+        .into_iter()
+        .map(|view| view.id)
+        .collect()
+}
+
+fn storage_index(model: &crate::UserModel, at: usize) -> u32 {
+    model.get_conditional_formatting_list(0).unwrap()[at].index as u32
+}
+
+fn make_rule_change(model: &mut crate::UserModel, change: RuleChange, added: &mut usize) {
+    match change {
+        RuleChange::Raise(at) => {
+            let index = storage_index(model, at);
+            model
+                .raise_conditional_formatting_priority(0, index)
+                .unwrap();
+        }
+        RuleChange::Lower(at) => {
+            let index = storage_index(model, at);
+            model
+                .lower_conditional_formatting_priority(0, index)
+                .unwrap();
+        }
+        RuleChange::Delete(at) => {
+            let index = storage_index(model, at);
+            model.delete_conditional_formatting(0, index).unwrap();
+        }
+        RuleChange::Edit(at) => {
+            let index = storage_index(model, at);
+            *added += 1;
+            model
+                .update_conditional_formatting(0, index, &format!("Z{added}"), color_scale())
+                .unwrap();
+        }
+        RuleChange::Add => {
+            *added += 1;
+            model
+                .add_conditional_formatting(0, &format!("Y{added}"), color_scale())
+                .unwrap();
+        }
+    }
+}
+
+fn assert_one_to_n_and_moves_by_one(model: &mut crate::UserModel, context: &str) {
+    let list = model.get_conditional_formatting_list(0).unwrap();
+    let mut priorities: Vec<u32> = list.iter().map(|view| view.priority).collect();
+    priorities.sort_unstable();
+    let wanted: Vec<u32> = (1..=list.len() as u32).collect();
+    assert_eq!(priorities, wanted, "{context}: priorities");
+    let ids = listed_ids(model);
+    for at in 0..ids.len() {
+        for raise in [true, false] {
+            let index = storage_index(model, at);
+            if raise {
+                model
+                    .raise_conditional_formatting_priority(0, index)
+                    .unwrap();
+            } else {
+                model
+                    .lower_conditional_formatting_priority(0, index)
+                    .unwrap();
+            }
+            let mut expected = ids.clone();
+            if raise && at > 0 {
+                expected.swap(at, at - 1);
+            }
+            if !raise && at + 1 < ids.len() {
+                expected.swap(at, at + 1);
+            }
+            let moved = listed_ids(model);
+            assert_eq!(
+                moved, expected,
+                "{context}: moving place {at}, raise {raise}"
+            );
+            if moved != ids {
+                model.undo().unwrap();
+            }
+            assert_eq!(listed_ids(model), ids, "{context}: undoing the move");
+        }
+    }
+    model.flush_send_queue();
+}
+
+#[test]
+fn rules_hold_priorities_one_to_n_through_every_short_run_of_changes_inverses_and_redos() {
+    let mut runs = 0;
+    for sequence in rule_sequences(3, 3) {
+        for undone in 0..sequence.len() {
+            let mut model = new_empty_user_model();
+            for range in ["A1:A5", "B1:B5", "C1:C5"] {
+                model
+                    .add_conditional_formatting(0, range, color_scale())
+                    .unwrap();
+            }
+            model.flush_send_queue();
+            let mut added = 0;
+            let mut sent = Vec::new();
+            for (step, change) in sequence.iter().enumerate() {
+                make_rule_change(&mut model, *change, &mut added);
+                sent.push(model.flush_send_queue());
+                assert_one_to_n_and_moves_by_one(
+                    &mut model,
+                    &format!("{sequence:?} after step {step}"),
+                );
+            }
+            model
+                .apply_external_diffs(&crate::UserModel::invert_diffs(&sent[undone]).unwrap())
+                .unwrap();
+            assert_one_to_n_and_moves_by_one(
+                &mut model,
+                &format!("{sequence:?} with step {undone} undone"),
+            );
+            model.apply_external_diffs(&sent[undone]).unwrap();
+            assert_one_to_n_and_moves_by_one(
+                &mut model,
+                &format!("{sequence:?} with step {undone} redone"),
+            );
+            runs += 1;
+        }
+    }
+    assert_eq!(runs, 6206);
+}
