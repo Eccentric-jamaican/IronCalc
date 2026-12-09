@@ -1425,6 +1425,8 @@ enum RuleChange {
     Lower(usize),
     Delete(usize),
     Edit(usize),
+    Paste(usize),
+    Cut(usize),
     Add,
 }
 
@@ -1436,6 +1438,8 @@ fn rule_changes_for(count: usize) -> Vec<RuleChange> {
             RuleChange::Lower(at),
             RuleChange::Delete(at),
             RuleChange::Edit(at),
+            RuleChange::Paste(at),
+            RuleChange::Cut(at),
         ]);
     }
     changes
@@ -1453,7 +1457,7 @@ fn rule_sequences(count: usize, longest: usize) -> Vec<Vec<RuleChange>> {
         }
         for change in rule_changes_for(held) {
             let next = match change {
-                RuleChange::Add => held + 1,
+                RuleChange::Add | RuleChange::Paste(_) => held + 1,
                 RuleChange::Delete(_) => held - 1,
                 _ => held,
             };
@@ -1465,6 +1469,53 @@ fn rule_sequences(count: usize, longest: usize) -> Vec<Vec<RuleChange>> {
     found
 }
 
+const STARTING_BOOKS: [&[u32]; 17] = [
+    &[1],
+    &[4],
+    &[1, 2],
+    &[2, 1],
+    &[1, 1],
+    &[3, 9],
+    &[1, 2, 3],
+    &[3, 2, 1],
+    &[1, 1, 2],
+    &[2, 2, 2],
+    &[5, 10, 15],
+    &[1, 3, 4],
+    &[1, 2, 3, 4],
+    &[4, 3, 2, 1],
+    &[1, 1, 2, 2],
+    &[5, 10, 15, 20],
+    &[2, 9, 9, 4],
+];
+
+fn starting_book<'a>(priorities: &[u32]) -> crate::UserModel<'a> {
+    let mut model = new_empty_user_model();
+    for (at, column) in ["A", "B", "C", "D"]
+        .iter()
+        .take(priorities.len())
+        .enumerate()
+    {
+        model
+            .model
+            .add_conditional_formatting_named(
+                0,
+                &format!("{column}1:{column}5"),
+                color_scale(),
+                format!("start{at}"),
+            )
+            .unwrap();
+    }
+    for (rule, priority) in model.model.workbook.worksheets[0]
+        .conditional_formatting
+        .iter_mut()
+        .zip(priorities)
+    {
+        rule.priority = *priority;
+    }
+    model
+}
+
 fn listed_ids(model: &crate::UserModel) -> Vec<String> {
     model
         .get_conditional_formatting_list(0)
@@ -1474,8 +1525,35 @@ fn listed_ids(model: &crate::UserModel) -> Vec<String> {
         .collect()
 }
 
+fn listed_rules(model: &crate::UserModel) -> Vec<(String, String)> {
+    model
+        .get_conditional_formatting_list(0)
+        .unwrap()
+        .into_iter()
+        .map(|view| (view.id, view.range))
+        .collect()
+}
+
 fn storage_index(model: &crate::UserModel, at: usize) -> u32 {
     model.get_conditional_formatting_list(0).unwrap()[at].index as u32
+}
+
+fn corner(cell: &str) -> (i32, i32) {
+    let letters: String = cell
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect();
+    let column = letters
+        .chars()
+        .fold(0, |sum, letter| sum * 26 + (letter as i32 - 'A' as i32 + 1));
+    let row = cell[letters.len()..].parse().unwrap();
+    (row, column)
+}
+
+fn corners(range: &str) -> (i32, i32, i32, i32) {
+    let first = corner(range.split(':').next().unwrap());
+    let last = corner(range.split(':').next_back().unwrap());
+    (first.0, first.1, last.0, last.1)
 }
 
 fn make_rule_change(model: &mut crate::UserModel, change: RuleChange, added: &mut usize) {
@@ -1501,6 +1579,36 @@ fn make_rule_change(model: &mut crate::UserModel, change: RuleChange, added: &mu
             *added += 1;
             model
                 .update_conditional_formatting(0, index, &format!("Z{added}"), color_scale())
+                .unwrap();
+        }
+        RuleChange::Paste(at) => {
+            *added += 1;
+            let range = model.get_conditional_formatting_list(0).unwrap()[at]
+                .range
+                .clone();
+            let (row, column, _, _) = corners(&range);
+            model.set_selected_cell(row, column).unwrap();
+            model.set_selected_range(row, column, row, column).unwrap();
+            let copied = model.copy_to_clipboard().unwrap();
+            model.set_selected_cell(100 + *added as i32, 30).unwrap();
+            model
+                .paste_from_clipboard(0, (row, column, row, column), &copied.data, false)
+                .unwrap();
+        }
+        RuleChange::Cut(at) => {
+            *added += 1;
+            let range = model.get_conditional_formatting_list(0).unwrap()[at]
+                .range
+                .clone();
+            let area = corners(&range);
+            model.set_selected_cell(area.0, area.1).unwrap();
+            model
+                .set_selected_range(area.0, area.1, area.2, area.3)
+                .unwrap();
+            let copied = model.copy_to_clipboard().unwrap();
+            model.set_selected_cell(200 + *added as i32, 40).unwrap();
+            model
+                .paste_from_clipboard(0, area, &copied.data, true)
                 .unwrap();
         }
         RuleChange::Add => {
@@ -1552,42 +1660,110 @@ fn assert_one_to_n_and_moves_by_one(model: &mut crate::UserModel, context: &str)
     model.flush_send_queue();
 }
 
+fn assert_peer_matches(
+    model: &mut crate::UserModel,
+    peer: &mut crate::UserModel,
+    sent: &[u8],
+    context: &str,
+) {
+    peer.apply_external_diffs(sent).unwrap();
+    assert_eq!(
+        listed_rules(peer),
+        listed_rules(model),
+        "{context}: a peer given the same diffs"
+    );
+}
+
 #[test]
-fn rules_hold_priorities_one_to_n_through_every_short_run_of_changes_inverses_and_redos() {
+fn rules_hold_ranks_one_to_n_from_tied_gapped_reversed_and_clean_books_through_every_short_run_of_changes_undos_and_redos(
+) {
     let mut runs = 0;
-    for sequence in rule_sequences(3, 3) {
-        for undone in 0..sequence.len() {
-            let mut model = new_empty_user_model();
-            for range in ["A1:A5", "B1:B5", "C1:C5"] {
-                model
-                    .add_conditional_formatting(0, range, color_scale())
-                    .unwrap();
+    for book in STARTING_BOOKS {
+        let deepest = if book.len() == 1 { 3 } else { 2 };
+        for sequence in rule_sequences(book.len(), deepest) {
+            for undone in 0..sequence.len() {
+                let mut model = starting_book(book);
+                let mut peer = starting_book(book);
+                let mut added = 0;
+                let mut sent = Vec::new();
+                let mut before_last = Vec::new();
+                for (step, change) in sequence.iter().enumerate() {
+                    let context = format!("{book:?} {sequence:?} step {step}");
+                    before_last = listed_rules(&model);
+                    make_rule_change(&mut model, *change, &mut added);
+                    sent.push(model.flush_send_queue());
+                    assert_peer_matches(&mut model, &mut peer, &sent[step], &context);
+                    assert_one_to_n_and_moves_by_one(&mut model, &context);
+                }
+                let after_last = listed_rules(&model);
+                let inverse = crate::UserModel::invert_diffs(&sent[undone]).unwrap();
+                let context = format!("{book:?} {sequence:?} step {undone} undone");
+                model.apply_external_diffs(&inverse).unwrap();
+                assert_peer_matches(&mut model, &mut peer, &inverse, &context);
+                assert_one_to_n_and_moves_by_one(&mut model, &context);
+                let last = undone + 1 == sequence.len();
+                if last {
+                    assert_eq!(listed_rules(&model), before_last, "{context}: exact list");
+                }
+                let context = format!("{book:?} {sequence:?} step {undone} redone");
+                model.apply_external_diffs(&sent[undone]).unwrap();
+                assert_peer_matches(&mut model, &mut peer, &sent[undone], &context);
+                assert_one_to_n_and_moves_by_one(&mut model, &context);
+                if last {
+                    assert_eq!(listed_rules(&model), after_last, "{context}: exact list");
+                }
+                if last && after_last != before_last {
+                    let context = format!("{book:?} {sequence:?} last step undone in place");
+                    model.undo().unwrap();
+                    assert_eq!(listed_rules(&model), before_last, "{context}: exact list");
+                    let undo_sent = model.flush_send_queue();
+                    assert_peer_matches(&mut model, &mut peer, &undo_sent, &context);
+                    let context = format!("{book:?} {sequence:?} last step redone in place");
+                    model.redo().unwrap();
+                    assert_eq!(listed_rules(&model), after_last, "{context}: exact list");
+                    let redo_sent = model.flush_send_queue();
+                    assert_peer_matches(&mut model, &mut peer, &redo_sent, &context);
+                    assert_one_to_n_and_moves_by_one(&mut model, &context);
+                }
+                runs += 1;
             }
-            model.flush_send_queue();
-            let mut added = 0;
-            let mut sent = Vec::new();
-            for (step, change) in sequence.iter().enumerate() {
-                make_rule_change(&mut model, *change, &mut added);
-                sent.push(model.flush_send_queue());
-                assert_one_to_n_and_moves_by_one(
-                    &mut model,
-                    &format!("{sequence:?} after step {step}"),
-                );
-            }
-            model
-                .apply_external_diffs(&crate::UserModel::invert_diffs(&sent[undone]).unwrap())
-                .unwrap();
-            assert_one_to_n_and_moves_by_one(
-                &mut model,
-                &format!("{sequence:?} with step {undone} undone"),
-            );
-            model.apply_external_diffs(&sent[undone]).unwrap();
-            assert_one_to_n_and_moves_by_one(
-                &mut model,
-                &format!("{sequence:?} with step {undone} redone"),
-            );
-            runs += 1;
         }
     }
-    assert_eq!(runs, 6206);
+    assert_eq!(runs, 16101);
+}
+
+#[test]
+fn a_model_raise_or_lower_on_a_tied_gapped_or_reversed_book_moves_the_rule_one_place() {
+    for book in STARTING_BOOKS {
+        for at in 0..book.len() {
+            for raise in [true, false] {
+                let mut model = starting_book(book);
+                let ids = listed_ids(&model);
+                let index = storage_index(&model, at) as usize;
+                if raise {
+                    model
+                        .model
+                        .raise_conditional_formatting_priority(0, index)
+                        .unwrap();
+                } else {
+                    model
+                        .model
+                        .lower_conditional_formatting_priority(0, index)
+                        .unwrap();
+                }
+                let mut expected = ids.clone();
+                if raise && at > 0 {
+                    expected.swap(at, at - 1);
+                }
+                if !raise && at + 1 < ids.len() {
+                    expected.swap(at, at + 1);
+                }
+                assert_eq!(
+                    listed_ids(&model),
+                    expected,
+                    "{book:?} place {at} raise {raise}"
+                );
+            }
+        }
+    }
 }
