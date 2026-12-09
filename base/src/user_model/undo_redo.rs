@@ -20,6 +20,17 @@ fn rule_position(rules: &[ConditionalFormatting], id: &str, index: u32) -> Optio
     rules.iter().position(|rule| rule.id == id)
 }
 
+fn swap_rule_priorities(rules: &mut [ConditionalFormatting], a: (&str, u32), b: (&str, u32)) {
+    if let (Some(at_a), Some(at_b)) = (
+        rule_position(rules, a.0, a.1),
+        rule_position(rules, b.0, b.1),
+    ) {
+        let held = rules[at_a].priority;
+        rules[at_a].priority = rules[at_b].priority;
+        rules[at_b].priority = held;
+    }
+}
+
 impl<'a> UserModel<'a> {
     pub(super) fn apply_undo_diff_list(&mut self, diff_list: &DiffList) -> Result<(), String> {
         let mut needs_evaluation = false;
@@ -639,19 +650,16 @@ impl<'a> UserModel<'a> {
                     sheet,
                     index_a,
                     index_b,
-                    priority_a,
-                    priority_b,
                     id_a,
                     id_b,
+                    ..
                 } => {
-                    // Undo: restore each rule's original priority.
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(at) = rule_position(&ws.conditional_formatting, id_a, *index_a) {
-                        ws.conditional_formatting[at].priority = *priority_a;
-                    }
-                    if let Some(at) = rule_position(&ws.conditional_formatting, id_b, *index_b) {
-                        ws.conditional_formatting[at].priority = *priority_b;
-                    }
+                    swap_rule_priorities(
+                        &mut ws.conditional_formatting,
+                        (id_a, *index_a),
+                        (id_b, *index_b),
+                    );
                     needs_evaluation = true;
                 }
                 Diff::SetCellLink {
@@ -1191,19 +1199,16 @@ impl<'a> UserModel<'a> {
                     sheet,
                     index_a,
                     index_b,
-                    priority_a,
-                    priority_b,
                     id_a,
                     id_b,
+                    ..
                 } => {
-                    // Apply/redo: swap the two priorities.
                     let ws = self.model.workbook.worksheet_mut(*sheet)?;
-                    if let Some(at) = rule_position(&ws.conditional_formatting, id_a, *index_a) {
-                        ws.conditional_formatting[at].priority = *priority_b;
-                    }
-                    if let Some(at) = rule_position(&ws.conditional_formatting, id_b, *index_b) {
-                        ws.conditional_formatting[at].priority = *priority_a;
-                    }
+                    swap_rule_priorities(
+                        &mut ws.conditional_formatting,
+                        (id_a, *index_a),
+                        (id_b, *index_b),
+                    );
                     needs_evaluation = true;
                 }
                 Diff::SetCellLink {
