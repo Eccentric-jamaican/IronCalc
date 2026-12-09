@@ -604,9 +604,13 @@ impl<'a> Model<'a> {
         }
         self.parser.set_locale(locale);
         self.parser.set_language(language);
-        self.workbook.worksheets[sheet as usize]
-            .conditional_formatting
-            .retain(|cf| !cf.range.is_empty());
+        let rules = &mut self.workbook.worksheets[sheet as usize].conditional_formatting;
+        let held = rules.len();
+        rules.retain(|cf| !cf.range.is_empty());
+        if rules.len() != held {
+            // A rule that lost every cell leaves a gap in the priorities.
+            crate::conditional_formatting::renumber_rules(rules);
+        }
     }
 
     pub(crate) fn shift_carried(&mut self, shift: &CarriedShift) {
