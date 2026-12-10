@@ -663,8 +663,9 @@ impl CarriedText {
             if shift.moves_cells_of(owner) {
                 sheet.rows = std::mem::take(&mut sheet.rows)
                     .into_iter()
-                    .filter_map(|(row, attributes)| {
-                        Some((refs::cell(shift, owner, row, 1)?.0, attributes))
+                    .filter_map(|(row, attributes)| match shift {
+                        Shift::Columns { .. } | Shift::ColumnMove { .. } => Some((row, attributes)),
+                        _ => Some((refs::cell(shift, owner, row, 1)?.0, attributes)),
                     })
                     .collect();
                 sheet.rows.sort_by_key(|(row, _)| *row);

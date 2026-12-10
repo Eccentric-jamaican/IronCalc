@@ -399,6 +399,59 @@ fn outline_levels_move_with_their_rows_and_columns() {
     assert_eq!(carried.sheets[0].cols[0].1, 4);
 }
 
+#[test]
+fn row_outline_levels_stay_on_their_rows_through_every_column_shift_of_column_a() {
+    let rows = vec![
+        (
+            3,
+            vec![
+                ("outlineLevel".to_string(), "1".to_string()),
+                ("collapsed".to_string(), "1".to_string()),
+            ],
+        ),
+        (4, vec![("outlineLevel".to_string(), "1".to_string())]),
+    ];
+    let shifts = [
+        Shift::Columns {
+            sheet: "Data",
+            at: 1,
+            delta: -1,
+        },
+        Shift::Columns {
+            sheet: "Data",
+            at: 1,
+            delta: -2,
+        },
+        Shift::Columns {
+            sheet: "Data",
+            at: 1,
+            delta: 1,
+        },
+        Shift::ColumnMove {
+            sheet: "Data",
+            column: 1,
+            delta: 2,
+        },
+        Shift::ColumnMove {
+            sheet: "Data",
+            column: 2,
+            delta: -1,
+        },
+    ];
+    for shift in shifts {
+        let mut carried = CarriedText {
+            sheets: vec![CarriedSheet {
+                sheet_id: 1,
+                rows: rows.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        carried.shift(&shift, &names());
+        assert_eq!(carried.sheets[0].rows, rows, "{shift:?}");
+    }
+}
+
 fn part(path: &str, content_type: &str, xml: &str, rels: Vec<Rel>) -> TextPart {
     TextPart {
         path: path.to_string(),
